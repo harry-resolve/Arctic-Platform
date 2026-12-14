@@ -315,6 +315,42 @@ def test_stock_recompute_keeps_the_peft_adapter_on_the_bf16_projection():
     assert "forward" not in vars(projection) and "forward" not in vars(projection.base_layer)
 
 
+def test_stock_runner_skips_activation_checkpointing_and_combine_replay():
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    replay = object()
+    calls = []
+
+    class MoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.combine_replay = replay
+
+        def forward(self, x):
+            calls.append(self.combine_replay)
+            return x * 2
+
+    class Block(torch.nn.Module):
+        block_type = "linear_attention"
+
+        def __init__(self):
+            super().__init__()
+            self.mlp = MoE()
+            self.scale = torch.nn.Parameter(torch.ones(()))
+
+        def forward(self, streams, **kwargs):
+            return self.mlp(streams * self.scale), None
+
+    block = Block()
+    run = glm5_next._stock_layer_runner(None, torch.zeros(1, 3, dtype=torch.long), torch.arange(3)[None], {})
+    run(checkpoint_wrapper(block), torch.ones(3, 4, 8)).sum().backward()
+    assert calls == [None]  # one forward, no recompute in the backward, replay off while it ran
+    assert block.mlp.combine_replay is replay
+    assert block.scale.grad.item() == 2 * 3 * 4 * 8
+
+
 def test_substitute_takes_the_exact_value_and_the_reference_gradient():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import substitute
 

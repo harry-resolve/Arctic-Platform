@@ -2240,6 +2240,22 @@ def _moe_sum(pairs: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@contextlib.contextmanager
+def _without_combine_replay(block: Any):
+    """``block``'s MoE layers with combine replay off. A run that is neither a checkpoint's forward nor its recompute
+    would otherwise keep its combined outputs for a recompute that never comes, and refuse the next run."""
+    modules = block.modules() if isinstance(block, torch.nn.Module) else ()
+    saved = [(module, module.combine_replay) for module in modules
+             if getattr(module, "combine_replay", None) is not None]  # fmt: skip
+    for module, _ in saved:
+        module.combine_replay = None
+    try:
+        yield
+    finally:
+        for module, replay in saved:
+            module.combine_replay = replay
+
+
 def stock_routed_experts(moe: Any, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     """The stock MoE's routed experts alone (no shared expert) at the given expert ids and routing weights, through
     its own expert-parallel dispatch, with vLLM's FP8 activation quantization (:func:`_vllm_mlp_quantization`)."""
@@ -2423,13 +2439,18 @@ def _stock_layer_runner(backbone: Any, input_ids: torch.Tensor, position_ids: to
     making its own: its router takes the forward's expert ids (router replay) and its sparse attention the forward's
     top-k rows, so the backward differentiates the selection the forward computed. With ``vllm_mla_weights``, the
     sparse-attention projections vLLM serves dequantized run as bf16 matmuls instead of the trainer's W8A8 GEMMs.
+
+    The layer runs without the trainer's activation checkpointing (the block inside its ``checkpoint_wrapper``, its
+    MoE layers without combine replay): the run is itself the backward's recompute, and a checkpointed one would
+    recompute the whole layer a second time when its gradient is taken.
     """
     mask = torch.ones(1, input_ids.numel(), dtype=torch.bool, device=input_ids.device)
 
     def run(layer: Any, streams: torch.Tensor) -> torch.Tensor:
         record = {} if replay is None else replay.get(id(layer), {})
-        with _stock_replay(layer, record, kwargs, vllm_mla_weights) as extra:
-            out, _ = layer(
+        block = getattr(layer, "_checkpoint_wrapped_module", layer)
+        with _stock_replay(layer, record, kwargs, vllm_mla_weights) as extra, _without_combine_replay(block):
+            out, _ = block(
                 streams.unsqueeze(0),
                 attention_mask=mask,
                 position_ids=position_ids.reshape(1, -1),
