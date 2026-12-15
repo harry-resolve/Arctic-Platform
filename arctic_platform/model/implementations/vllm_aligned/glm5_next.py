@@ -705,7 +705,7 @@ def _kda_conv_kernel(qkv: torch.Tensor, conv_weight: torch.Tensor, *, layout: An
         (step,) = layout.steps
         out = causal_conv1d_fn(qkv.transpose(0, 1), conv_weight, None, activation="silu", conv_states=conv_states,
                                has_initial_state=step.has_initial_state, cache_indices=step.slots,
-                               query_start_loc=step.cu).transpose(0, 1)  # fmt: skip
+                               query_start_loc=step.cu, metadata=_conv_metadata(step)).transpose(0, 1)  # fmt: skip
         if trace is not None:
             trace.update(conv_in=qkv.transpose(0, 1), conv_weight=conv_weight, conv_out=out)
         return out
@@ -722,10 +722,32 @@ def _kda_conv_kernel(qkv: torch.Tensor, conv_weight: torch.Tensor, *, layout: An
         else:
             conv[step.rows] = causal_conv1d_fn(x.transpose(0, 1), conv_weight, None, activation="silu",
                                                conv_states=conv_states, has_initial_state=step.has_initial_state,
-                                               cache_indices=step.slots, query_start_loc=step.cu).transpose(0, 1)  # fmt: skip
+                                               cache_indices=step.slots, query_start_loc=step.cu,
+                                               metadata=_conv_metadata(step)).transpose(0, 1)  # fmt: skip
         for slot, key in step.exports:
             saved[key] = conv_states[slot].clone()
     return conv
+
+
+def _conv_metadata(step: Any) -> Any:
+    """vLLM's launch metadata for ``causal_conv1d_fn`` over a prefill ``step``, built once per step from its CPU
+    boundaries as vLLM's attention metadata builder builds it once per batch. Without it the kernel reads the
+    lengths back from the device on every call (one host sync per layer, head split and step); the metadata only
+    sets the launch grid, so the outputs are the same. ``None`` (the kernel computes it) where vLLM lacks the
+    builder."""
+    import types
+
+    if getattr(step, "conv_metadata", None) is None:
+        try:
+            from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+        except ImportError:
+            return None
+        cu = getattr(step, "cu_cpu", None)
+        cu = step.cu.cpu() if cu is None else cu
+        nums_dict, batch_ptr, offsets = compute_causal_conv1d_metadata(cu, device=step.cu.device)
+        step.conv_metadata = types.SimpleNamespace(nums_dict=nums_dict, batch_ptr=batch_ptr,
+                                                   token_chunk_offset_ptr=offsets)  # fmt: skip
+    return step.conv_metadata
 
 
 def _kda_core_kernel(q, k, v, g, beta, a_log, dt_bias, *, layout: Any, lower_bound: float,
@@ -895,10 +917,12 @@ def _kda_step(pieces: list[tuple[int, int, int]], *, decode: bool, resumed: set,
     import types
 
     sizes = torch.tensor([hi - lo for _, lo, hi in pieces], dtype=torch.int32)
+    cu = torch.cat([sizes.new_zeros(1), torch.cumsum(sizes, 0, dtype=torch.int32)])
     return types.SimpleNamespace(
         decode=decode,
         rows=torch.cat([torch.arange(lo, hi) for _, lo, hi in pieces]).to(device),
-        cu=torch.cat([sizes.new_zeros(1), torch.cumsum(sizes, 0, dtype=torch.int32)]).to(device),
+        cu=cu.to(device),
+        cu_cpu=cu,
         slots=torch.tensor([slot for slot, _, _ in pieces], dtype=torch.int32, device=device),
         has_initial_state=torch.tensor([slot in resumed for slot, _, _ in pieces], dtype=torch.bool, device=device),
         max_len=int(sizes.max()) if len(pieces) else 0,

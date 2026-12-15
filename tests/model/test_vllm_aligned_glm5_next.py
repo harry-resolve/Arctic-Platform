@@ -351,6 +351,27 @@ def test_stock_runner_skips_activation_checkpointing_and_combine_replay():
     assert block.scale.grad.item() == 2 * 3 * 4 * 8
 
 
+def test_conv_metadata_is_built_once_per_step_from_its_cpu_boundaries(monkeypatch):
+    import sys
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    built = []
+
+    def compute_causal_conv1d_metadata(cu, *, device):
+        built.append((cu.device.type, cu.tolist(), device))
+        return {8: {"tot": 3}}, torch.zeros(4), torch.ones(4)
+
+    fake = types.ModuleType("vllm.v1.attention.backends.utils")
+    fake.compute_causal_conv1d_metadata = compute_causal_conv1d_metadata
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.utils", fake)
+    step = glm5_next._kda_step([(1, 0, 5), (2, 5, 9)], decode=False, resumed=set(), device=torch.device("cpu"))
+    first, second = glm5_next._conv_metadata(step), glm5_next._conv_metadata(step)
+    assert first is second and built == [("cpu", [0, 5, 9], torch.device("cpu"))]
+    assert first.nums_dict == {8: {"tot": 3}} and first.token_chunk_offset_ptr.tolist() == [1.0] * 4
+
+
 def test_substitute_takes_the_exact_value_and_the_reference_gradient():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import substitute
 
