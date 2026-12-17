@@ -136,6 +136,9 @@ def ensure_flash_attn_mla_sparse_dcp() -> None:
     backend, impl = flashattn_mla_sparse.FlashAttnMLASparseBackend, flashattn_mla_sparse.FlashAttnMLASparseImpl
     backend.supports_combination = classmethod(_flash_attn_mla_sparse_supports_combination)
     impl.supports_dcp = True
+    # Every query token attends as its own one-token sequence to the rows its top-k names, so a step verifying drafted
+    # tokens needs no per-request causal split of the interleaved shards (FlashMLA sparse declares the same).
+    impl.supports_mtp_with_cp_non_trivial_interleave_size = True
     impl.can_return_lse_for_decode = True
     impl.lse_base_on_e = True
     _ORIGINAL_FORWARD.append(impl._forward_mqa_kernel)

@@ -214,6 +214,19 @@ def deterministic_topk(
     return out
 
 
+def decode_row_ends(seq_lens: torch.Tensor, next_n: int, num_rows: int) -> torch.Tensor:
+    """Each decode top-k row's exclusive end (int64, ``(num_rows,)``), as vLLM's ragged decode top-k kernels read it.
+
+    A step that verifies drafted tokens has ``next_n`` rows per request, its tokens in order. ``seq_lens`` is then
+    ``(B, next_n)``, one length per row; with one length per request, row ``i`` of a request ends ``next_n - 1 - i``
+    before it."""
+    if next_n > 1 and seq_lens.numel() < num_rows:
+        offsets = torch.arange(next_n, device=seq_lens.device, dtype=torch.int64)
+        lengths = (seq_lens.reshape(-1, 1).to(torch.int64) - next_n + 1 + offsets).clamp_(min=0)
+        return lengths.reshape(-1)[:num_rows]
+    return seq_lens.reshape(-1)[:num_rows].to(torch.int64)
+
+
 def _deterministic_indexer_topk() -> None:
     """Replace GLM-5.3-Flash's sparse-indexer top-k (prefill and decode) by :func:`deterministic_topk`.
 
@@ -243,9 +256,7 @@ def _deterministic_indexer_topk() -> None:
 
     def decode_topk(backend):
         def run(logits, seq_lens, next_n, out, k, max_seq_len):
-            if next_n != 1:
-                raise NotImplementedError("deterministic indexer top-k covers decode without speculative tokens")
-            lengths = seq_lens.reshape(-1)[: logits.shape[0]].to(torch.int64)
+            lengths = decode_row_ends(seq_lens, next_n, logits.shape[0])
             if os.environ.get("ARCTIC_LAYER_DIGEST_DIR"):
                 from arctic_platform.inference.vllm.layer_digest import record_numbered
 

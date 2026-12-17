@@ -66,6 +66,21 @@ def test_a_request_preempted_while_decoding_reports_its_re_prefill_and_where_it_
     }
 
 
+def test_rejected_drafts_taken_back_are_not_a_preemption_but_a_recompute_still_is():
+    request = types.SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=3000, num_tokens=3000)
+    record_scheduled_chunk(request, 3000)
+    request.num_computed_tokens, request.num_tokens = 3000, 3001
+    for accepted in (3, 0, 1, 2):  # each step verifies the last sampled token and 3 drafts
+        record_scheduled_chunk(request, 4, 3)
+        request.num_computed_tokens += 1 + accepted  # the rejected drafts are taken back
+        request.num_tokens += 1 + accepted
+    assert chunk_report(request) == {"chunks": [[0, 3000]], "preempted": False}
+    request.num_computed_tokens = 2048  # preempted: recomputes from a 2,048-token hit
+    record_scheduled_chunk(request, request.num_tokens - 1 - 2048)
+    assert chunk_report(request)["chunks"] == [[0, 3000], [2048, 3010]]
+    assert chunk_report(request)["preemptions"] == [{"chunk": 1, "tokens": 3011}]
+
+
 def test_no_report_for_a_request_that_never_prefilled():
     assert chunk_report(_request(10, 5)) is None
 
