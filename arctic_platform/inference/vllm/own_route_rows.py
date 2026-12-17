@@ -28,6 +28,7 @@ prefix replay, whose positions the forward executes again). The store supplies t
 the stage supplies every position the request executes.
 """
 
+import logging
 from functools import cache
 
 import numpy as np
@@ -36,6 +37,8 @@ from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBu
 from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
 from arctic_platform.inference.patching import ArcticPatch
+
+logger = logging.getLogger(__name__)
 
 
 class _OwnRows:
@@ -84,8 +87,35 @@ class RoutedExpertsBufferOwnRowsPatch(ArcticPatch[RoutedExpertsBuffer]):
 
 
 class AuxOutputWorkerOwnRowsPatch(ArcticPatch[AuxOutputWorkerConnector]):
+    _orig_init = AuxOutputWorkerConnector.__init__
     _orig_commit_output = AuxOutputWorkerConnector._commit_output
     _orig_close = AuxOutputWorkerConnector.close
+
+    def __init__(self, *, vllm_config, model, kv_cache_config):
+        # A request's keys are its block hashes, at the engine's hash block size (the engine sets it in every
+        # worker's KV cache config); the worker resolves its own from its config. Rows staged by another size make
+        # a materialization read past the request's staged tail.
+        from vllm.distributed.aux_output_connector import worker
+
+        engine = getattr(kv_cache_config, "hash_block_size", None)
+        resolve = worker.resolve_kv_cache_block_sizes
+
+        def resolve_at_engine_hash_size(config, config_vllm):
+            scheduler_block_size, hash_block_size = resolve(config, config_vllm)
+            if engine and engine != hash_block_size:
+                logger.warning("routed experts: the engine hashes requests by %d tokens, this worker resolved %d; "
+                               "staging rows by %d", engine, hash_block_size, engine)  # fmt: skip
+                return scheduler_block_size, engine
+            return scheduler_block_size, hash_block_size
+
+        worker.resolve_kv_cache_block_sizes = resolve_at_engine_hash_size
+        try:
+            self._orig_init(vllm_config=vllm_config, model=model, kv_cache_config=kv_cache_config)
+        finally:
+            worker.resolve_kv_cache_block_sizes = resolve
+        if self._buffer is not None:
+            logger.info("routed experts: staging rows by %d tokens (engine hash block size %s)",
+                        self._buffer.block_size, engine)  # fmt: skip
 
     def _commit_output(self, pending):
         outputs = self._orig_commit_output(pending)
