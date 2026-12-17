@@ -50,8 +50,10 @@ def record_scheduled_chunk(request: Any, num_scheduled_tokens: int, num_draft_to
     report then also holds those chunks, and per preemption the index of the first chunk after it and the request's
     token count at that point (so ``tokens - prompt`` tokens were generated before it).
 
-    The ``num_draft_tokens`` drafted tokens a step verifies are taken back from ``num_computed_tokens`` when they are
-    rejected, so only the tokens before them count as computed: a later step starting before those is a preemption.
+    vLLM counts a request's preemptions. Without that count, a step starting before the tokens the request's previous
+    step computed is one: the ``num_draft_tokens`` drafted tokens a step verifies don't count, since rejected ones are
+    taken back. With asynchronous scheduling a step can start from the position its previous step would reach if every
+    draft were accepted, so only the count tells a preemption from rejected drafts.
     """
     if num_scheduled_tokens <= 0:
         return
@@ -59,7 +61,12 @@ def record_scheduled_chunk(request: Any, num_scheduled_tokens: int, num_draft_to
     last_end = getattr(request, "_arctic_last_end", None)
     request._arctic_last_end = start + int(num_scheduled_tokens) - int(num_draft_tokens)
     prefill_end = max(int(request.num_prompt_tokens), int(getattr(request, "num_tokens", 0)) - 1)
-    preempted = last_end is not None and start < last_end
+    count = getattr(request, "num_preemptions", None)
+    if count is None:
+        preempted = last_end is not None and start < last_end
+    else:
+        preempted = int(count) > getattr(request, "_arctic_num_preemptions", 0)
+        request._arctic_num_preemptions = int(count)
     if start >= prefill_end and not preempted:
         return
     chunks = getattr(request, "_arctic_prefill_chunks", None)
