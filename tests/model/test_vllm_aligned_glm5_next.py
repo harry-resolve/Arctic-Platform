@@ -315,6 +315,63 @@ def test_stock_recompute_keeps_the_peft_adapter_on_the_bf16_projection():
     assert "forward" not in vars(projection) and "forward" not in vars(projection.base_layer)
 
 
+def test_stock_runner_skips_activation_checkpointing_and_combine_replay():
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    replay = object()
+    calls = []
+
+    class MoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.combine_replay = replay
+
+        def forward(self, x):
+            calls.append(self.combine_replay)
+            return x * 2
+
+    class Block(torch.nn.Module):
+        block_type = "linear_attention"
+
+        def __init__(self):
+            super().__init__()
+            self.mlp = MoE()
+            self.scale = torch.nn.Parameter(torch.ones(()))
+
+        def forward(self, streams, **kwargs):
+            return self.mlp(streams * self.scale), None
+
+    block = Block()
+    run = glm5_next._stock_layer_runner(None, torch.zeros(1, 3, dtype=torch.long), torch.arange(3)[None], {})
+    run(checkpoint_wrapper(block), torch.ones(3, 4, 8)).sum().backward()
+    assert calls == [None]  # one forward, no recompute in the backward, replay off while it ran
+    assert block.mlp.combine_replay is replay
+    assert block.scale.grad.item() == 2 * 3 * 4 * 8
+
+
+def test_conv_metadata_is_built_once_per_step_from_its_cpu_boundaries(monkeypatch):
+    import sys
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    built = []
+
+    def compute_causal_conv1d_metadata(cu, *, device):
+        built.append((cu.device.type, cu.tolist(), device))
+        return {8: {"tot": 3}}, torch.zeros(4), torch.ones(4)
+
+    fake = types.ModuleType("vllm.v1.attention.backends.utils")
+    fake.compute_causal_conv1d_metadata = compute_causal_conv1d_metadata
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.utils", fake)
+    step = glm5_next._kda_step([(1, 0, 5), (2, 5, 9)], decode=False, resumed=set(), device=torch.device("cpu"))
+    first, second = glm5_next._conv_metadata(step), glm5_next._conv_metadata(step)
+    assert first is second and built == [("cpu", [0, 5, 9], torch.device("cpu"))]
+    assert first.nums_dict == {8: {"tot": 3}} and first.token_chunk_offset_ptr.tolist() == [1.0] * 4
+
+
 def test_substitute_takes_the_exact_value_and_the_reference_gradient():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import substitute
 
@@ -1272,6 +1329,49 @@ def test_rows_exchange_through_an_uneven_all_to_all_between_processes():
     assert failures.empty(), failures.get()
 
 
+def _gloo_prefetch(rank: int, size: int, port: int, failures) -> None:
+    import os
+
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _exchanged_shards
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _start_exchange
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=size)
+    try:
+        group = torch.distributed.group.WORLD
+        # two layers' local experts ([2 experts, 4 rows, 6 cols] and their down [2, 6, 4]), different per rank
+        layers = [[(torch.arange(48).float().view(2, 4, 6) + 100 * rank + 1000 * k, None, 1),
+                   (torch.arange(48).float().view(2, 6, 4) - 100 * rank - 1000 * k, None, 2)] for k in range(2)]  # fmt: skip
+        wanted = [r % 2 for r in range(size)]  # rank r wants TP shard r % 2 of every expert
+        want = [_exchanged_shards(weights, 2, wanted, group) for weights in layers]
+        first = _start_exchange(layers[0], 2, wanted, group)
+        second = _start_exchange(layers[1], 2, wanted, group)  # the next layer's, started before the first finishes
+        for got, expected in zip([first(), second()], want, strict=True):
+            for (a, _), (b, _) in zip(got, expected, strict=True):
+                if not torch.equal(a, b):
+                    failures.put((rank, a.tolist(), b.tolist()))
+    except Exception as error:  # noqa: BLE001
+        failures.put((rank, repr(error)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_prefetched_expert_exchanges_return_the_synchronous_shards():
+    import socket
+
+    import pytest
+    import torch.multiprocessing as mp
+
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("no gloo backend")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    failures = mp.get_context("spawn").SimpleQueue()
+    mp.start_processes(_gloo_prefetch, args=(2, port, failures), nprocs=2, start_method="spawn")
+    assert failures.empty(), failures.get()
+
+
 def test_row_graph_takes_the_exact_values_and_the_stock_gradient_at_the_exact_inputs():
     import types
 
@@ -1399,3 +1499,29 @@ def test_exact_ckpt_runs_only_the_checkpointed_exact_forward_and_falls_back_like
                                        vllm_aligned_plan=stale)["logprobs"]  # fmt: skip
     assert len(calls) == count and stock_calls == [True]
     assert torch.equal(out.detach(), scale.detach() * labels.float())
+
+
+def test_expert_replica_layers_register_in_forward_order_once(monkeypatch):
+    """The replica manager replans at its first registered layer, so the MoE layers register in forward order."""
+    import types
+
+    from arctic_platform.model.implementations.moe import expert_replicas
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    monkeypatch.setattr(expert_replicas, "_configured_spares", 2)
+    group = object()
+    monkeypatch.setattr(expert_replicas, "_MANAGERS", {})
+
+    def moe():
+        experts = torch.nn.Linear(1, 1)
+        experts.num_experts, experts._ep_group = 4, group
+        return types.SimpleNamespace(experts=experts, _replica_manager=None, _replica_counts=None, _replica_index=-1)
+
+    layers = [types.SimpleNamespace(mlp=moe()) for _ in range(3)] + [types.SimpleNamespace()]
+    model = types.SimpleNamespace(model=types.SimpleNamespace(language_model=types.SimpleNamespace(layers=layers)))
+    glm5_next._register_expert_replicas(model)
+    glm5_next._register_expert_replicas(model)
+    manager = expert_replicas.manager_for(group)
+    assert manager.layers == [layer.mlp for layer in layers[:3]]
+    assert [layer.mlp._replica_index for layer in layers[:3]] == [0, 1, 2]
+    assert all(layer.mlp._replica_counts.shape == (4,) for layer in layers[:3])

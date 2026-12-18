@@ -42,20 +42,31 @@ def reporting_requested() -> bool:
     return os.environ.get(ENV_VAR, "0") == "1"
 
 
-def record_scheduled_chunk(request: Any, num_scheduled_tokens: int) -> None:
+def record_scheduled_chunk(request: Any, num_scheduled_tokens: int, num_draft_tokens: int = 0) -> None:
     """Record ``[start, start + n)`` if the scheduled tokens are (part of) the request's prefill.
 
     A preempted request (a weight sync that clears the prefix cache preempts every running one) recomputes from its
     new cache hit: it re-prefills its prompt and the tokens it has generated, all but the last, which it decodes. The
     report then also holds those chunks, and per preemption the index of the first chunk after it and the request's
-    token count at that point (so ``tokens - prompt`` tokens were generated before it)."""
+    token count at that point (so ``tokens - prompt`` tokens were generated before it).
+
+    vLLM counts a request's preemptions. Without that count, a step starting before the tokens the request's previous
+    step computed is one: the ``num_draft_tokens`` drafted tokens a step verifies don't count, since rejected ones are
+    taken back. With asynchronous scheduling a step can start from the position its previous step would reach if every
+    draft were accepted, so only the count tells a preemption from rejected drafts.
+    """
     if num_scheduled_tokens <= 0:
         return
     start = int(request.num_computed_tokens)
     last_end = getattr(request, "_arctic_last_end", None)
-    request._arctic_last_end = start + int(num_scheduled_tokens)
+    request._arctic_last_end = start + int(num_scheduled_tokens) - int(num_draft_tokens)
     prefill_end = max(int(request.num_prompt_tokens), int(getattr(request, "num_tokens", 0)) - 1)
-    preempted = last_end is not None and start < last_end
+    count = getattr(request, "num_preemptions", None)
+    if count is None:
+        preempted = last_end is not None and start < last_end
+    else:
+        preempted = int(count) > getattr(request, "_arctic_num_preemptions", 0)
+        request._arctic_num_preemptions = int(count)
     if start >= prefill_end and not preempted:
         return
     chunks = getattr(request, "_arctic_prefill_chunks", None)
@@ -110,12 +121,13 @@ def ensure_prefill_chunk_report() -> None:
     original_free = Scheduler._free_request
 
     def _update_after_schedule(self, scheduler_output):
+        drafts = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
         for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
             request = self.requests.get(req_id)
             if request is not None:
                 first = getattr(request, "_arctic_prefill_chunks", None) is None
                 preemptions = len(getattr(request, "_arctic_preemptions", None) or ())
-                record_scheduled_chunk(request, num_scheduled)
+                record_scheduled_chunk(request, num_scheduled, len(drafts.get(req_id, ())))
                 started = first and getattr(request, "_arctic_prefill_chunks", None) is not None
                 if started or len(getattr(request, "_arctic_preemptions", None) or ()) > preemptions:
                     block_ids = self.kv_cache_manager.get_block_ids(req_id)

@@ -88,8 +88,31 @@ class AuxOutputWorkerOwnRowsPatch(ArcticPatch[AuxOutputWorkerConnector]):
     _orig_close = AuxOutputWorkerConnector.close
 
     def _commit_output(self, pending):
-        outputs = self._orig_commit_output(pending)
-        return {request_id: self._buffer.own_output(request_id, output) for request_id, output in outputs.items()}
+        buffer = self._buffer
+        read = buffer.read
+
+        def read_through_pending_blocks(request_id, token_start, token_end):
+            # A block completed before the worker has its key stays among the request's pending blocks, outside the
+            # staged tail that the materialization of an output spanning earlier steps reads (seen with MTP drafts).
+            tail = buffer._requests.get(request_id)
+            if tail is not None and tail.block_start <= token_start:
+                return read(request_id, token_start, token_end)
+            parts, position = [], token_start
+            for start, rows in sorted(self._requests[request_id].pending_blocks, key=lambda block: block[0]):
+                end = min(start + len(rows), token_end)
+                if start <= position < end:
+                    parts.append(np.array(rows[position - start : end - start]))
+                    position = end
+            if position < token_end:
+                parts.append(read(request_id, position, token_end))
+            return np.concatenate(parts)
+
+        buffer.read = read_through_pending_blocks
+        try:
+            outputs = self._orig_commit_output(pending)
+        finally:
+            del buffer.read
+        return {request_id: buffer.own_output(request_id, output) for request_id, output in outputs.items()}
 
     def close(self):
         try:

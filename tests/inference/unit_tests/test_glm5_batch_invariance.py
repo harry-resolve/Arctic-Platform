@@ -94,6 +94,46 @@ def test_deterministic_topk_breaks_ties_by_column_and_orders_descending():
     assert torch.equal(a.sort(dim=-1, descending=True).values, a)
 
 
+def test_decode_row_ends_take_per_row_lengths_or_derive_them_for_verified_drafts():
+    import torch
+
+    from arctic_platform.inference.vllm.glm5_batch_invariance import decode_row_ends
+
+    assert decode_row_ends(torch.tensor([[7], [3]], dtype=torch.int32), 1, 2).tolist() == [7, 3]
+    per_row = torch.tensor([[9, 9, 10, 10], [3, 3, 3, 4]], dtype=torch.int32)  # a pool completes inside the step
+    assert decode_row_ends(per_row, 4, 8).tolist() == [9, 9, 10, 10, 3, 3, 3, 4]
+    per_request = torch.tensor([[9], [2]], dtype=torch.int32)
+    assert decode_row_ends(per_request, 4, 8).tolist() == [6, 7, 8, 9, 0, 0, 1, 2]
+
+
+def test_decode_top_k_of_a_step_verifying_drafts_selects_what_one_token_steps_select(monkeypatch):
+    import sys
+    import types
+
+    import torch
+
+    from arctic_platform.inference.vllm import glm5_batch_invariance
+
+    nvidia = types.ModuleType("vllm.models.glm5next.nvidia.sparse_indexer")
+    for name in ("vllm", "vllm.models", "vllm.models.glm5next", "vllm.models.glm5next.nvidia"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, nvidia.__name__, nvidia)
+    sys.modules["vllm.models.glm5next.nvidia"].sparse_indexer = nvidia
+    monkeypatch.setattr(torch.ops, "_C", types.SimpleNamespace(top_k_per_row_prefill=None))
+    glm5_batch_invariance._deterministic_indexer_topk()
+    topk = nvidia.get_indexer_topk("any backend")
+
+    logits = torch.randn(8, 12, generator=torch.Generator().manual_seed(0)).round(decimals=1)
+    seq_lens = torch.tensor([[9, 9, 10, 10], [3, 3, 3, 4]], dtype=torch.int32)  # 2 requests x (token + 3 drafts)
+    verified = torch.empty(8, 4, dtype=torch.int32)
+    topk(logits, seq_lens, 4, verified, 4, 12)
+    for row in range(8):
+        alone = torch.empty(1, 4, dtype=torch.int32)
+        topk(logits[row : row + 1], seq_lens.reshape(-1, 1)[row : row + 1], 1, alone, 4, 12)
+        assert torch.equal(verified[row], alone[0])
+    assert verified[4].tolist()[-1] == -1  # 3 pools for a top-4
+
+
 def test_triton_topk_opt_in_keeps_the_composition_off_cuda(monkeypatch):
     import torch
 
