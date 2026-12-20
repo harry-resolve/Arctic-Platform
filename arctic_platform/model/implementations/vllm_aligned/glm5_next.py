@@ -2945,7 +2945,9 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     import types
 
     masks = kwargs.get("action_masks")
-    if plan is not None and masks is not None and torch.is_grad_enabled() and not checkpoint:
+    group = getattr(model, "_vllm_aligned_sp_group", None)
+    if (plan is not None and torch.is_grad_enabled() and not checkpoint
+            and _any_sp_rank(masks is not None, group, input_ids.device)):  # fmt: skip
         raise NotImplementedError("the action masks index the window, and a turn plan's gradient here flows through "
                                   f"the expanded rows: with action_masks use {PLAN_GRAD_ENV}=exact_ckpt")  # fmt: skip
     backbone = model.model.language_model
@@ -2956,7 +2958,7 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     if routes is not None:
         routes = routes.reshape(-1, *routes.shape[-2:]).to(input_ids.device)
     mode = getattr(model, "_vllm_aligned_backward", "stock")
-    group, local = getattr(model, "_vllm_aligned_sp_group", None), input_ids.numel()
+    local = input_ids.numel()
     if group is not None:
         # Each rank holds a contiguous window of the packed call; concatenated in rank order they are the call.
         routes = _gather_rank_routes(group, routes, local, input_ids.device)
@@ -3079,14 +3081,25 @@ def _checkpointed_logprobs(model: Any, ctx: Any, local_ids: torch.Tensor, labels
     streams, graph = graph.streams, None
     head = {"tensor_parallel": ctx.tp, "temperature": temperature, "fp32": model._vllm_aligned_lm_head_fp32,
             "token_chunk_size": model._vllm_aligned_token_chunk_size}  # fmt: skip
+    rejected = None
     with _phase("lm_head.rows"):
         final = ops.rms_norm(streams.mean(dim=1), backbone.norm.weight, backbone.norm.variance_epsilon, fused=False)
-        graph_logprobs = ops.lm_head_logprobs(final, model.lm_head.weight,
-                                              torch.where(index[window] >= 0, row_labels[window], -100),
-                                              action_masks=masks, **head)  # fmt: skip
+        try:
+            graph_logprobs = ops.lm_head_logprobs(final, model.lm_head.weight,
+                                                  torch.where(index[window] >= 0, row_labels[window], -100),
+                                                  action_masks=masks, **head)  # fmt: skip
+        except ValueError as error:  # e.g. a label the action mask rejects: every SP rank must stop with it
+            rejected = error
+    masked, failed = masks is not None, rejected is not None
+    if group is not None:  # one all-reduce: whether any rank has masks (the branch below), whether any failed
+        flags = torch.tensor([int(masked), int(failed)], dtype=torch.int32, device=hidden.device)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
+        masked, failed = bool(flags[0].item()), bool(flags[1].item())
+    if failed:
+        raise rejected or ValueError("another sequence-parallel rank of this call failed its LM head")
     if turns is None:  # the rows are the exact forward's own tokens: the same bits
         return graph_logprobs
-    if _any_sp_rank(masks is not None, group, hidden.device):
+    if masked:
         with torch.no_grad(), _phase("lm_head"):
             logprobs = _window_logprobs(model, hidden, index, row_labels, local, ctx.sp_chunk or ctx.sp_tokens, group,
                                         masks, head)  # fmt: skip

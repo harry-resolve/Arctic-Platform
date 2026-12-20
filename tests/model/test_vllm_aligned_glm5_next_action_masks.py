@@ -87,8 +87,8 @@ def test_lm_head_logprobs_score_each_constrained_position_under_its_action_mask(
         ops.lm_head_logprobs(hidden.detach(), weight.detach(), labels, action_masks=_masks({3: (False, (63,))}))
 
 
-def _model(weight: torch.Tensor) -> types.SimpleNamespace:
-    backbone = types.SimpleNamespace(layers=[], config=types.SimpleNamespace(),
+def _model(weight: torch.Tensor, embed: torch.nn.Embedding | None = None) -> types.SimpleNamespace:
+    backbone = types.SimpleNamespace(layers=[], config=types.SimpleNamespace(hc_mult=2), embed_tokens=embed,
                                      norm=types.SimpleNamespace(weight=None, variance_epsilon=1e-6))  # fmt: skip
     return types.SimpleNamespace(model=types.SimpleNamespace(language_model=backbone),
                                  lm_head=types.SimpleNamespace(weight=weight), _vllm_aligned_lm_head_fp32=False,
@@ -96,10 +96,12 @@ def _model(weight: torch.Tensor) -> types.SimpleNamespace:
 
 
 def _exact_ckpt(glm5_next, patch, weight: torch.Tensor, expanded: torch.Tensor, index: torch.Tensor | None,
-                call_labels: torch.Tensor, local: int, rank: int, chunk: int, group, masks: dict | None):  # fmt: skip
+                call_labels: torch.Tensor, local: int, rank: int, chunk: int, group, masks: dict | None,
+                embed: torch.nn.Embedding | None = None):  # fmt: skip
     """``_checkpointed_logprobs`` for one rank, with the exact forward's final hidden rows ``expanded`` (the call's
-    expanded spans; the packed call itself without a plan) and its row graph a leaf: the window's exact rows,
-    two identical streams. Returns the logprobs and that leaf."""
+    expanded spans; the packed call itself without a plan). Its row graph is a leaf (the window's exact rows, two
+    identical streams), or with ``embed`` the real ``_RowGraph`` of a model without layers: the window's embeddings.
+    Returns the logprobs and the leaf (None with ``embed``)."""
     window = slice(rank * local, (rank + 1) * local)
     planned = index is not None
     shard = slice(rank * chunk, (rank + 1) * chunk) if planned and group is not None else None
@@ -114,7 +116,8 @@ def _exact_ckpt(glm5_next, patch, weight: torch.Tensor, expanded: torch.Tensor, 
         def step(self, layer, streams):
             raise AssertionError("no layers")
 
-    patch(glm5_next, "_RowGraph", RowGraph)
+    if embed is None:
+        patch(glm5_next, "_RowGraph", RowGraph)
     patch(glm5_next, "_stock_layer_runner", lambda *args, **kwargs: None)
     patch(glm5_next, "aligned_hidden", lambda *args, **kwargs: expanded if shard is None else expanded[shard])
     labels = call_labels if index is None else torch.full((expanded.shape[0],), -100, dtype=torch.long)
@@ -123,10 +126,11 @@ def _exact_ckpt(glm5_next, patch, weight: torch.Tensor, expanded: torch.Tensor, 
     ctx = types.SimpleNamespace(sp_group=group, turns=types.SimpleNamespace(output_index=index) if planned else None,
                                 shard=shard, sp_chunk=chunk if group is not None else 0,
                                 sp_tokens=expanded.shape[0], tp=1, replay={})  # fmt: skip
-    rows_of_call = (torch.zeros_like(call_labels), torch.arange(call_labels.numel()), call_labels, None)
+    ids = torch.arange(call_labels.numel()) + 10
+    rows_of_call = (ids, torch.arange(call_labels.numel()), call_labels, None)
     kwargs = {} if masks is None else {"action_masks": masks}
-    got = glm5_next._checkpointed_logprobs(_model(weight), ctx, None, labels, rows_of_call, local, kwargs, 1.0)
-    return got, leaf
+    got = glm5_next._checkpointed_logprobs(_model(weight, embed), ctx, None, labels, rows_of_call, local, kwargs, 1.0)
+    return got, None if embed is not None else leaf
 
 
 @pytest.mark.parametrize("planned", [True, False])
@@ -156,46 +160,71 @@ def test_exact_ckpt_scores_the_window_under_its_action_masks_in_value_and_gradie
     assert torch.allclose(leaf.grad, ref_leaf.grad, atol=1e-5)
 
 
-def test_a_planned_forward_with_its_gradient_outside_exact_ckpt_refuses_action_masks():
-    from arctic_platform.model.implementations.vllm_aligned import glm5_next
-
-    ids, kwargs = torch.zeros(1, 4, dtype=torch.long), {"action_masks": _masks({0: (True, (1,))})}
-    with torch.enable_grad(), pytest.raises(NotImplementedError, match="exact_ckpt"):
-        glm5_next.aligned_logprobs(None, ids, torch.arange(4)[None], ids, torch.ones(1, 4, dtype=torch.bool), None,
-                                   1.0, kwargs, plan=torch.zeros(1, 4, 1, 3))  # fmt: skip
-
-
-def _gloo_masked_windows(rank: int, size: int, port: int, failures) -> None:
+def _gloo_sp_call(rank: int, size: int, port: int, failures, case: str) -> None:
+    """One SP rank of a planned 2-rank call whose rank 0 alone holds action masks (DSS hands rank 1 none). ``case``:
+    ``values`` (exact_ckpt values, and the gradient through the real ``_RowGraph``), ``rejected`` (rank 0's mask
+    rejects its label: both ranks raise ValueError) or ``refusal`` (a gradient forward outside exact_ckpt: both raise
+    NotImplementedError). A rank that waits in a collective its peer never makes times out after 20 s."""
+    import datetime
     import os
 
     from arctic_platform.model.implementations.vllm_aligned import glm5_next
     from arctic_platform.model.implementations.vllm_aligned import ops
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    torch.distributed.init_process_group("gloo", rank=rank, world_size=size)
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=size, timeout=datetime.timedelta(seconds=20))
+    group = torch.distributed.group.WORLD
     try:
         _cpu_kernels(ops)  # a fresh spawned process: plain setattr
         torch.manual_seed(2)
-        weight = torch.randn(VOCAB, HIDDEN)
+        weight = torch.randn(VOCAB, HIDDEN, requires_grad=True)
+        embed = torch.nn.Embedding(32, HIDDEN)
         expanded = torch.randn(10, HIDDEN)  # the call's expanded spans, 5 rows per rank
         call_labels = torch.tensor([40, 7, 12, 63, 21, 30, 50, 60])
         index = torch.tensor([5, 6, 0, 1, 7, 8, 9, -1])  # rank 0's window takes rows 5 and 6 from rank 1's shard
-        # Only rank 0's window holds constrained positions: DSS hands rank 1 no action masks for its window.
-        entries = {0: (True, (40,)), 2: (False, (12 + 1, 3))} if rank == 0 else {}
-        got, leaf = _exact_ckpt(glm5_next, setattr, weight, expanded, index, call_labels, 4, rank, 5,
-                                torch.distributed.group.WORLD, _masks(entries) if entries else None)  # fmt: skip
+        entries = {} if rank else {0: (False, (40,))} if case == "rejected" else {0: (True, (40,)), 2: (False, (3,))}
+        masks = _masks(entries) if entries else None
+        if case == "refusal":
+            ids = torch.zeros(1, 4, dtype=torch.long)
+            model = types.SimpleNamespace(_vllm_aligned_sp_group=group, model=types.SimpleNamespace(
+                language_model=types.SimpleNamespace(config=types.SimpleNamespace())))  # fmt: skip
+            with torch.enable_grad(), pytest.raises(NotImplementedError, match="exact_ckpt"):
+                glm5_next.aligned_logprobs(model, ids, torch.arange(4)[None], ids, torch.ones(1, 4, dtype=torch.bool),
+                                           None, 1.0, {} if masks is None else {"action_masks": masks},
+                                           plan=torch.zeros(1, 4, 1, 3))  # fmt: skip
+            return
+        def run():
+            return _exact_ckpt(glm5_next, setattr, weight, expanded, index, call_labels, 4, rank, 5, group, masks,
+                               embed)[0]  # fmt: skip
+
+        if case == "rejected":
+            with pytest.raises(ValueError):
+                run()
+            return
+        got = run()
         window = slice(rank * 4, (rank + 1) * 4)
         scored = torch.where(index[window] >= 0, call_labels[window], -100)
-        want = _reference(leaf.detach().mean(dim=1), weight, scored, entries)
+        want = _reference(torch.where((index[window] >= 0)[:, None], expanded[index[window].clamp(min=0)], 0.0),
+                          weight.detach(), scored, entries)  # fmt: skip
         if not torch.allclose(got, want, atol=1e-6) or (rank == 0 and got[0].item() != 0.0):
-            failures.put((rank, got.tolist(), want.tolist()))
-    except Exception as error:  # noqa: BLE001
-        failures.put((rank, repr(error)))
+            failures.put((rank, "value", got.tolist(), want.tolist()))
+        # The gradient is the real row graph's: here the window's embeddings under the masked LM head.
+        got.sum().backward()
+        ref_embed = embed.weight.detach().clone().requires_grad_()
+        ref_weight = weight.detach().clone().requires_grad_()
+        ids = torch.arange(8)[window] + 10
+        _reference(ref_embed[ids], ref_weight, scored, entries).sum().backward()
+        for name, a, b in (("embed", embed.weight.grad, ref_embed.grad), ("lm_head", weight.grad, ref_weight.grad)):
+            if not torch.allclose(a, b, atol=1e-5):
+                failures.put((rank, name, (a - b).abs().max().item()))
+    except BaseException as error:  # noqa: BLE001  (pytest.raises fails with a BaseException subclass)
+        failures.put((rank, case, repr(error)))
     finally:
         torch.distributed.destroy_process_group()
 
 
-def test_sequence_parallel_ranks_score_a_planned_call_under_their_windows_action_masks():
+@pytest.mark.parametrize("case", ["values", "rejected", "refusal"])
+def test_the_sequence_parallel_ranks_of_a_planned_call_whose_masks_only_one_rank_holds(case):
     import socket
 
     import torch.multiprocessing as mp
@@ -206,5 +235,5 @@ def test_sequence_parallel_ranks_score_a_planned_call_under_their_windows_action
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     failures = mp.get_context("spawn").SimpleQueue()
-    mp.start_processes(_gloo_masked_windows, args=(2, port, failures), nprocs=2, start_method="spawn")
+    mp.start_processes(_gloo_sp_call, args=(2, port, failures, case), nprocs=2, start_method="spawn")
     assert failures.empty(), failures.get()
