@@ -1617,12 +1617,13 @@ def test_indexer_topk_rows_have_the_same_bits_for_any_chunk_size(monkeypatch, qu
     pools = int(((cu[1:] - cu[:-1]) // config.index_kpool).sum())
     width = glm5_next.topk_buffer_width(config)
 
-    def topk(chunk_rows):
+    def topk(chunk_rows, rows):
         monkeypatch.setenv(glm5_next.INDEXER_CHUNK_ENV, str(chunk_rows * 12 * pools))
         return glm5_next.indexer_topk(indexer, x, q_c if rows is None else q_c[rows], positions, cu, config, width,
                                       None, rows)  # fmt: skip
 
-    whole = topk(10_000)
+    every = topk(10_000, None)  # the reference for a query subset: the unrestricted call's rows
+    whole = every if rows is None else every[rows]
     assert whole.shape == (x.shape[0] if rows is None else rows.numel(), width)
     # Independent of the scores: a long row is 4 distinct complete pools ascending, then its incomplete pool's tail.
     for row, pos in zip(whole.tolist(), (positions if rows is None else positions[rows]).tolist(), strict=True):
@@ -1633,8 +1634,8 @@ def test_indexer_topk_rows_have_the_same_bits_for_any_chunk_size(monkeypatch, qu
         assert len(chosen) == 4 and chosen[-1] < complete and row[:16] == [p * 4 + j for p in chosen for j in range(4)]
         tail = list(range(complete * 4, pos + 1))
         assert row[16:] == tail + [-1] * (width - 16 - len(tail))
-    for chunk_rows in (1, 2, 3, 7):
-        assert torch.equal(topk(chunk_rows), whole), chunk_rows
+    for chunk_rows in (1, 2, 3, 7, 10_000):
+        assert torch.equal(topk(chunk_rows, rows), whole), chunk_rows
 
 
 def test_indexer_topk_sorts_and_expands_one_chunk_of_rows_at_a_time(monkeypatch):
@@ -1678,6 +1679,7 @@ def _mla_call(monkeypatch, dcp):
     calls = []
 
     def attention(q_rope, k_cache, v_cache, q_v, rows, valid, *, softmax_scale, topk=None, **_):
+        assert (topk is not None) == (dcp > 1), "the DCP kernel at dcp > 1, the plain one at 1"
         calls.append(q_v.shape[0])
         keys = v_cache.reshape(v_cache.shape[0], -1).float()
         out = torch.empty(q_v.shape, dtype=q_v.dtype)
@@ -1696,28 +1698,32 @@ def _mla_call(monkeypatch, dcp):
     monkeypatch.setattr(glm5_next, "_dcp_sparse_mla_kernel", attention)
     monkeypatch.setenv(glm5_next.DCP_ENV, f"{dcp}:1")
     queries = torch.arange(0, x.shape[0], 3)
-    run = lambda: glm5_next.mla_partials(attn, x, positions, cu, config, None, 1, None, [0], queries)  # noqa: E731
-    return run, calls, queries.numel()
+
+    def run(rows=queries):
+        return glm5_next.mla_partials(attn, x, positions, cu, config, None, 1, None, [0], rows)
+
+    return run, calls, queries
 
 
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_mla_partials_have_the_same_bits_for_any_query_chunk_on_the_no_grad_forward(monkeypatch, dcp):
     from arctic_platform.model.implementations.vllm_aligned import glm5_next
 
-    run, _, _ = _mla_call(monkeypatch, dcp)
+    run, _, queries = _mla_call(monkeypatch, dcp)
     with torch.no_grad():
         monkeypatch.setenv(glm5_next.MLA_QUERY_CHUNK_ENV, "10000")
-        whole = run()
-        for chunk in (1, 3, 7):
+        every = run(None)  # the reference for the query subset: the unrestricted call's rows
+        for chunk in (1, 3, 7, 10000):
             monkeypatch.setenv(glm5_next.MLA_QUERY_CHUNK_ENV, str(chunk))
             chunked = run()
-            assert all(torch.equal(a, b) for a, b in zip(chunked, whole, strict=True)), chunk
+            assert all(torch.equal(a, b[queries]) for a, b in zip(chunked, every, strict=True)), chunk
 
 
 def test_mla_partials_attend_one_chunk_of_query_rows_at_a_time_only_without_grad(monkeypatch):
     from arctic_platform.model.implementations.vllm_aligned import glm5_next
 
-    run, calls, rows = _mla_call(monkeypatch, 1)
+    run, calls, queries = _mla_call(monkeypatch, 1)
+    rows = queries.numel()
     monkeypatch.setenv(glm5_next.MLA_QUERY_CHUNK_ENV, "5")
     with torch.no_grad():
         run()
