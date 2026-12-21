@@ -83,6 +83,11 @@ def _batch_invariant():
 # CUBLASLT_WORKSPACE_SIZE=1 from the process's start (no split-K, so the same bits at every row count).
 CUBLASLT_ENV = "ARCTIC_VLLM_ALIGNED_CUBLASLT"
 
+# A tokenizer's vocabulary size, below the model's: the LM head scores every position over the ids below it, the ids
+# at or above it (the model's padding rows) getting -inf, as xgrammar's bitmask gives them wherever a grammar applies.
+# Unset: the full vocabulary.
+VOCAB_LIMIT_ENV = "ARCTIC_VLLM_ALIGNED_VOCAB_LIMIT"
+
 
 def _bi_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """The sampler's batch-invariant bf16 linear: vLLM's Triton persistent matmul, or cuBLASLt (:data:`CUBLASLT_ENV`)."""
@@ -641,9 +646,10 @@ def lm_head_logprobs_kernel(
     fp32: bool = False,
     tensor_parallel: int = 1,
     action_masks=None,
+    vocab_limit: int | None = None,
 ) -> torch.Tensor:
-    """The forward of :func:`lm_head_logprobs` without autograd; ``labels`` must be valid token ids and
-    ``action_masks`` in the LM head's form (``action_masks_to_lm_head``)."""
+    """The forward of :func:`lm_head_logprobs` without autograd; ``labels`` must be valid token ids below
+    ``vocab_limit`` (if any) and ``action_masks`` in the LM head's form (``action_masks_to_lm_head``)."""
     head = _fp32_logits_linear() if fp32 else _bi_linear
     vocab_size = weight.shape[0]
     padded = _padded_vocab(vocab_size, vocab_padding)
@@ -660,6 +666,8 @@ def lm_head_logprobs_kernel(
         logits = torch.cat([head(hidden[start:stop], shard) for shard in shards], dim=-1)[:, :vocab_size]
         if temperature != 1.0:
             logits = logits.float() / torch.tensor(temperature, dtype=torch.float32, device=logits.device)
+        if vocab_limit is not None:
+            logits[:, vocab_limit:] = float("-inf")
         if action_masks is not None:
             # The sampler's grammar bitmask: the tokens a constrained position may not take get -inf before the
             # logprob, as the stock LM head does it (``apply_lm_head_action_masks_``).
@@ -674,14 +682,15 @@ def lm_head_logprobs_kernel(
 class _LMHeadLogprobs(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, labels, temperature, token_chunk_size, vocab_padding, fp32, tensor_parallel,
-                action_masks=None):  # fmt: skip
+                action_masks=None, vocab_limit=None):  # fmt: skip
         out = lm_head_logprobs_kernel(hidden, weight, labels, temperature, token_chunk_size, vocab_padding, fp32,
-                                      tensor_parallel, action_masks)  # fmt: skip
+                                      tensor_parallel, action_masks, vocab_limit)  # fmt: skip
         ctx.save_for_backward(hidden, weight, labels)
         ctx.temperature = temperature
         ctx.token_chunk_size = token_chunk_size
         ctx.fp32 = fp32
         ctx.action_masks = action_masks
+        ctx.vocab_limit = vocab_limit
         return out
 
     @staticmethod
@@ -699,6 +708,8 @@ class _LMHeadLogprobs(torch.autograd.Function):
 
         def chunk_logits(t0, t1, w, v0):
             logits = (hidden[t0:t1].to(compute_dtype) @ w.t()).float().mul_(inv_temperature)
+            if ctx.vocab_limit is not None and v0 + w.shape[0] > ctx.vocab_limit:
+                logits[:, max(ctx.vocab_limit - v0, 0) :] = float("-inf")
             apply_lm_head_action_masks_(logits, token_masks[t0], token_start=0, vocab_start=v0,
                                         vocab_end=v0 + w.shape[0])  # fmt: skip
             return logits
@@ -735,7 +746,7 @@ class _LMHeadLogprobs(torch.autograd.Function):
                 grad_hidden[t0:t1] += (grad_logits @ w).float()
                 grad_w += (grad_logits.t() @ hidden[t0:t1].to(compute_dtype)).float()
             grad_weight[v0:v1] = grad_w.to(weight.dtype)
-        return grad_hidden.to(hidden.dtype), grad_weight, None, None, None, None, None, None, None
+        return grad_hidden.to(hidden.dtype), grad_weight, None, None, None, None, None, None, None, None
 
 
 def lm_head_logprobs(
@@ -765,15 +776,21 @@ def lm_head_logprobs(
     ``action_masks`` (the trainer's packed form, its positions those of ``labels``) are the sampler's grammar
     constraints, applied as the stock LM head applies them: a constrained position's disallowed tokens get -inf
     logits before the logprob and its gradient, a label the mask rejects is an error, and the constraints at -100
-    labels are dropped.
+    labels are dropped. With :data:`VOCAB_LIMIT_ENV` set, every position scores the ids below it only, and a label at
+    or above it is an error.
     """
     ignored = labels == -100
     safe_labels = labels.masked_fill(ignored, 0).to(torch.long)
     masks = filter_lm_head_action_masks(action_masks_to_lm_head(action_masks, device=hidden.device), ~ignored)
     if masks is not None and not masks.has_constraints:
         masks = None
+    vocab_limit = int(os.environ.get(VOCAB_LIMIT_ENV) or weight.shape[0])
+    if not 0 < vocab_limit <= weight.shape[0]:
+        raise ValueError(f"{VOCAB_LIMIT_ENV}={vocab_limit} is outside the LM head's vocabulary of {weight.shape[0]}")
+    if vocab_limit < weight.shape[0] and bool((safe_labels >= vocab_limit).any()):
+        raise ValueError(f"a label is at or above {VOCAB_LIMIT_ENV}={vocab_limit}")
     logprobs = _LMHeadLogprobs.apply(
         hidden, weight, safe_labels, float(temperature), int(token_chunk_size), int(vocab_padding), bool(fp32),
-        int(tensor_parallel), masks,
+        int(tensor_parallel), masks, vocab_limit if vocab_limit < weight.shape[0] else None,
     )  # fmt: skip
     return logprobs.masked_fill(ignored, 0.0)

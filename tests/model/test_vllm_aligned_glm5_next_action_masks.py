@@ -41,16 +41,19 @@ def _masks(entries: dict[int, tuple[bool, tuple[int, ...]]]) -> dict | None:
                                      entries=[(p + 1, allow, ids) for p, (allow, ids) in entries.items()])  # fmt: skip
 
 
-def _reference(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, entries: dict) -> torch.Tensor:
-    """log_softmax of the masked logits at ``labels`` (0 at -100), the stock head's math in plain torch."""
+def _reference(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, entries: dict,
+               limit: int = VOCAB) -> torch.Tensor:  # fmt: skip
+    """log_softmax of the masked logits at ``labels`` (0 at -100), the stock head's math in plain torch; ids at or
+    above ``limit`` are kept out at every position."""
     logits = hidden @ weight.t()
     keep = torch.ones_like(logits, dtype=torch.bool)
+    keep[:, limit:] = False
     for p, (allow, ids) in entries.items():
         if labels[p] == -100:
             continue
         hit = torch.zeros(VOCAB, dtype=torch.bool)
         hit[list(ids)] = True
-        keep[p] = hit if allow else ~hit
+        keep[p] &= hit if allow else ~hit
     logprobs = torch.log_softmax(logits.masked_fill(~keep, float("-inf")), -1)
     return torch.where(labels >= 0, logprobs.gather(1, labels.clamp(min=0)[:, None])[:, 0], 0.0)
 
@@ -85,6 +88,34 @@ def test_lm_head_logprobs_score_each_constrained_position_under_its_action_mask(
 
     with pytest.raises(ValueError, match="action mask rejected sampled token id 63"):
         ops.lm_head_logprobs(hidden.detach(), weight.detach(), labels, action_masks=_masks({3: (False, (63,))}))
+
+
+@pytest.mark.parametrize("entries", [None, {1: (True, (7, 9, 55)), 2: (False, (3, 4, 5, 6))}])
+def test_lm_head_logprobs_under_a_vocab_limit_keep_the_padding_ids_out_of_every_position(entries, monkeypatch):
+    """With the limit set, the ids at or above it get -inf at constrained and free positions alike, with or without
+    action masks: xgrammar denies a tokenizer's padding ids wherever its grammar applies."""
+    from arctic_platform.model.implementations.vllm_aligned import ops
+
+    _cpu_kernels(ops, monkeypatch.setattr)
+    monkeypatch.setattr(ops, "_LM_HEAD_VOCAB_CHUNK", 16)  # the limit falls inside the last slice
+    monkeypatch.setenv(ops.VOCAB_LIMIT_ENV, "90")
+    torch.manual_seed(0)
+    hidden = torch.randn(6, HIDDEN, requires_grad=True)
+    weight = torch.randn(VOCAB, HIDDEN, requires_grad=True)
+    labels = torch.tensor([40, 7, 12, 63, -100, 88])
+    got = ops.lm_head_logprobs(hidden, weight, labels, token_chunk_size=4, action_masks=entries and _masks(entries))
+    ref_hidden, ref_weight = hidden.detach().clone().requires_grad_(), weight.detach().clone().requires_grad_()
+    want = _reference(ref_hidden, ref_weight, labels, entries or {}, limit=90)
+    assert torch.allclose(got, want, atol=1e-6)
+    assert not torch.allclose(got, _reference(hidden.detach(), weight.detach(), labels, entries or {}), atol=1e-4)
+    got.sum().backward()
+    want.sum().backward()
+    assert torch.allclose(hidden.grad, ref_hidden.grad, atol=1e-5)
+    assert torch.allclose(weight.grad, ref_weight.grad, atol=1e-5)
+    assert torch.count_nonzero(weight.grad[90:]) == 0
+
+    with pytest.raises(ValueError, match="at or above ARCTIC_VLLM_ALIGNED_VOCAB_LIMIT=90"):
+        ops.lm_head_logprobs(hidden.detach()[:1], weight.detach(), torch.tensor([95]))
 
 
 def _model(weight: torch.Tensor, embed: torch.nn.Embedding | None = None) -> types.SimpleNamespace:
