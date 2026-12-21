@@ -12,6 +12,8 @@ def _new_worker(worker_cls):
     worker._active_lora_name = None
     worker._active_lora_is_3d = False
     worker._grammar_stop_token_ids = ()
+    worker._grammar_vocab_size = None
+    worker._chat_only_reasoner = False
     worker._stream_cleanup_failed = False
     worker._engine_streams = {}
     return worker
@@ -77,6 +79,8 @@ class _FakeCompiler:
         return _FakeCompiledGrammar(kind="grammar", spec=spec, allowed=[{7}])
 
     def compile_structural_tag(self, spec, triggers=None):
+        if '"any": true' in str(spec):  # every id of _FakeTokenizer, as outside a tag
+            return _FakeCompiledGrammar(kind="structural_tag", spec=spec, allowed=[set(range(16))])
         if '"full": true' in str(spec):
             return _FakeCompiledGrammar(
                 kind="structural_tag",
@@ -579,6 +583,69 @@ def test_worker_replays_action_masks_with_raw_completion_token_ids(monkeypatch):
     assert result["content_token_ids"] == [5, 6]
     assert captured["completion_token_ids"] == [10, 12, 11, 5, 6]
     assert result["action_masks"]["seq_len"] == 7
+
+
+def test_worker_replays_beside_a_chat_only_reasoner_from_the_first_token_over_the_engine_vocab(monkeypatch):
+    from arctic_platform.inference.server import action_mask_replay
+    from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
+
+    WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+    captured = {}
+
+    def fake_build_action_masks_for_output(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(action_mask_replay, "build_action_masks_for_output", fake_build_action_masks_for_output)
+
+    async def fake_generate_once(*args, **kwargs):
+        choice = SimpleNamespace(text="<think>r</think>ok", token_ids=[10, 12, 11, 7], finish_reason="stop", logprobs=None)
+        return SimpleNamespace(outputs=[choice], prompt_token_ids=[1, 10], num_cached_tokens=0, prompt_logprobs=None)
+
+    worker_instance = _new_worker(WorkerClass)
+    worker_instance.state = WorkerLifecycleState.READY
+    worker_instance._router_replay_tx = None
+    worker_instance._replica_label = None
+    worker_instance._reasoning_parser = SimpleNamespace(is_reasoning_end=lambda _ids: False)
+    worker_instance._return_reasoning_content = False
+    worker_instance._structured_outputs_enabled_in_reasoning = False
+    worker_instance._chat_only_reasoner = True
+    worker_instance._grammar_vocab_size = 20
+    worker_instance._generate_once = fake_generate_once
+    worker_instance.llm = SimpleNamespace(get_tokenizer=lambda: object())
+
+    asyncio.run(
+        worker_instance.generate(
+            [1, 10],
+            {"structured_outputs": {"structural_tag": '{"any": true}'}, "return_action_masks": True, "max_tokens": 4},
+        )
+    )
+
+    # the engine got reasoning_ended=True, so its grammar applied through the reasoning
+    assert captured["reasoning_ended"] is True
+    assert captured["vocab_size"] == 20
+
+
+def test_replay_masks_the_engine_vocabulary_past_the_tokenizers_wherever_the_grammar_applies(monkeypatch):
+    replay = _install_fake_replay(monkeypatch)
+    kwargs = dict(
+        prompt_token_ids=[1, 2],
+        completion_token_ids=[5, 6, 7],
+        text="{}ok",
+        sampling_params=SimpleNamespace(structured_outputs=SimpleNamespace(structural_tag='{"any": true}')),
+        tokenizer=_FakeTokenizer(),
+        reasoning_ended=True,
+    )
+
+    # over the tokenizer's 16 ids every position allows every id: nothing to mask
+    assert replay.build_action_masks_for_output(**kwargs)["positions"] == []
+    # the engine's bitmask spans the model's 20: the 4 padding ids are denied at every position
+    masks = replay.build_action_masks_for_output(**kwargs, vocab_size=20)
+    assert masks["vocab_size"] == 20
+    assert masks["positions"] == [2, 3, 4]
+    assert masks["set_indices"] == [0, 0, 0]
+    assert masks["set_modes_allow"] == [False]
+    assert masks["token_ids"] == [16, 17, 18, 19]
 
 
 def test_replays_action_masks_from_structured_output(monkeypatch):

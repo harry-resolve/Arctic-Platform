@@ -175,14 +175,16 @@ def _tokenizer_vocab_size(tokenizer: Any) -> int:
     return int(vocab_size)
 
 
-def _compiler_for_tokenizer(tokenizer: Any) -> tuple[object, int]:
-    key = id(tokenizer)
+def _compiler_for_tokenizer(tokenizer: Any, engine_vocab_size: int | None = None) -> tuple[object, int]:
+    """The replay's compiler and the vocabulary size it masks over: ``engine_vocab_size`` (the model's, as vLLM's
+    XgrammarBackend sizes a Hugging Face tokenizer's info) or else the tokenizer's own."""
+    key = (id(tokenizer), engine_vocab_size)
     cached = _TOKENIZER_CONTEXTS.get(key)
     if cached is not None and cached[0] is tokenizer:
         return cached[1], cached[2]
 
     xgr = _xgrammar()
-    vocab_size = _tokenizer_vocab_size(tokenizer)
+    vocab_size = engine_vocab_size or _tokenizer_vocab_size(tokenizer)
     tokenizer_info = None
     try:
         from vllm.utils.mistral import is_mistral_tokenizer
@@ -281,18 +283,18 @@ def _structured_output_hash(params: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def _compiled_grammar(tokenizer: Any, params: Any) -> _ReplayGrammar | None:
+def _compiled_grammar(tokenizer: Any, params: Any, engine_vocab_size: int | None = None) -> _ReplayGrammar | None:
     key = _structured_output_key(params)
     if key is None:
         return None
 
-    cache_key = (id(tokenizer), key)
+    cache_key = (id(tokenizer), key, engine_vocab_size)
     cached = _COMPILED_GRAMMARS.pop(cache_key, None)
     if cached is not None:
         _COMPILED_GRAMMARS[cache_key] = cached
         return cached
 
-    compiler, vocab_size = _compiler_for_tokenizer(tokenizer)
+    compiler, vocab_size = _compiler_for_tokenizer(tokenizer, engine_vocab_size)
     kind, spec, disable_any_whitespace = key
     xgr = _xgrammar()
     try:
@@ -650,9 +652,13 @@ def build_action_masks_for_output(
     reasoning_ended: bool | None = None,
     structured_outputs_enabled_in_reasoning: bool = False,
     grammar_stop_token_ids: Sequence[int] = (),
+    vocab_size: int | None = None,
 ) -> ActionMasks | None:
+    """The action masks the live grammar applied to a completion. ``vocab_size`` is the engine's (the model's): a
+    grammar never allows the ids past a tokenizer's own, so where the model pads its vocabulary every position the
+    grammar applies at carries a mask, whose ids at and above the tokenizer's are denied."""
     structured_outputs = getattr(sampling_params, "structured_outputs", None)
-    replay_grammar = _compiled_grammar(tokenizer, structured_outputs)
+    replay_grammar = _compiled_grammar(tokenizer, structured_outputs, vocab_size)
     if replay_grammar is None:
         return None
 

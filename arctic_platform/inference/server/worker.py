@@ -983,6 +983,8 @@ class InferenceWorker(StreamingWorkerMixin):
         self._return_reasoning_content = False
         self._structured_outputs_enabled_in_reasoning = False
         self._grammar_stop_token_ids: tuple[int, ...] = ()
+        # The vocabulary the engine's grammar bitmask covers: the model's, past the tokenizer's where it pads.
+        self._grammar_vocab_size: int | None = None
         self._active_lora_int_id: int | None = None
         self._active_lora_name: str | None = None
         self._active_lora_is_3d: bool = False
@@ -1214,6 +1216,7 @@ class InferenceWorker(StreamingWorkerMixin):
         if not vllm_config.model_config.skip_tokenizer_init:
             self._grammar_stop_token_ids = _grammar_stop_token_ids(
                 vllm_config, self.llm.get_tokenizer())
+            self._grammar_vocab_size = vllm_config.model_config.get_vocab_size()
         self._maybe_init_reasoning_parser(reasoning_parser_name)
         if lora_adapter_path:
             await self._load_checkpoint_lora_adapter(lora_adapter_path)
@@ -1501,9 +1504,12 @@ class InferenceWorker(StreamingWorkerMixin):
             sampling_params=sampling_params,
             tokenizer=self.llm.get_tokenizer(),
             reasoning_parser=self._reasoning_parser,
-            reasoning_ended=reasoning_ended,
+            # What the engine was told (_generate_once): beside a chat-only reasoner the grammar applied from the
+            # first token, through any reasoning.
+            reasoning_ended=True if self._chat_only_reasoner else reasoning_ended,
             structured_outputs_enabled_in_reasoning=self._structured_outputs_enabled_in_reasoning,
             grammar_stop_token_ids=grammar_stop_token_ids,
+            vocab_size=self._grammar_vocab_size,
         )
 
     def _supply_route_history(self, prefix_id: str | None, params: Any) -> Any:
