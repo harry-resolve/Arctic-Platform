@@ -1564,7 +1564,12 @@ def _fake_indexer_kernels(monkeypatch):
         return out
 
     sort = sparse_topk_order.sort_topk_ids
-    monkeypatch.setattr(sparse_topk_order, "sort_topk_ids", lambda ids: (seen["sort"].append(ids.shape[0]), sort(ids))[1])
+
+    def counted_sort(ids):
+        seen["sort"].append(ids.shape[0])
+        return sort(ids)
+
+    monkeypatch.setattr(sparse_topk_order, "sort_topk_ids", counted_sort)
     kpool = types.SimpleNamespace(
         fwht128_quant_fp8=lambda q: (q.float(), torch.ones(q.shape[0], 1)),
         kpool_compress_and_write_cache=compress,
@@ -1617,7 +1622,16 @@ def test_indexer_topk_rows_have_the_same_bits_for_any_chunk_size(monkeypatch, qu
         return glm5_next.indexer_topk(indexer, x, q_c, positions, cu, config, width, None, rows)
 
     whole = topk(10_000)
-    assert (whole[:, :16] >= 0).any() and whole.shape == (x.shape[0] if rows is None else rows.numel(), width)
+    assert whole.shape == (x.shape[0] if rows is None else rows.numel(), width)
+    # Independent of the scores: a long row is 4 distinct complete pools ascending, then its incomplete pool's tail.
+    for row, pos in zip(whole.tolist(), (positions if rows is None else positions[rows]).tolist(), strict=True):
+        if pos < config.index_topk:
+            continue
+        complete = (pos + 1) // 4
+        chosen = sorted({token // 4 for token in row[:16]})
+        assert len(chosen) == 4 and chosen[-1] < complete and row[:16] == [p * 4 + j for p in chosen for j in range(4)]
+        tail = list(range(complete * 4, pos + 1))
+        assert row[16:] == tail + [-1] * (width - 16 - len(tail))
     for chunk_rows in (1, 2, 3, 7):
         assert torch.equal(topk(chunk_rows), whole), chunk_rows
 

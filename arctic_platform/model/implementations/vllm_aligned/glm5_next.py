@@ -1164,8 +1164,8 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
         deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk)
         del logits
         # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
-        expanded = kpool_ops.expand_pools_and_append_tail(sort_topk_ids(pool_topk),
-                                                          (query_positions[rows_part] + 1).to(torch.int32), kpool)  # fmt: skip
+        seq_lens = (query_positions[rows_part] + 1).to(torch.int32)
+        expanded = kpool_ops.expand_pools_and_append_tail(sort_topk_ids(pool_topk), seq_lens, kpool)
         rows = torch.full((rows_part.numel(), width), -1, dtype=torch.int32, device=x.device)
         rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
         out[rows_part] = rows
