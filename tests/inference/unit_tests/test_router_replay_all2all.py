@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import logging
 import pickle
@@ -89,7 +90,7 @@ class _FakeNCCL:
     def group_end(self):
         pass
 
-    def send(self, tensor, dst):
+    def send(self, tensor, dst, stream=None):
         self.sent.append((dst, tensor.clone()))
         self.ops_per_fuse[-1].append(("send", dst, tensor.numel()))
 
@@ -501,13 +502,15 @@ class _PairNCCL(_FakeNCCL):
 @pytest.fixture
 def device_buffers(monkeypatch):
     """Tensors allocated on ``cuda`` are held on the host here; ``peak`` is the most bytes of them alive at once."""
-    empty, live, state = torch.empty, weakref.WeakSet(), SimpleNamespace(peak=0)
+    empty, live = torch.empty, weakref.WeakSet()
+    state = SimpleNamespace(peak=0, allocations=0, live_bytes=lambda: sum(t.nbytes for t in live))
 
     def on_device(*args, device=None, **kwargs):
         if device is None or torch.device(device).type != "cuda":
             return empty(*args, device=device, **kwargs)
         buf = empty(*args, **kwargs)
         live.add(buf)
+        state.allocations += 1
         state.peak = max(state.peak, sum(t.nbytes for t in live))
         return buf
 
@@ -650,3 +653,69 @@ def test_a_receiver_advertises_the_senders_budget_only_for_a_cache_off_the_nccl_
     assert budget is not None
     assert group._build_recv_manifest(["rr1:a"], cache_device=host).staging_bytes == budget
     assert group._build_recv_manifest(["rr1:a"], cache_device=nccl_device).staging_bytes is None
+
+
+@pytest.fixture
+def host_staging(monkeypatch, device_buffers):
+    """A staged send's CUDA streams, events and pinned chunks, run on the host."""
+
+    class _Stream:
+        def synchronize(self):
+            pass
+
+        def wait_event(self, event):
+            pass
+
+    class _Event:
+        def record(self, stream=None):
+            pass
+
+        def synchronize(self):
+            pass
+
+    stream = _Stream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *_a, **_k: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_a: (1 << 30, 1 << 31))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *_a: 0)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None, raising=False)
+    monkeypatch.setattr(all2all, "_pinned_host_buffer", lambda nbytes: torch.zeros(nbytes, dtype=torch.uint8))
+    monkeypatch.setattr(all2all, "_PINNED_CHUNK_BYTES", 8)  # several chunk flushes per round
+    return device_buffers
+
+
+def _staged_send(captures, budget):
+    """Send ``captures`` from a host TX cache through a sender whose NCCL device is ``cuda:0``."""
+    tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+    for sid, capture in captures.items():
+        tx.put(sid, capture)
+    sender = _group("sender", 1, [_receiver(0, list(captures)), _sender(1, [])], device="cuda:0", staging_bytes=budget)
+    assert sender.send(tx) == {"tensors_sent": len(captures)}
+    return sender
+
+
+def test_a_staged_send_reuses_two_device_buffers_however_many_rounds_it_sends(host_staging):
+    captures = {f"rr1:{i}": torch.full((4, 2, 2), i, dtype=torch.uint8) for i in range(8)}
+    sender = _staged_send(captures, budget=32)
+
+    assert sender.stats()["n_rounds"] == 4  # two 16-byte captures per round
+    assert host_staging.allocations == 2  # one buffer per pipeline slot, not one per round
+    assert host_staging.live_bytes() == 0  # and the send hands both back
+    assert [wire.reshape(-1).tolist() for _, wire in sender.nccl.sent] == [
+        capture.reshape(-1).tolist() for capture in captures.values()
+    ]
+
+
+def test_staged_rounds_of_different_sizes_leave_exact_through_reused_buffers(host_staging):
+    lengths = [1, 4, 2, 4, 1, 3, 4, 2, 1]  # rounds shrink and grow, so a reused buffer is sliced and regrown
+    captures = {
+        f"rr1:{i}": (torch.arange(n * 4) + 11 * i).to(torch.uint8).reshape(n, 2, 2) for i, n in enumerate(lengths)
+    }
+    sender = _staged_send(captures, budget=24)
+
+    sent = {i: wire.reshape(-1).tolist() for i, (_, wire) in enumerate(sender.nccl.sent)}
+    assert sent == {i: capture.reshape(-1).tolist() for i, capture in enumerate(captures.values())}
