@@ -332,11 +332,10 @@ class _PinnedStager:
         """Slot ``slot``'s device buffer holding the flat uint8 ``sources`` back to back, and the event after its
         last copy. The caller stages into a slot only once the round last sent from it is off the wire."""
         nbytes = sum(src.numel() for src in sources)
-        slab = self._slabs[slot]
-        if slab is None or slab.numel() < nbytes:
-            self._slabs[slot] = None  # free the smaller buffer before the larger one allocates
-            slab = self._slabs[slot] = _device_buffer(nbytes, self.device, self.stream, send_stream)
-        out = slab[:nbytes]
+        if self.capacity(slot) < nbytes:
+            self.drop(slot)  # the smaller buffer must be gone before the larger one allocates
+            self._slabs[slot] = _device_buffer(nbytes, self.device, self.stream, send_stream)
+        out = self._slabs[slot][:nbytes]
         at = filled = 0
         for src in sources:
             pos = 0
@@ -354,6 +353,13 @@ class _PinnedStager:
         ready = torch.cuda.Event()
         ready.record(self.stream)
         return out, ready
+
+    def capacity(self, slot: int) -> int:
+        slab = self._slabs[slot]
+        return 0 if slab is None else slab.numel()
+
+    def drop(self, slot: int) -> None:
+        self._slabs[slot] = None
 
     def release(self) -> None:
         """Drop both device buffers, so the send's staging memory can go back to the engine."""
@@ -940,14 +946,19 @@ class RouterReplayGroup:
                     self.nccl.send(buf[at:end].view(op.wire_shape), dst=op.recv_rank, stream=send_stream)
                 at = end
             self.nccl.group_end()
+            if k + 2 < len(my_rounds) and sizes[k + 2] > self._stager.capacity(k % 2):
+                self._stager.drop(k % 2)  # round k+2 outgrows this slot: free it behind round k, as before
             del buf  # Queue the allocator's record_stream event before marking this round complete.
             sent = torch.cuda.Event()
             sent.record(send_stream)
             if previous_sent is not None:
                 previous_sent.synchronize()  # round k-1 is off the wire, so the next stage can reuse its memory
             previous_sent = sent
-            if k + 1 < len(my_rounds) and sizes[k] + sizes[k + 1] > 2 * budget:
-                sent.synchronize()  # an oversize capture: the two rounds do not fit the budget together
+            held = self._stager.capacity(k % 2)
+            needed = max(self._stager.capacity((k + 1) % 2), sizes[k + 1]) if k + 1 < len(my_rounds) else 0
+            if held + needed > 2 * budget:
+                sent.synchronize()  # the two slots do not fit the budget together: free round k's first
+                self._stager.drop(k % 2)
         previous_sent.synchronize()
         return sum(sizes)
 
