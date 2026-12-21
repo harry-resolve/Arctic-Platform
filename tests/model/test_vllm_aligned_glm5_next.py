@@ -1619,7 +1619,8 @@ def test_indexer_topk_rows_have_the_same_bits_for_any_chunk_size(monkeypatch, qu
 
     def topk(chunk_rows):
         monkeypatch.setenv(glm5_next.INDEXER_CHUNK_ENV, str(chunk_rows * 12 * pools))
-        return glm5_next.indexer_topk(indexer, x, q_c, positions, cu, config, width, None, rows)
+        return glm5_next.indexer_topk(indexer, x, q_c if rows is None else q_c[rows], positions, cu, config, width,
+                                      None, rows)  # fmt: skip
 
     whole = topk(10_000)
     assert whole.shape == (x.shape[0] if rows is None else rows.numel(), width)
@@ -1648,3 +1649,79 @@ def test_indexer_topk_sorts_and_expands_one_chunk_of_rows_at_a_time(monkeypatch)
     long_rows = int((positions >= config.index_topk).sum())
     assert sum(seen["sort"]) == sum(seen["expand"]) == long_rows  # every long row, once
     assert max(seen["sort"]) <= 5 and max(seen["expand"]) <= 5  # the sort's int64 indices scale with the chunk
+
+
+def _mla_call(monkeypatch, dcp):
+    """A sparse-MLA layer on :func:`_indexer_call`'s two requests, with row-independent stand-ins for the q/kv norm and
+    the sparse attention kernels; ``calls`` records how many query rows each attention call is handed."""
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    _fake_indexer_kernels(monkeypatch)
+    indexer, x, q_c, positions, cu, index_config = _indexer_call()
+    hidden, q_lora, heads, nope, value, latent = x.shape[1], q_c.shape[1], 4, 8, 8, 64
+    config = types.SimpleNamespace(**vars(index_config), num_attention_heads=heads, kv_lora_rank=latent,
+                                   qk_rope_head_dim=0, qk_nope_head_dim=nope, v_head_dim=value, q_lora_rank=q_lora,
+                                   mla_use_nope=True)  # fmt: skip
+
+    def linear(rows_out, cols_in):
+        return types.SimpleNamespace(weight=torch.randn(rows_out, cols_in, dtype=torch.bfloat16) / cols_in**0.5)
+
+    attn = types.SimpleNamespace(
+        q_a_proj=linear(q_lora, hidden), kv_a_proj_with_mqa=linear(latent, hidden),
+        q_b_proj=linear(heads * nope, q_lora), kv_b_proj=linear(heads * (nope + value), latent),
+        o_proj=linear(hidden, heads * value), indexer=indexer,
+        q_a_layernorm=types.SimpleNamespace(weight=torch.ones(q_lora), variance_epsilon=1e-6),
+        kv_a_layernorm=types.SimpleNamespace(weight=torch.ones(latent)),
+    )  # fmt: skip
+    calls = []
+
+    def attention(q_rope, k_cache, v_cache, q_v, rows, valid, *, softmax_scale, topk=None, **_):
+        calls.append(q_v.shape[0])
+        keys = v_cache.reshape(v_cache.shape[0], -1).float()
+        out = torch.empty(q_v.shape, dtype=q_v.dtype)
+        for row in range(q_v.shape[0]):
+            picked = keys[rows[row, : int(valid[row])].long()]
+            out[row] = (q_v[row].float() * picked.mean(0) * softmax_scale).to(q_v.dtype)
+            if topk is not None:  # the DCP kernel reads the request-relative top-k beside the packed rows
+                out[row] += topk[row].float().sum() * 1e-3
+        return out
+
+    def norm(t, w):
+        return (t.float() * torch.rsqrt(t.float().pow(2).mean(-1, keepdim=True) + 1e-6) * w).to(t.dtype)
+
+    monkeypatch.setattr(glm5_next, "_q_kv_norm_kernel", lambda q, kv, wq, wkv, *, eps: (norm(q, wq), norm(kv, wkv)))
+    monkeypatch.setattr(glm5_next, "_sparse_mla_kernel", attention)
+    monkeypatch.setattr(glm5_next, "_dcp_sparse_mla_kernel", attention)
+    monkeypatch.setenv(glm5_next.DCP_ENV, f"{dcp}:1")
+    queries = torch.arange(0, x.shape[0], 3)
+    run = lambda: glm5_next.mla_partials(attn, x, positions, cu, config, None, 1, None, [0], queries)  # noqa: E731
+    return run, calls, queries.numel()
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+def test_mla_partials_have_the_same_bits_for_any_query_chunk_on_the_no_grad_forward(monkeypatch, dcp):
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    run, _, _ = _mla_call(monkeypatch, dcp)
+    with torch.no_grad():
+        monkeypatch.setenv(glm5_next.MLA_QUERY_CHUNK_ENV, "10000")
+        whole = run()
+        for chunk in (1, 3, 7):
+            monkeypatch.setenv(glm5_next.MLA_QUERY_CHUNK_ENV, str(chunk))
+            chunked = run()
+            assert all(torch.equal(a, b) for a, b in zip(chunked, whole, strict=True)), chunk
+
+
+def test_mla_partials_attend_one_chunk_of_query_rows_at_a_time_only_without_grad(monkeypatch):
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    run, calls, rows = _mla_call(monkeypatch, 1)
+    monkeypatch.setenv(glm5_next.MLA_QUERY_CHUNK_ENV, "5")
+    with torch.no_grad():
+        run()
+    assert sum(calls) == rows and max(calls) <= 5
+    calls.clear()
+    run()  # with grad the per-op backward needs the one call
+    assert calls == [rows]
