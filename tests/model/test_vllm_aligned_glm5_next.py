@@ -770,6 +770,31 @@ def test_replay_mask_takes_distinct_in_range_routes_only():
     assert replay_mask(routes, 16).tolist() == [True, False, False, False, False]
 
 
+def test_rows_a_client_marks_unplanned_are_logged_and_refused_when_plans_are_required(monkeypatch, caplog):
+    import logging
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import PREFILL
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import RESUME
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import UNPLANNED_ROW
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import parse_row
+
+    plan = torch.zeros((2, 8, 1, 3), dtype=torch.int32)
+    plan[..., 0, 0] = PREFILL
+    plan[1, 0, 0, RESUME] = UNPLANNED_ROW  # the client fell back to replaying the second row as one prefill
+    assert parse_row(plan[1], row=1, block_size=4)[0].resume_column is None
+    with caplog.at_level(logging.WARNING):
+        glm5_next._check_plan_coverage(plan)
+    assert "1 row(s) of this call trained without a turn plan" in caplog.text
+    glm5_next._check_plan_coverage(None)  # a plan-free call is fine unless plans are required
+    monkeypatch.setenv(glm5_next.REQUIRE_PLANS_ENV, "1")
+    for refused in (plan, None):
+        with pytest.raises(ValueError, match=glm5_next.REQUIRE_PLANS_ENV):
+            glm5_next._check_plan_coverage(refused)
+    plan[1, 0, 0, RESUME] = 0
+    glm5_next._check_plan_coverage(plan)
+
+
 def test_indexer_row_chunk_bounds_scores_and_keys_per_chunk():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import indexer_row_chunk
 

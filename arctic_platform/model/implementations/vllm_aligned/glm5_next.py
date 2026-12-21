@@ -127,6 +127,9 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # the rows from the exact input, with the exact forward's experts and its own sparse top-k. A call no rank's plan
 # computes falls back as in "stock_all".
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
+# "1": refuse a logprob call without a turn plan, or with a row its client marked unplanned (turn_plan.UNPLANNED_ROW),
+# instead of scoring it as a plan-free forward or a one-prefill row.
+REQUIRE_PLANS_ENV = "ARCTIC_VLLM_ALIGNED_REQUIRE_PLANS"
 PLAN_COMPARE_CALLS = 2
 # "size:interleave": the sampler's decode context parallelism (decode_context_parallel_size and
 # cp_kv_cache_interleave_size, its comm backend "a2a"); sparse MLA then attends per KV shard and merges as it does
@@ -3175,6 +3178,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
         )
     if labels is None or input_ids is None:
         raise ValueError("dss_compute_logprobs requires input_ids and labels")
+    _check_plan_coverage(plan)
     if position_ids is None:
         position_ids = torch.arange(input_ids.shape[-1], device=input_ids.device).expand_as(input_ids)
     labels = labels.to(input_ids.device)
@@ -3227,6 +3231,23 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
 
 
 _PLAN_CALLS = [0]
+
+
+def _check_plan_coverage(plan: torch.Tensor | None) -> None:
+    """Log the rows of this rank's part of a call that the client marked unplanned; under ``REQUIRE_PLANS_ENV`` refuse
+    the call, on every rank, when any rank has such a row or no plan."""
+    import logging
+
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import RESUME
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import UNPLANNED_ROW
+
+    unplanned = 0 if plan is None else int((plan[..., 0, RESUME] == UNPLANNED_ROW).sum())
+    if unplanned:
+        logging.getLogger(__name__).warning("vllm_aligned: %d row(s) of this call trained without a turn plan "
+                                            "(marked unplanned by the client)", unplanned)  # fmt: skip
+    if os.environ.get(REQUIRE_PLANS_ENV, "0") == "1" and _any_rank(plan is None or unplanned > 0):
+        raise ValueError(f"{REQUIRE_PLANS_ENV}=1: a rank of this call has no turn plan or a row its client could not "
+                         "plan")  # fmt: skip
 
 
 def _register_expert_replicas(model: Any) -> None:
