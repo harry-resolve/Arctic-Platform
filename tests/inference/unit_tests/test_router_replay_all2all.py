@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import itertools
 import logging
 import pickle
 import random
@@ -750,7 +751,7 @@ def _per_round_peak(sender, budget):
     """The device bytes the per-round allocation held at most: two adjacent rounds while they fit twice the budget,
     else each round alone (the send waits for the first)."""
     sizes = [sum(n for _, _, n in ops) for ops in sender.nccl.ops_per_fuse]
-    pairs = [a + b if a + b <= 2 * budget else max(a, b) for a, b in zip(sizes, sizes[1:])]
+    pairs = [a + b if a + b <= 2 * budget else max(a, b) for a, b in itertools.pairwise(sizes)]
     return max(pairs or sizes)
 
 
