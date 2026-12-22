@@ -663,10 +663,12 @@ def test_kda_steps_resume_from_the_providers_state_and_run_one_token_chunks_as_d
     ]
 
 
-@pytest.mark.parametrize("decoded", [2, 5, 8])
-def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_last_inputs(decoded):
-    """The provider decodes ``decoded`` tokens beside a span decoding 8 (the call's length bucket); a span resuming at
-    the end of that decode run convolves the provider's last inputs, as the exact backward's reference does."""
+@pytest.mark.parametrize("run", [3, 5, 8])
+def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_last_inputs(run, monkeypatch):
+    """The provider decodes ``run`` tokens in one step beside a span decoding 8 (the call's length bucket); a span
+    resuming at the end of that run convolves the provider's last inputs, as the exact backward's reference does.
+    One-token prefills fold into decode, so every call is ``causal_conv1d_update`` (``causal_conv1d_fn``'s launch grid
+    does not run under the Triton interpreter)."""
     pytest.importorskip("vllm.model_executor.layers.mamba.ops.causal_conv1d")
     if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("vLLM's conv kernels are Triton: run on a GPU or with TRITON_INTERPRET=1")
@@ -675,14 +677,14 @@ def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_la
     from arctic_platform.model.implementations.vllm_aligned.glm5_next_backward import ref_causal_conv_silu
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    end = 4 + decoded
-    spans = [(0, [(False, 0, 4), (True, 4, end)], None),
-             (end, [(False, 0, 4), (True, 4, 12)], None),
-             (end + 12, [(False, 0, 3)], (0, end))]  # fmt: skip
+    spans = [(0, [(False, 0, 1), (True, 1, run)], None),
+             (run, [(False, 0, 1), (True, 1, 8)], None),
+             (run + 8, [(False, 0, 1), (True, 1, 3)], (0, run))]  # fmt: skip
     layout = _kda_steps_layout(spans, device)
+    assert [(step.decode, step.exports) for step in layout.steps] == [(True, [(1, (0, run))]), (True, [])]
     torch.manual_seed(0)
-    qkv, weight = torch.randn(end + 15, 6, device=device), torch.randn(6, 4, device=device)
-    cu = torch.tensor([0, end, end + 12, end + 15], device=device)
+    qkv, weight = torch.randn(run + 11, 6, device=device), torch.randn(6, 4, device=device)
+    cu = torch.tensor([0, run, run + 8, run + 11], device=device)
     out = _kda_conv_kernel(qkv, weight, layout=layout)
     assert torch.allclose(out, ref_causal_conv_silu(qkv, weight, cu, layout=layout), atol=1e-5)
 
