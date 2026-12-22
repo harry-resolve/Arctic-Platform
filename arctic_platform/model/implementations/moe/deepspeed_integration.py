@@ -594,8 +594,7 @@ def _gather_ep_weight_to_cpu(
         if staged:
             copiers = resources.enter_context(ThreadPoolExecutor(_HOST_COPY_THREADS, thread_name_prefix="export-copy"))
             # Two buffers: one is filed into the output while the other takes the next piece.
-            # Always whole pieces, so every tensor reuses the same two blocks of the pinned-memory cache.
-            stages = [torch.empty(max_gather_bytes, dtype=torch.uint8, pin_memory=local.is_cuda) for _ in range(2)]
+            stages = [torch.empty(gathered.numel(), dtype=torch.uint8, pin_memory=local.is_cuda) for _ in range(2)]
             filing: list[list] = [[], []]
             rank_sets = [range(first, ep_size, _HOST_COPY_THREADS) for first in range(min(_HOST_COPY_THREADS, ep_size))]
         for index, offset in enumerate(range(0, flat.numel(), chunk_elements)):
