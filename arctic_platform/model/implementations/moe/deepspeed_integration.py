@@ -239,7 +239,8 @@ def build_iter_full_hf_weights(model: nn.Module):
             full = _gather_to_master(local.view(torch.uint8), world, ep_group, is_master, seconds)
             return None if full is None else full.view(local.dtype)
         device = torch.device("cuda", torch.cuda.current_device()) if local.is_pinned() else local.device
-        counts = _shard_rows(local, world, ep_group, device)
+        with seconds.timed("collective"):
+            counts = _shard_rows(local, world, ep_group, device)
         rows, total = max(counts), sum(counts)
         offsets = [sum(counts[:rank]) for rank in range(world)]
         if local.shape[0] < rows:
@@ -361,6 +362,7 @@ def build_iter_full_hf_weights(model: nn.Module):
                 for item in export_layer(index, by_layer[index]):
                     with seconds.timed("consumer"):
                         yield item
+                    del item  # not kept while the next layer is gathered: it can be a view of a whole expert stack
         if is_master:
             wall = time.perf_counter() - started
             timed = seconds.collective + seconds.to_host + seconds.host_wait + seconds.reorder + seconds.consumer
