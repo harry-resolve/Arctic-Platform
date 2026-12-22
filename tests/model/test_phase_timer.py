@@ -168,7 +168,10 @@ def test_a_profiled_call_logs_every_phase_and_changes_no_value(monkeypatch, capl
     monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
     monkeypatch.setenv(phase_timer.PROFILE_SYNC_ENV, sync)
     engine = _Engine()
+    syncs = fake_cuda(monkeypatch)
     profiled = _call(engine)
+    # CUDA events time the phases: the device synchronizes once, to read them. The sync mode adds two per phase.
+    assert len(syncs) == 1 if sync == "0" else len(syncs) > 40 and len(syncs) % 2 == 1
     time.sleep(0.05)
     _call(engine)
 

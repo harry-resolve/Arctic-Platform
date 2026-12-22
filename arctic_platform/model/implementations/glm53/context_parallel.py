@@ -1067,13 +1067,13 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
                     device=input_tensor.device,
                 )
             )
-        rows = cu_seqlens  # before the padding tokens become one-token rows
+        row_boundaries = cu_seqlens  # before the padding tokens become one-token rows
         cu_seqlens = _normalize_cu_seqlens(
             cu_seqlens,
             sequence_length=global_sequence_length,
             device=input_tensor.device,
         )
-        phase_timer.describe_call(global_sequence_length, rows)
+        phase_timer.describe_call(global_sequence_length, row_boundaries)
         for module in parallel_modules:
             setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
             setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)
