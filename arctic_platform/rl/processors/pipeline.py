@@ -384,6 +384,7 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+@phase_timer.aborts_call
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
@@ -744,6 +745,8 @@ def _run_pipeline_with_packing(
     captured_metrics: list[dict] = []
     collected_batch: dict[str, list[torch.Tensor]] = {}
 
+    # The caller backpropagates the sum of the micro-batches' losses once: one timed call.
+    phase_timer.merge_calls(backward == "loss_only")
     for i, mb in enumerate(mb_list.mbs):
         packed = pack_sequences(mb)
         pack_meta = packed.pop("_pack_meta")
@@ -807,6 +810,7 @@ def _run_pipeline_with_packing(
                 unpacked = unpack_sequences(v_1d, pack_meta)
                 collected_batch.setdefault(k, []).append(unpacked)
 
+    phase_timer.merge_calls(False)
     # Restore original sequence order if microbatches were reordered
     idx = None
     if mb_list.backward_indices is not None:

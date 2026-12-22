@@ -16,6 +16,7 @@
 """The stock path's per-phase timers: every test enters at ``run_pipeline`` with one packed call on a two-layer
 GLM-5.3 (one KDA and one sparse-attention layer, both MoE, whole blocks checkpointed) and reads the logged line."""
 
+import functools
 import json
 import logging
 import sys
@@ -29,36 +30,39 @@ from arctic_platform.debug import phase_timer
 from arctic_platform.model.config import ActivationCheckpointConfig
 from arctic_platform.model.implementations.glm52 import model_builder
 from arctic_platform.model.implementations.glm53 import context_parallel as cp
+from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
 from arctic_platform.model.implementations.moe.layers.lm_head import inject_prime_lm_head
 from arctic_platform.rl.processors import apply_packed_loss_reduction
 from arctic_platform.rl.processors import run_pipeline
 from arctic_platform.testing_utils import set_seed
 from tests.model.test_glm5_next import _tiny_config
+from tests.model.test_glm53_fp32_math import _import_ep_backend
 
 ROWS = (9, 5)
 FORWARD = {"block", "kda", "attn", "indexer", "sp_gather", "moe", "lm_head"}
 _HISTC = torch.histc
 
 
-class _Event:
-    """``torch.cuda.Event`` on the host clock."""
-
-    def __init__(self, enable_timing=False):
-        self.at = 0.0
-
-    def record(self):
-        self.at = time.perf_counter()
-
-    def elapsed_time(self, end):
-        return (end.at - self.at) * 1000
-
-
 def fake_cuda(monkeypatch) -> list:
     """Makes the timers take their CUDA-event path on a CPU host; returns the list each device sync appends to."""
     syncs: list = []
+
+    class Event:
+        """``torch.cuda.Event`` on the host clock: timed only if asked, read only after a later device sync."""
+
+        def __init__(self, enable_timing=False):
+            assert enable_timing
+
+        def record(self):
+            self.at, self.syncs = time.perf_counter(), len(syncs)
+
+        def elapsed_time(self, end):
+            assert len(syncs) > end.syncs >= self.syncs
+            return (end.at - self.at) * 1000
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(1))
     return syncs
 
@@ -101,11 +105,8 @@ class _Engine:
         if checkpointing:
             ac = ActivationCheckpointConfig(mode="full", freq=1, router_replay_recompute=False)
             model_builder.apply_ac(self.module, ac)
-        self.reduces = 0
-        self.optimizer = types.SimpleNamespace(reduce_ipg_grads=self._reduce)
-
-    def _reduce(self):
-        self.reduces += 1
+        self.optimizer = _Optimizer()
+        self.fail = None
 
     def train(self):
         self.module.train()
@@ -116,6 +117,20 @@ class _Engine:
     def backward(self, loss, scale_wrt_gas=True):
         loss.backward()
         self.optimizer.reduce_ipg_grads()  # ZeRO reduces inside the engine's backward
+        if self.fail is not None:
+            raise self.fail
+
+
+def _logged(fn):
+    return functools.wraps(fn)(lambda *args: fn(*args))
+
+
+class _Optimizer:
+    reduces = 0
+
+    @_logged  # a decorator of its own does not hide the reduce from the timer
+    def reduce_ipg_grads(self):
+        self.reduces += 1
 
 
 def _call(engine: _Engine) -> dict:
@@ -154,10 +169,9 @@ def _lines(caplog) -> list[dict]:
 def test_an_unprofiled_call_times_nothing_and_logs_nothing(caplog):
     caplog.set_level(logging.INFO, logger=phase_timer.__name__)
     engine = _Engine()
-    reduce = engine.optimizer.reduce_ipg_grads
     _call(engine)
     assert phase_timer.phase("fwd") is phase_timer._NO_PHASE and not phase_timer._ON
-    assert engine.optimizer.reduce_ipg_grads == reduce and engine.reduces == 1
+    assert vars(engine.optimizer) == dict(reduces=1)
     assert phase_timer._TIMER.host == {} and _lines(caplog) == []
 
 
@@ -177,10 +191,13 @@ def test_a_profiled_call_logs_every_phase_and_changes_no_value(monkeypatch, capl
 
     assert plain.keys() == profiled.keys() and all(torch.equal(plain[name], profiled[name]) for name in plain)
     first, second = _lines(caplog)
-    assert (first["call"], second["call"]) == (0, 1) and engine.reduces == 2
+    assert (first["call"], second["call"]) == (0, 1)
+    # The reduce is timed inside a profiled call only: the optimizer is left as it was.
+    assert vars(engine.optimizer) == dict(reduces=2)
     assert first["idle_s"] is None and 0.05 <= second["idle_s"] < 5
     for line in (first, second):
-        assert (line["rank"], line["sync"], line["tokens"], line["rows"], line["max_row"]) == (0, int(sync), 14, 2, 9)
+        assert (line["rank"], line["sync"], line["calls"]) == (0, int(sync), 1)
+        assert (line["tokens"], line["rows"], line["max_row"]) == (14, 2, 9)
         assert line["fwd"].keys() == FORWARD
         # The recompute reruns the blocks' forward inside the backward; the LM head is outside them.
         assert line["bwd"].keys() == FORWARD - {"lm_head"} | {"lm_head_grad", "zero_reduce"}
@@ -220,7 +237,8 @@ def test_spans_of_a_key_sum_in_device_seconds_and_host_seconds(monkeypatch):
             pass
     with timer.span("b"):  # events at 8 and 10, host clock 9 to 11
         pass
-    assert len(syncs) == 2
+    torch.cuda.synchronize()
+    assert len(syncs) == 3
     assert timer.totals() == ({"a": 6.0, "b": 4.0}, {"a": 6.0, "b": 4.0})
     assert timer.totals() == ({}, {})
 
@@ -262,3 +280,159 @@ def test_a_rank_other_than_zero_logs_only_when_every_rank_does(monkeypatch, capl
             and lines[0]["fwd"].keys() == {"sp_a2a"}
             and lines[0]["bwd"].keys() == {"sp_a2a_grad"}
         )
+
+
+def test_a_failed_call_is_dropped_and_the_next_call_starts_clean(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=phase_timer.__name__)
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    engine = _Engine()
+    engine.fail = RuntimeError("out of memory")
+    with pytest.raises(RuntimeError) as raised:
+        _call(engine)
+    assert raised.value is engine.fail and not phase_timer._ON
+    assert (
+        phase_timer._TIMER.spans == [] and phase_timer._TIMER.host == {} and vars(engine.optimizer) == dict(reduces=1)
+    )
+    assert sequence_head_all_to_all(None, torch.ones(1, 2, 2), scatter_dim=2, gather_dim=1) is not None
+    assert phase_timer._TIMER.host == {} and _lines(caplog) == []
+
+    engine.fail = None
+    _call(engine)
+    (line,) = _lines(caplog)
+    assert line["idle_s"] is None and line["calls"] == 1 and line["fwd"].keys() == FORWARD
+
+
+def test_micro_batches_whose_summed_loss_takes_one_backward_log_one_call(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=phase_timer.__name__)
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    engine = _Engine()
+    lengths = torch.tensor(ROWS)
+    width = int(lengths.max())
+    set_seed(1)
+    mask = torch.arange(width)[None] < lengths[:, None]
+    input_ids = torch.randint(8, 32, (len(ROWS), width)) * mask
+    batch = dict(input_ids=input_ids, attention_mask=mask.long(), labels=torch.roll(input_ids, -1, 1))
+    meta = dict(
+        loss_mask=mask & (torch.arange(width)[None] < lengths[:, None] - 1), advantages=torch.ones(len(ROWS), width)
+    )
+    config = dict(batch_num_tokens=float(sum(ROWS) - len(ROWS)), dp_size=1, global_batch_size=len(ROWS))
+    processing = dict(loss_fn="ap_grpo", post=["compute_logprobs"], config=config)
+
+    # One row per micro-batch: two forwards, then the caller's one backward of their summed loss.
+    result = run_pipeline(engine, (), batch, meta, processing, "cpu", backward="loss_only", max_tokens_per_mb=width)
+    assert _lines(caplog) == []
+    apply_packed_loss_reduction(engine, result["loss_tensor"], 1.0, backward=True)
+
+    (line,) = _lines(caplog)
+    assert (line["calls"], line["tokens"], line["rows"], line["max_row"]) == (2, sum(ROWS), 2, 9)
+    assert line["fwd"].keys() == FORWARD and {"block", "zero_reduce"} <= line["bwd"].keys()
+
+
+def test_the_calls_rows_are_read_after_its_device_synchronization(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=phase_timer.__name__)
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    syncs = fake_cuda(monkeypatch)
+
+    class Boundaries:  # a CUDA tensor: reading a value from it synchronizes the device
+        def diff(self):
+            assert len(syncs) == 1
+            return torch.tensor([9, 5])
+
+    phase_timer.begin_call()
+    with phase_timer.phase("fwd"):
+        phase_timer.describe_call(14, Boundaries())
+    phase_timer.end_call()
+    assert (_lines(caplog)[0]["rows"], _lines(caplog)[0]["max_row"]) == (2, 9)
+
+
+def _profiled(monkeypatch, caplog, forward, backward):
+    """``forward()`` then ``backward(its result)``, unprofiled and profiled: both results and the profiled line."""
+    caplog.set_level(logging.INFO, logger=phase_timer.__name__)
+    plain = backward(forward())
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "all")
+    phase_timer.begin_call()
+    with phase_timer.phase("fwd"):
+        value = forward()
+    with phase_timer.phase("bwd"):
+        profiled = backward(value)
+    phase_timer.end_call()
+    return plain, profiled, _lines(caplog)[0]
+
+
+def test_profiled_sequence_parallel_exchanges_return_the_same_values_and_gradients(monkeypatch, caplog):
+    # Two ranks that hold the same tensors: each collective returns what rank 0 would receive.
+    def all_to_all(outputs, inputs, group=None):
+        for index, (output, tensor) in enumerate(zip(outputs, inputs, strict=True)):
+            output.copy_(tensor * (index + 1))
+
+    def all_gather(parts, tensor, group=None):
+        for index, part in enumerate(parts):
+            part.copy_(tensor * (index + 1))
+
+    def reduce_scatter(output, packed, group=None):
+        output.copy_(packed.unflatten(0, (2, -1)).sum(0).view_as(output) * 1.5)
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "all_to_all", all_to_all)
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", reduce_scatter)
+    set_seed(0)
+    hidden = torch.randn(1, 4, 6)
+    weights = torch.randn(1, 4, 6)
+
+    def forward():
+        leaf = hidden.clone().requires_grad_(True)
+        heads = sequence_head_all_to_all("sp", leaf.view(1, 4, 2, 3), scatter_dim=2, gather_dim=1)
+        return leaf, gather_sequence(heads.reshape(1, 4, 6), "sp")
+
+    def backward(value):
+        leaf, out = value
+        (out * weights.repeat(1, 2, 1)).sum().backward()
+        return out.detach(), leaf.grad
+
+    plain, profiled, line = _profiled(monkeypatch, caplog, forward, backward)
+    assert all(torch.equal(a, b) for a, b in zip(plain, profiled, strict=True)) and plain[1].abs().sum() > 0
+    assert line["fwd"].keys() == {"sp_a2a", "sp_gather"} and line["bwd"].keys() == {"sp_a2a_grad", "sp_gather_grad"}
+
+
+@pytest.mark.parametrize("backend", ["ucclep", "deepep"])
+def test_profiled_expert_exchanges_return_the_same_values_and_gradients(monkeypatch, caplog, backend):
+    ep = _import_ep_backend(backend)
+    event = types.SimpleNamespace(current_stream_wait=lambda: None)
+    buffer = types.SimpleNamespace(
+        combine=lambda x, handle, topk_weights=None, **_: (x * 2, topk_weights, event),
+        dispatch=lambda x, handle, **_: (x * 3, None, None, None, None, event),
+    )
+    monkeypatch.setattr(ep, "_buffer", buffer)
+    monkeypatch.setattr(ep, "_new_event_overlap", lambda: None)
+    set_seed(0)
+    received, scores = torch.randn(3, 4), torch.tensor([[0.5, 0.0], [0.25, 0.75], [1.0, 0.0]])
+
+    def forward():
+        leaf = received.clone().requires_grad_(True)
+        handle_id = torch.tensor([7])
+        monkeypatch.setitem(ep._handle_cache, 7, object())
+        pending = ep._PendingDispatchState(
+            hidden_states=leaf,
+            dispatched_indices=torch.tensor([[0, -1], [1, 0], [1, -1]]),
+            dispatched_scores=scores,
+            num_tokens_per_expert=torch.tensor([2, 2], dtype=torch.int32),
+            handle_id=handle_id,
+            score_before_experts=False,
+        )
+        hidden, _, state = ep.finalize_dispatch_tokens(pending)
+        combined = ep.combine_tokens(hidden, state)
+        ep.sync_combine()
+        return leaf, combined
+
+    def backward(value):
+        leaf, combined = value
+        combined.square().sum().backward()
+        context = types.SimpleNamespace(input_dtype=torch.float32, saved_handle=object())
+        dispatched = ep._dispatch_backward(context, leaf.grad, None, scores, None, None)
+        return combined.detach(), leaf.grad, dispatched[0], dispatched[2]
+
+    plain, profiled, line = _profiled(monkeypatch, caplog, forward, backward)
+    assert all(torch.equal(a, b) for a, b in zip(plain, profiled, strict=True)) and plain[1].abs().sum() > 0
+    assert line["fwd"].keys() == {"moe_dispatch", "moe_combine"}
+    assert line["bwd"].keys() == {"moe_combine_grad", "moe_dispatch_grad"}

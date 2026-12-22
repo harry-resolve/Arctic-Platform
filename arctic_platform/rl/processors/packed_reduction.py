@@ -173,6 +173,7 @@ def resolve_packed_loss_reduction(
     return reduction
 
 
+@phase_timer.aborts_call
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def apply_packed_loss_reduction(
     engine,

@@ -85,9 +85,11 @@ _TIMER = PhaseTimer()
 _NO_PHASE = contextlib.nullcontext()
 # True from begin_call to end_call on a rank that logs: the one check an unprofiled call pays per phase.
 _ON = False
-# The open call: its index, the names of its open phases (outermost first) and the host times it began and the
-# previous one ended.
-_CALL: dict = dict(index=-1, open=[], sync=False, start=0.0, end=None, idle=None, shape={})
+# The open call: its index, the names of its open phases (outermost first), the host times it began and the previous
+# one ended, the forwards merged into it, their (tokens, row boundaries), and the optimizer whose reduce it times.
+_CALL: dict = dict(
+    index=-1, open=[], sync=False, start=0.0, end=None, idle=None, calls=0, merge=False, shapes=[], reduce=None
+)
 
 
 def _rank() -> int:
@@ -97,6 +99,9 @@ def _rank() -> int:
 def begin_call(engine=None) -> None:
     """Starts a model call's timers when :data:`PROFILE_ENV` selects this rank."""
     global _ON
+    if _ON and _CALL["merge"]:
+        _CALL["calls"] += 1
+        return
     end_call()
     mode = os.environ.get(PROFILE_ENV)
     if mode != "all" and (mode != "1" or _rank() != 0):
@@ -105,18 +110,26 @@ def begin_call(engine=None) -> None:
     now = time.perf_counter()
     idle = None if _CALL["end"] is None else now - _CALL["end"]
     sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
-    _CALL.update(index=_CALL["index"] + 1, sync=sync, start=now, idle=idle, shape={})
-    # DeepSpeed ZeRO reduces gradients inside engine.backward, bucket by bucket.
-    reduce = getattr(getattr(engine, "optimizer", None), "reduce_ipg_grads", None)
-    if reduce is not None and not hasattr(reduce, "__wrapped__"):
-        engine.optimizer.reduce_ipg_grads = timed("zero_reduce")(reduce)
+    _CALL.update(index=_CALL["index"] + 1, sync=sync, start=now, idle=idle, calls=1, shapes=[])
+    # DeepSpeed ZeRO reduces gradients inside engine.backward, bucket by bucket; _close puts its method back.
+    optimizer = getattr(engine, "optimizer", None)
+    if optimizer is not None and hasattr(optimizer, "reduce_ipg_grads"):
+        _CALL["reduce"] = optimizer, vars(optimizer).get("reduce_ipg_grads")
+        optimizer.reduce_ipg_grads = timed("zero_reduce")(optimizer.reduce_ipg_grads)
+
+
+def merge_calls(merge: bool) -> None:
+    """While set, each :func:`begin_call` continues the open call (its line counts them in ``calls``): for forwards
+    whose losses are summed into one backward."""
+    if merge:
+        end_call()
+    _CALL["merge"] = merge
 
 
 def describe_call(tokens: int, cu_seqlens: torch.Tensor) -> None:
     """The open call's packed tokens over its sequence-parallel group and its rows' boundaries."""
     if _ON:
-        rows = cu_seqlens.diff()
-        _CALL["shape"] = dict(tokens=tokens, rows=rows.numel(), max_row=int(rows.max()))
+        _CALL["shapes"].append((tokens, cu_seqlens))  # read in end_call, after its device synchronization
 
 
 def phase(name: str):
@@ -153,18 +166,52 @@ def timed(name: str):
     return decorate
 
 
+def aborts_call(fn):
+    """Decorator of a call boundary: an exception leaving it drops the open call unlogged, and is raised unchanged."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except BaseException:
+            if _ON:
+                _close()
+                _TIMER.spans.clear()
+                _TIMER.host.clear()
+                _CALL["end"] = None
+            raise
+
+    return wrapper
+
+
+def _close() -> None:
+    global _ON
+    _ON = False
+    _CALL["merge"] = False
+    if _CALL["reduce"] is not None:
+        optimizer, own = _CALL["reduce"]
+        _CALL["reduce"] = None
+        if own is None:
+            del optimizer.reduce_ipg_grads
+        else:
+            optimizer.reduce_ipg_grads = own
+
+
 def end_call() -> None:
     """Logs the open call: ``<phase>_s`` per top-level phase and ``{<phase>: {<nested>: s}}``, in seconds between
-    CUDA events; ``call_s`` (the call) and ``idle_s`` (since the previous call ended) on the host clock; the call's
-    packed ``tokens``, its ``rows`` and the longest (``max_row``)."""
-    global _ON
+    CUDA events; ``call_s`` (the call) and ``idle_s`` (since the previous call ended) on the host clock; the forwards
+    it merged (``calls``), their packed ``tokens`` and ``rows`` in total and the longest row (``max_row``)."""
     if not _ON:
         return
-    _ON = False
+    _close()
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     _CALL["end"] = time.perf_counter()
-    line = dict(call=_CALL["index"], rank=_rank(), sync=int(_CALL["sync"]), **_CALL["shape"])
+    line = dict(call=_CALL["index"], rank=_rank(), sync=int(_CALL["sync"]), calls=_CALL["calls"])
+    if len(_CALL["shapes"]) > 0:
+        rows = torch.cat([cu_seqlens.diff() for _, cu_seqlens in _CALL["shapes"]])
+        line.update(tokens=sum(tokens for tokens, _ in _CALL["shapes"]), rows=rows.numel(), max_row=int(rows.max()))
+        _CALL["shapes"] = []
     line.update(idle_s=_CALL["idle"], call_s=_CALL["end"] - _CALL["start"])
     nested: dict[str, dict[str, float]] = {}
     for key, seconds in _TIMER.totals()[0].items():
