@@ -206,17 +206,17 @@ def _timed_phase(name: str):
         yield
         return
     key = f"{_PHASE_PREFIX.get()}.{name}"
-    with _TIMER.span(key, sync=os.environ.get(PROFILE_SYNC_ENV) == "1"):
-        outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
-        outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
-        torch.cuda.reset_peak_memory_stats()
-        _MEM_STACK.append([0])
-        try:
+    try:
+        with _TIMER.span(key, sync=os.environ.get(PROFILE_SYNC_ENV) == "1"):
+            outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
+            outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
+            torch.cuda.reset_peak_memory_stats()
+            _MEM_STACK.append([0])
             yield
-        finally:
-            # the device counter keeps this phase's peak for its parent's later reads
-            peak = max(_MEM_STACK.pop()[0], torch.cuda.max_memory_allocated())
-            _MEM_PEAKS[key] = max(_MEM_PEAKS.get(key, 0), peak)
+    finally:
+        # the device counter keeps this phase's peak for its parent's later reads
+        peak = max(_MEM_STACK.pop()[0], torch.cuda.max_memory_allocated())
+        _MEM_PEAKS[key] = max(_MEM_PEAKS.get(key, 0), peak)
 
 
 def _mark(t: torch.Tensor, name: str) -> torch.Tensor:
