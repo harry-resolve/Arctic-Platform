@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 import torch
 
@@ -659,6 +661,105 @@ def test_kda_steps_resume_from_the_providers_state_and_run_one_token_chunks_as_d
         (False, b, [0, 4], [2], [True], [(2, (0, 8))], []),
         (True, [18, 19], [0, 2], [2], [True], [], []),
     ]
+
+
+@pytest.mark.parametrize("width", [2, 4, 5])
+def test_a_slots_window_after_a_decode_step_is_its_last_inputs_earlier_window_first(width):
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _last_inputs
+
+    torch.manual_seed(width)
+    lengths = [1, 2, width - 1, 7]
+    windows, x = torch.randn(len(lengths), 3, width - 1), torch.randn(sum(lengths), 3)
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()])
+    out = _last_inputs(windows, x, cu)
+    for i, (lo, hi) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist())):
+        assert torch.equal(out[i], torch.cat([windows[i], x[lo:hi].T], 1)[:, -(width - 1) :])
+
+
+def _triton_conv_or_skip():
+    pytest.importorskip("vllm.model_executor.layers.mamba.ops.causal_conv1d")
+    from vllm.platforms import current_platform
+
+    if current_platform.is_cpu():  # vLLM's CPU build swaps in a native conv update that ignores query_start_loc
+        pytest.skip("vLLM's CPU build does not run the Triton conv kernels")
+    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("vLLM's conv kernels are Triton: run on a GPU or with TRITON_INTERPRET=1")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+@pytest.mark.parametrize("provider", [0, 1])
+@pytest.mark.parametrize("run", [2, 3, 5, 6, 7, 8])
+def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_last_inputs(run, provider):
+    """The provider (the step's first or second piece) decodes ``run`` tokens in one step beside a span decoding 8 (the
+    call's length bucket); a span
+    resuming at the end of that run convolves the provider's last inputs, as ``ref_causal_conv_silu`` does when the
+    provider itself did not resume fewer than ``W - 1`` tokens back. One-token prefills fold into decode, so every call
+    is ``causal_conv1d_update`` (``causal_conv1d_fn``'s launch grid does not run under the Triton interpreter)."""
+    device = _triton_conv_or_skip()
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_conv_kernel
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_steps_layout
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next_backward import ref_causal_conv_silu
+
+    lengths = [run, 8] if provider == 0 else [8, run]
+    spans = [(0, [(False, 0, 1), (True, 1, lengths[0])], None),
+             (lengths[0], [(False, 0, 1), (True, 1, lengths[1])], None),
+             (run + 8, [(False, 0, 1), (True, 1, 3)], (provider, run))]  # fmt: skip
+    layout = _kda_steps_layout(spans, device)
+    exports = [(step.decode, step.exports) for step in layout.steps]
+    assert exports == [(True, [(provider + 1, (provider, run))]), (True, [])]
+    torch.manual_seed(0)
+    qkv, weight = torch.randn(run + 11, 6, device=device), torch.randn(6, 4, device=device)
+    cu = torch.tensor([0, lengths[0], run + 8, run + 11], device=device)
+    out = _kda_conv_kernel(qkv, weight, layout=layout)
+    assert torch.allclose(out, ref_causal_conv_silu(qkv, weight, cu, layout=layout), atol=1e-5)
+
+
+def test_a_planned_resume_at_a_decode_run_end_through_two_conv_layers(monkeypatch):
+    """A turn plan: request 0 prefills 6 tokens and decodes 2 beside request 1, which decodes 8 (the bucket), so the
+    window saved at 8 needs request 0's last prefill input. Request 2 resumes there, prefills 4 and decodes 2. Two conv
+    layers, each against ``ref_causal_conv_silu``. On CPU the prefill calls
+    run a torch conv with ``causal_conv1d_fn``'s state contract, since its launch grid does not run under the Triton
+    interpreter; the decode calls are vLLM's."""
+    import torch.nn.functional as F
+
+    device = _triton_conv_or_skip()
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_conv_kernel
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import turn_layout
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next_backward import ref_causal_conv_silu
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import encode_turns
+
+    if device.type == "cpu":
+        import vllm.model_executor.layers.mamba.ops.causal_conv1d as vllm_conv
+
+        def prefill(x, weight, bias, *, activation, conv_states, has_initial_state, cache_indices, query_start_loc,
+                    metadata=None):  # fmt: skip
+            out, width = torch.empty_like(x), weight.shape[-1]
+            for i, (lo, hi) in enumerate(zip(query_start_loc[:-1].tolist(), query_start_loc[1:].tolist())):
+                slot = int(cache_indices[i])
+                start = conv_states[slot] if bool(has_initial_state[i]) else x.new_zeros(x.shape[0], width - 1)
+                seq = torch.cat([start, x[:, lo:hi]], 1)
+                out[:, lo:hi] = F.silu(F.conv1d(seq[None], weight[:, None], groups=x.shape[0]))[0]
+                conv_states[slot] = seq[:, -(width - 1) :]
+            return out
+
+        monkeypatch.setattr(vllm_conv, "causal_conv1d_fn", prefill)
+        import vllm.utils.torch_utils
+        import vllm.v1.attention.backends.utils
+
+        for module in (vllm.utils.torch_utils, vllm.v1.attention.backends.utils):  # no driver: nothing can be pinned
+            monkeypatch.setattr(module, "PIN_MEMORY", False)
+    plan = encode_turns(14, [{"start": 0, "chunk_ends": [6], "prompt_end": 6, "end": 8, "outputs": [7]},
+                             {"start": 0, "chunk_ends": [4], "prompt_end": 4, "end": 12},
+                             {"start": 8, "chunk_ends": [12], "prompt_end": 12, "end": 14, "outputs": [11, 12],
+                              "pages": [0, 0], "resume": 0}], block_size=4)  # fmt: skip
+    turns = turn_layout(plan, torch.tensor([0, 14], dtype=torch.int32), block_size=4, device=device)
+    assert [(step.decode, step.exports) for step in turns.kda.steps if step.exports] == [(True, [(1, (0, 8))])]
+    torch.manual_seed(1)
+    x = torch.randn(14, 6, device=device)[turns.expand_index]
+    for weight in torch.randn(2, 6, 4, device=device):
+        out = _kda_conv_kernel(x, weight, layout=turns.kda)
+        assert torch.allclose(out, ref_causal_conv_silu(x, weight, turns.cu, layout=turns.kda), atol=1e-5)
+        x = out
 
 
 def test_turn_layout_reads_cached_pages_from_their_writer_and_resumes_its_state():
