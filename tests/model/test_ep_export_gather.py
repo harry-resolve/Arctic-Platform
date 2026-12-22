@@ -234,9 +234,13 @@ def test_ep_export_over_replicated_ep_groups_is_whole_ordered_and_timed(tmp_path
 
 @pytest.mark.parametrize("ep_size", [1, 3, 4, 7])
 @pytest.mark.parametrize("staged", ["0", "1"])
-def test_ep_gather_files_every_rank_piece_once_in_place(monkeypatch, ep_size: int, staged: str) -> None:
+@pytest.mark.parametrize("inference", [False, True])
+def test_ep_gather_files_every_rank_piece_once_in_place(
+    monkeypatch, ep_size: int, staged: str, inference: bool
+) -> None:
     """A gather in pieces (the last one short) over more ranks than copy threads: each rank's bytes land in its rows,
-    and the exporting rank and its peers issue the same collectives whichever host copy path is on."""
+    and the exporting rank and its peers issue the same collectives whichever host copy path is on. Under inference
+    mode too, which the copy threads do not inherit."""
     import arctic_platform.model.implementations.moe.deepspeed_integration as integration
 
     shards = [_values((3, 7), torch.bfloat16, 3, rank) for rank in range(ep_size)]
@@ -256,16 +260,18 @@ def test_ep_gather_files_every_rank_piece_once_in_place(monkeypatch, ep_size: in
     results, pieces = [], []  # results stay alive: freed memory must not come back holding the right bytes
     for is_master in (True, False):
         sent.clear()
-        results.append(
-            integration._gather_ep_weight_to_cpu(
-                shards[0], object(), is_master=is_master, max_gather_bytes=10 * ep_size
+        with torch.inference_mode(inference):
+            results.append(
+                integration._gather_ep_weight_to_cpu(
+                    shards[0], object(), is_master=is_master, max_gather_bytes=10 * ep_size
+                )
             )
-        )
         pieces.append(list(sent))
 
     assert pieces[0] == pieces[1] == ([] if ep_size == 1 else [10, 10, 10, 10, 2])
     assert results[1] is None
     assert results[0].dtype == torch.bfloat16 and results[0].shape == (3 * ep_size, 7)
+    assert results[0].is_inference() == inference
     assert torch.equal(results[0].view(torch.uint8), torch.cat(shards).view(torch.uint8))
 
 
