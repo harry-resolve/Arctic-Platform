@@ -670,6 +670,10 @@ def test_a_span_resuming_at_its_providers_decode_run_end_starts_from_the_runs_la
     One-token prefills fold into decode, so every call is ``causal_conv1d_update`` (``causal_conv1d_fn``'s launch grid
     does not run under the Triton interpreter)."""
     pytest.importorskip("vllm.model_executor.layers.mamba.ops.causal_conv1d")
+    from vllm.platforms import current_platform
+
+    if current_platform.is_cpu():  # vLLM's CPU build swaps in a native conv update that ignores query_start_loc
+        pytest.skip("vLLM's CPU build does not run the Triton conv kernels")
     if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("vLLM's conv kernels are Triton: run on a GPU or with TRITON_INTERPRET=1")
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import _kda_conv_kernel
