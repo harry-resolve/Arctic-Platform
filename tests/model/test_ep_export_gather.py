@@ -18,6 +18,7 @@
 import logging
 import os
 import time
+import weakref
 from datetime import timedelta
 
 import pytest
@@ -133,21 +134,45 @@ class _Records(logging.Handler):
         self.records.append(record)
 
 
-def _export(model: nn.Module) -> tuple[list[tuple[str, torch.Tensor]], tuple]:
-    """Drain one export as a slow consumer; returns its tensors and the arguments of its timing record."""
+def _export(model: nn.Module) -> tuple[list[tuple[str, torch.Tensor]], tuple, float]:
+    """Drain one export as a slow consumer; returns its tensors, the arguments of its timing record and the seconds
+    the drain took by this function's own clock."""
     import arctic_platform.model.implementations.moe.deepspeed_integration as integration
 
     handler = _Records()
     integration.get_logger().addHandler(handler)
     try:
         exported = []
-        for item in integration.build_iter_full_hf_weights(model)(include_skipped=True):
+        export = integration.build_iter_full_hf_weights(model)(include_skipped=True)
+        begun = time.perf_counter()
+        for item in export:
             time.sleep(_SLEEP_S)
             exported.append(item)
+        drained = time.perf_counter() - begun
     finally:
         integration.get_logger().removeHandler(handler)
     records = [record for record in handler.records if record.msg.startswith("HF weight export:")]
-    return exported, (records[0].args if records else ())
+    return exported, (records[0].args if records else ()), drained
+
+
+def _drain_checking_release(model: nn.Module) -> None:
+    """Drain one export keeping nothing: when a layer's gathers start, no earlier tensor is alive any more."""
+    import arctic_platform.model.implementations.moe.deepspeed_integration as integration
+
+    yielded = []
+    gather = integration._gather_ep_weight_to_cpu
+
+    def gather_after_release(*args, **kwargs):
+        assert not any(tensor() is not None for tensor in yielded), "the export holds a tensor of an earlier layer"
+        return gather(*args, **kwargs)
+
+    integration._gather_ep_weight_to_cpu = gather_after_release
+    try:
+        for _, tensor in integration.build_iter_full_hf_weights(model)(include_skipped=True):
+            yielded.append(weakref.ref(tensor))
+            del tensor
+    finally:
+        integration._gather_ep_weight_to_cpu = gather
 
 
 def _worker(rank: int, rendezvous: str, out_dir: str) -> None:
@@ -167,7 +192,8 @@ def _worker(rank: int, rendezvous: str, out_dir: str) -> None:
         integration._EXPORT_GATHER_BYTES = 48
         model = _Model(rank % _EP, rank // _EP, group_name)
 
-        exported, timing = _export(model)
+        exported, timing, drained = _export(model)
+        _drain_checking_release(model)
         if rank != 0:
             assert exported == [] and timing == ()
             return
@@ -179,7 +205,8 @@ def _worker(rank: int, rendezvous: str, out_dir: str) -> None:
         assert consumer >= 0.9 * _SLEEP_S * len(exported)
         # The stages are disjoint stretches of the exporting thread, so they never add up to more than the window.
         assert other > -1e-6
-        assert collective + to_host + reorder + consumer + other == pytest.approx(wall, abs=1e-6)
+        # The window is the whole drain: this function's clock started just before it and stopped just after.
+        assert drained - 0.25 < wall <= drained
         open(os.path.join(out_dir, "ok"), "w").close()
     finally:
         ds_groups._EXPERT_PARALLEL_GROUP.pop(group_name, None)
