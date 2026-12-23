@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The HF export of an expert-parallel model over real process groups: three EP ranks, two data-parallel replicas."""
+"""The HF export of an expert-parallel model over real process groups (three EP ranks, two data-parallel replicas),
+with and without the staged host copy."""
 
 import logging
 import os
@@ -177,6 +178,7 @@ def _drain_checking_release(model: nn.Module) -> None:
 
 def _worker(rank: int, rendezvous: str, out_dir: str) -> None:
     import deepspeed.utils.groups as ds_groups
+    from safetensors.torch import save
 
     import arctic_platform.model.implementations.moe.deepspeed_integration as integration
 
@@ -192,22 +194,32 @@ def _worker(rank: int, rendezvous: str, out_dir: str) -> None:
         integration._EXPORT_GATHER_BYTES = 48
         model = _Model(rank % _EP, rank // _EP, group_name)
 
-        exported, timing, drained = _export(model)
-        _drain_checking_release(model)
-        if rank != 0:
-            assert exported == [] and timing == ()
-            return
-        _assert_same_export(exported, _expected())
+        exports = {}
+        for staged in ("0", "1"):
+            # Only the exporting rank reads the switch: its peers run the same collectives either way.
+            os.environ[integration._STAGED_HOST_COPY_ENV] = staged if rank == 0 else "0"
+            exported, timing, drained = _export(model)
+            if rank != 0:
+                assert exported == [] and timing == ()
+                continue
+            _assert_same_export(exported, _expected())
+            exports[staged] = exported
 
-        gathered_bytes, wall, collective, to_host, reorder, consumer, other = timing
-        assert gathered_bytes == _LAYERS * _EP * _LOCAL_EXPERTS * (3 * 5 * 3 * 2 + 3 * 8)
-        assert min(collective, to_host, reorder) > 0
-        assert consumer >= 0.9 * _SLEEP_S * len(exported)
-        # The stages are disjoint stretches of the exporting thread, so they never add up to more than the window.
-        assert other > -1e-6
-        # The window is the whole drain: this function's clock started just before it and stopped just after.
-        assert drained - 0.25 < wall <= drained
-        open(os.path.join(out_dir, "ok"), "w").close()
+            gathered_bytes, wall, collective, to_host, host_wait, reorder, consumer, other = timing
+            assert gathered_bytes == _LAYERS * _EP * _LOCAL_EXPERTS * (3 * 5 * 3 * 2 + 3 * 8)
+            assert min(collective, to_host, reorder) > 0
+            assert host_wait > 0 if staged == "1" else host_wait == 0
+            assert consumer >= 0.9 * _SLEEP_S * len(exported)
+            # The stages are disjoint stretches of the exporting thread, so they never add up to more than the window.
+            assert other > -1e-6
+            # The window is the whole drain: this function's clock started just before it and stopped just after.
+            assert drained - 0.25 < wall <= drained
+        _drain_checking_release(model)
+        if rank == 0:
+            _assert_same_export(exports["1"], exports["0"])
+            # One writer given either export writes the same file.
+            assert save(dict(exports["1"])) == save(dict(exports["0"]))
+            open(os.path.join(out_dir, "ok"), "w").close()
     finally:
         ds_groups._EXPERT_PARALLEL_GROUP.pop(group_name, None)
         integration._EXPORT_GATHER_BYTES = previous_gather_bytes
@@ -215,5 +227,98 @@ def _worker(rank: int, rendezvous: str, out_dir: str) -> None:
 
 
 def test_ep_export_over_replicated_ep_groups_is_whole_ordered_and_timed(tmp_path) -> None:
+    """Both host copy paths export replica 0's tensors, bit for bit and in order, and account for their window."""
     mp.spawn(_worker, args=(f"file://{tmp_path}/rendezvous", str(tmp_path)), nprocs=_EP * _DP, join=True)
     assert os.path.exists(tmp_path / "ok")
+
+
+@pytest.mark.parametrize("ep_size", [1, 3, 4, 7])
+@pytest.mark.parametrize("staged", ["0", "1"])
+@pytest.mark.parametrize("inference", [False, True])
+def test_ep_gather_files_every_rank_piece_once_in_place(
+    monkeypatch, ep_size: int, staged: str, inference: bool
+) -> None:
+    """A gather in pieces (the last one short) over more ranks than copy threads: each rank's bytes land in its rows,
+    and the exporting rank and its peers issue the same collectives whichever host copy path is on. Under inference
+    mode too, which the copy threads do not inherit."""
+    import arctic_platform.model.implementations.moe.deepspeed_integration as integration
+
+    shards = [_values((3, 7), torch.bfloat16, 3, rank) for rank in range(ep_size)]
+    flat = [shard.view(torch.uint8).view(-1) for shard in shards]
+    sent: list[int] = []
+
+    def all_gather(outputs, local, *, group=None):
+        offset = sum(sent)
+        assert torch.equal(local, flat[0][offset : offset + local.numel()])
+        for output, shard in zip(outputs, flat, strict=True):
+            output.copy_(shard[offset : offset + local.numel()])
+        sent.append(local.numel())
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: ep_size)
+    monkeypatch.setattr(dist, "all_gather", all_gather)
+    monkeypatch.setenv(integration._STAGED_HOST_COPY_ENV, staged)
+    results, pieces = [], []  # results stay alive: freed memory must not come back holding the right bytes
+    for is_master in (True, False):
+        sent.clear()
+        with torch.inference_mode(inference):
+            results.append(
+                integration._gather_ep_weight_to_cpu(
+                    shards[0], object(), is_master=is_master, max_gather_bytes=10 * ep_size
+                )
+            )
+        pieces.append(list(sent))
+
+    assert pieces[0] == pieces[1] == ([] if ep_size == 1 else [10, 10, 10, 10, 2])
+    assert results[1] is None
+    assert results[0].dtype == torch.bfloat16 and results[0].shape == (3 * ep_size, 7)
+    assert results[0].is_inference() == inference
+    assert torch.equal(results[0].view(torch.uint8), torch.cat(shards).view(torch.uint8))
+
+
+def _fake_group(monkeypatch, shards: list[torch.Tensor]) -> None:
+    flat = [shard.view(torch.uint8).view(-1) for shard in shards]
+    offset = [0]
+
+    def all_gather(outputs, local, *, group=None):
+        for output, shard in zip(outputs, flat, strict=True):
+            output.copy_(shard[offset[0] : offset[0] + local.numel()])
+        offset[0] += local.numel()
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: len(shards))
+    monkeypatch.setattr(dist, "all_gather", all_gather)
+
+
+def test_staged_host_copy_keeps_a_piece_until_slow_threads_have_filed_it(monkeypatch) -> None:
+    import arctic_platform.model.implementations.moe.deepspeed_integration as integration
+
+    shards = [_values((3, 7), torch.bfloat16, 5, rank) for rank in range(3)]
+    _fake_group(monkeypatch, shards)
+    file_rows = integration._file_rows
+
+    def slow_file_rows(*args):
+        time.sleep(0.02)
+        file_rows(*args)
+
+    monkeypatch.setattr(integration, "_file_rows", slow_file_rows)
+    monkeypatch.setenv(integration._STAGED_HOST_COPY_ENV, "1")
+
+    result = integration._gather_ep_weight_to_cpu(shards[0], object(), is_master=True, max_gather_bytes=12)
+
+    assert torch.equal(result.view(torch.uint8), torch.cat(shards).view(torch.uint8))
+
+
+def test_staged_host_copy_raises_what_a_filing_thread_raised(monkeypatch) -> None:
+    import arctic_platform.model.implementations.moe.deepspeed_integration as integration
+
+    shards = [_values((3, 7), torch.bfloat16, 6, rank) for rank in range(3)]
+    _fake_group(monkeypatch, shards)
+
+    def failing_file_rows(full_shards, piece, ranks, offset):
+        if offset == 40:  # the last piece: nothing but the final join can report it
+            raise RuntimeError("injected filing failure")
+
+    monkeypatch.setattr(integration, "_file_rows", failing_file_rows)
+    monkeypatch.setenv(integration._STAGED_HOST_COPY_ENV, "1")
+
+    with pytest.raises(RuntimeError, match="injected filing failure"):
+        integration._gather_ep_weight_to_cpu(shards[0], object(), is_master=True, max_gather_bytes=12)
