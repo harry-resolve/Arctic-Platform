@@ -15,18 +15,27 @@
 
 """ARCTIC_GLM53_SKIP_REPLAYED_SCORING: queries the replay covers are not scored and select the same."""
 
+import tempfile
 import types
 import warnings
+from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.model.implementations.glm53 import context_parallel as cp
 from arctic_platform.testing_utils import require_torch_gpu
 from arctic_platform.testing_utils import set_seed
 
 HEADS, DIM, KPOOL, SELECT_K = 2, 16, 4, 4
+
+require_flashinfer = pytest.mark.skipif(
+    cp.fp8_indexer._flashinfer_top_k is None, reason="needs FlashInfer: without it the switch scores no subset"
+)
 
 
 class _OnCuda(torch.Tensor):
@@ -213,6 +222,15 @@ def test_without_flashinfer_a_chunk_with_an_uncovered_query_is_scored_whole(monk
     _check_switch(monkeypatch, replay, [list(range(16, 24))], chunk=8, flashinfer=False)
 
 
+@pytest.mark.parametrize("columns", [2, 3])
+def test_a_replay_narrower_than_the_top_k_is_accepted(columns, monkeypatch):
+    # The first of two ranks holds eight queries of a 16-token row: four pools, of which its queries see at most two.
+    monkeypatch.setattr(cp, "_gather_sequence_no_grad", lambda local, group: torch.cat((local, local), dim=1))
+    replay = _captured(8)[:, :columns]
+    _check_switch(monkeypatch, replay, [], boundaries=[0, 16])
+    _check_switch(monkeypatch, _without(replay, [7]), [[7]], boundaries=[0, 16])
+
+
 @pytest.mark.parametrize("switch", ["", "0", "true"])
 def test_other_values_leave_it_off(switch, monkeypatch):
     scored = _run(monkeypatch, _captured(40), switch=switch, chunk=8)[1]
@@ -244,9 +262,7 @@ def test_the_switch_adds_no_host_read(monkeypatch):
         assert count("1", replay) == count(None, replay) > 0
 
 
-@pytest.mark.parametrize("fp8", [False, True])
-@pytest.mark.parametrize("uncovered", [[], [11, 39]])
-def test_layer_output_and_gradients_are_bit_identical(uncovered, fp8, monkeypatch):
+def _sparse_layer(fp8, cp_size=1, cp_group=None):
     configuration = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
     modeling = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
     config = configuration.Glm5NextTextConfig(
@@ -274,13 +290,24 @@ def test_layer_output_and_gradients_are_bit_identical(uncovered, fp8, monkeypatc
     model = types.SimpleNamespace(config=types.SimpleNamespace(fp8_indexer=fp8, model_type="test"))
     backbone = modeling.Glm5NextTextModel(config).to(torch.bfloat16).train()
     with patch.object(cp, "get_language_model", lambda _: backbone):
-        cp.apply_context_parallelism(model, 1, None)
-    attention = backbone.layers[0].self_attn
-    hidden = torch.randn(1, 40, 32, dtype=torch.bfloat16)
-    scored, select = [], cp._select_sparse_indices
+        cp.apply_context_parallelism(model, cp_size, cp_group)
+    return backbone.layers[0].self_attn
 
-    def fused(indexer, hidden_states, *args, **kwargs):
-        return select(indexer, hidden_states.as_subclass(_OnCuda), *args, **kwargs).as_subclass(torch.Tensor)
+
+_select = cp._select_sparse_indices
+
+
+def _fused_select(indexer, hidden_states, *args, **kwargs):
+    """``_select_sparse_indices`` on its fused path, on the CPU."""
+    return _select(indexer, hidden_states.as_subclass(_OnCuda), *args, **kwargs).as_subclass(torch.Tensor)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("uncovered", [[], [11, 39]])
+def test_layer_output_and_gradients_are_bit_identical(uncovered, fp8, monkeypatch):
+    attention = _sparse_layer(fp8)
+    hidden = torch.randn(1, 40, 32, dtype=torch.bfloat16)
+    scored = []
 
     def counted(q, *args):
         scored.append(q.shape[1])
@@ -298,7 +325,7 @@ def test_layer_output_and_gradients_are_bit_identical(uncovered, fp8, monkeypatc
 
     replay = _without(_captured(40), uncovered)
     with (
-        patch.object(cp, "_select_sparse_indices", fused),
+        patch.object(cp, "_select_sparse_indices", _fused_select),
         patch.object(cp.fp8_indexer, "weighted_relu_scores", counted),
         monkeypatch.context() as patched,
     ):
@@ -314,6 +341,103 @@ def test_layer_output_and_gradients_are_bit_identical(uncovered, fp8, monkeypatc
     assert len(on_gradients) > 1 and off_gradients["input"].abs().sum() > 0
     for name, gradient in on_gradients.items():
         assert torch.equal(gradient, off_gradients[name]), name
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_a_checkpoint_recompute_selects_the_same(fp8, monkeypatch):
+    attention = _sparse_layer(fp8)
+    hidden = torch.randn(1, 40, 32, dtype=torch.bfloat16)
+    pools = _without(_captured(40), [11, 39])[None] + 1
+    selected, scored = [], []
+
+    def recorded(*args, **kwargs):
+        selected.append(_fused_select(*args, **kwargs))
+        return selected[-1]
+
+    def counted(q, *args):
+        scored.append(q.shape[1])
+        return _relu_scores(q, *args)
+
+    _stub_flashinfer(monkeypatch)
+    monkeypatch.setattr(cp, "_select_sparse_indices", recorded)
+    monkeypatch.setattr(cp.fp8_indexer, "weighted_relu_scores", counted)
+
+    def run(switch):
+        monkeypatch.setenv(cp.SKIP_REPLAYED_SCORING_ENV, switch)
+        selected.clear(), scored.clear()
+        leaf = hidden.clone().requires_grad_()
+        output = checkpoint(lambda x: attention(x, None, indexer_pools=pools)[0], leaf, use_reentrant=False)
+        assert len(selected) == 1
+        output.float().square().mean().backward()
+        first, recomputed = selected
+        assert torch.equal(first, recomputed)
+        return first, leaf.grad, list(scored)
+
+    off, off_gradient, off_scored = run("0")
+    on, on_gradient, on_scored = run("1")
+    assert (off_scored, on_scored) == ([40, 40], [2, 2])
+    assert torch.equal(on, off) and torch.equal(on_gradient, off_gradient)
+
+
+_COLLECTIVES = (
+    "all_gather", "all_gather_into_tensor", "all_reduce", "all_to_all", "all_to_all_single", "barrier", "broadcast",
+    "reduce_scatter", "reduce_scatter_tensor",
+)  # fmt: skip
+
+
+def _two_rank_worker(rank, rendezvous):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    calls, scored = [], []
+
+    def record(name):
+        original = getattr(dist, name)
+
+        def collective(*args, **kwargs):
+            shapes = [tuple(x.shape) for x in args if torch.is_tensor(x)]
+            calls.append((name, shapes))
+            return original(*args, **kwargs)
+
+        return collective
+
+    def counted(q, *args):
+        scored.append(q.shape[1])
+        return _relu_scores(q, *args)
+
+    with pytest.MonkeyPatch.context() as patched:
+        for name in _COLLECTIVES:
+            patched.setattr(dist, name, record(name))
+        _stub_flashinfer(patched)
+        patched.setattr(cp, "_select_sparse_indices", _fused_select)
+        patched.setattr(cp.fp8_indexer, "weighted_relu_scores", counted)
+        attention = _sparse_layer(False, 2, dist.group.WORLD)
+        hidden = torch.randn(1, 40, 32, dtype=torch.bfloat16)[:, rank * 20 : (rank + 1) * 20]
+        # Rank 0 is always covered. Rank 1 has one uncovered query, then only uncovered queries.
+        for uncovered, expected_scored in (([39], [[], [1]]), (list(range(20, 40)), [[], [20]])):
+            pools = _without(_captured(40), uncovered)[None, rank * 20 : (rank + 1) * 20] + 1
+
+            def run(switch):
+                patched.setenv(cp.SKIP_REPLAYED_SCORING_ENV, switch)
+                calls.clear(), scored.clear()
+                attention.zero_grad(set_to_none=True)
+                leaf = hidden.clone().requires_grad_()
+                output = attention(leaf, None, indexer_pools=pools)[0]
+                output.float().square().mean().backward()
+                return output.detach(), leaf.grad, list(calls), list(scored)
+
+            off, off_gradient, off_calls, off_scored = run("0")
+            on, on_gradient, on_calls, on_scored = run("1")
+            assert off_scored == [20] and on_scored == expected_scored[rank]
+            assert torch.equal(on, off) and torch.equal(on_gradient, off_gradient)
+            by_rank = [None, None]
+            dist.all_gather_object(by_rank, on_calls)
+            assert by_rank[0] == by_rank[1] == off_calls and off_calls
+    dist.destroy_process_group()
+
+
+def test_ranks_with_different_coverage_run_the_same_collectives():
+    pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    with tempfile.TemporaryDirectory() as directory:
+        mp.spawn(_two_rank_worker, args=(f"file://{directory}/rendezvous",), nprocs=2, join=True)
 
 
 def _subset_inputs(length, width, tied, fp8, device):
@@ -377,10 +501,10 @@ SUBSET_WIDTHS = [64, 65, 512, 513, 4096, 13000, 20001]
 
 
 @require_torch_gpu
+@require_flashinfer
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("config", range(6))
 def test_real_kernels_pick_the_same_for_a_subset_of_queries(config, fp8, monkeypatch):
-    assert cp.fp8_indexer.topk_rows_are_independent(), "needs FlashInfer: without it the switch scores no subset"
     tuner = cp.fp8_indexer._triton_fp8_indexer_kernel
     assert len(tuner.configs) == 6
     monkeypatch.setattr(tuner, "configs", [tuner.configs[config]])  # one config: no autotuning
@@ -407,11 +531,19 @@ def test_real_scorer_configs_agree(fp8, monkeypatch):
 
 
 @require_torch_gpu
+@require_flashinfer
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("case", list(_cases()))
 def test_real_scorer_indices_are_unchanged(case, fp8, monkeypatch):
     replay, chunk, boundaries, expected_scored = _cases()[case]
     _check_switch(monkeypatch, replay, expected_scored, fp8=fp8, chunk=chunk, boundaries=boundaries, device="cuda")
+
+
+@require_torch_gpu
+@pytest.mark.parametrize("fp8", [False, True])
+def test_real_scorer_without_flashinfer_scores_the_whole_chunk(fp8, monkeypatch):
+    replay = _without(_captured(40), [17])
+    _check_switch(monkeypatch, replay, [list(range(16, 24))], fp8=fp8, chunk=8, device="cuda", flashinfer=False)
 
 
 @require_torch_gpu

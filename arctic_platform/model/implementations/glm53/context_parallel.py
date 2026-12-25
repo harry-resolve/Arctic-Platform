@@ -186,7 +186,7 @@ def _unpadded_segment_indices(
     rows = max(1, _SCORE_BUDGET_BYTES // (4 * max(pools, 1)))
     skip_replayed = replay is not None and os.environ.get(SKIP_REPLAYED_SCORING_ENV) == "1"
     if skip_replayed:
-        replay_columns = torch.arange(select_k, device=query.device)
+        replay_columns = torch.arange(min(select_k, replay.shape[1]), device=query.device)
 
     def own_topk(queries: slice | torch.Tensor, width: int) -> torch.Tensor:
         chunk_query, chunk_weights = query[queries], head_weights[queries]
