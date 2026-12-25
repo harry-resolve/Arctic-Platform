@@ -51,49 +51,40 @@ def _rank() -> int:
     return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
 
 
-def accumulated_gradient(optimizer, group: int) -> tuple[str | None, list[torch.Tensor]]:
-    """Where ZeRO holds this rank's accumulated gradient of a parameter group, and its tensors in partition order.
+def accumulated_gradient(optimizer, group: int) -> tuple[str | None, torch.Tensor | None]:
+    """Where ZeRO holds this rank's accumulated gradient of a parameter group, and that flat tensor.
 
     ``partition``: the flat buffer each reduction adds into (accumulation dtype other than the parameters').
-    ``list``: the tensors staged for the optimizer step at an accumulation boundary, in whatever dtype they have.
     ``host``: the host gradient of the group's master partition, once an offloaded optimizer moved the flat buffer's
     exact sum there and freed the buffer.
-    ``None``: nothing complete is held (no backward since the last step, or a list-form group, whose sum is staged
-    only at a boundary and, with an offloaded optimizer, not on the device at all).
+    ``None``: no such sum is held: no backward since the last step, or a group without the flat buffer, whose staged
+    tensors exist only at a boundary and may be the optimizer's transformed update, not the gradient.
     """
-    held = optimizer.averaged_gradients.get(group)
-    if held is not None:
-        flat = getattr(held, "flat_partition", None)
-        return ("partition", [flat]) if flat is not None else ("list", list(held))
+    flat = getattr(optimizer.averaged_gradients.get(group), "flat_partition", None)
+    if flat is not None:
+        return "partition", flat
     if group in getattr(optimizer, "_host_owned_compact_partitions", ()):
-        return "host", [optimizer.single_partition_of_fp32_groups[group].grad]
-    return None, []
+        return "host", optimizer.single_partition_of_fp32_groups[group].grad
+    return None, None
 
 
-def digest(tensors: list[torch.Tensor]) -> dict:
-    """SHA-256 of the tensors' raw bytes in order, with their element count, dtype, and L2 norm and largest magnitude
-    in float64 (a string where not finite). Each tensor reaches the host as copies of one chunk at a time; a
-    non-contiguous one is first copied whole to the host."""
+def digest(flat: torch.Tensor) -> dict:
+    """SHA-256 of a flat tensor's raw bytes, with its element count, dtype, and L2 norm and largest magnitude in
+    float64 (a string where not finite). It reaches the host as copies of one chunk at a time."""
     sha = hashlib.sha256()
-    squares, peak, numel = 0.0, 0.0, 0
-    for tensor in tensors:
-        flat = tensor.detach()
-        if not flat.is_contiguous():
-            flat = flat.cpu()  # reshape would copy it on its device
-        flat = flat.reshape(-1)
-        step = max(1, _CHUNK_BYTES // flat.element_size())
-        for start in range(0, flat.numel(), step):
-            # A copy even on the host: numpy() marks the storage it aliases as not resizable.
-            chunk = flat[start : start + step].to("cpu", copy=True)
-            sha.update(chunk.view(torch.uint8).numpy())
-            wide = chunk.double()
-            squares += float(torch.dot(wide, wide))
-            largest = float(wide.abs_().max())
-            peak = largest if largest > peak or math.isnan(largest) else peak
-        numel += flat.numel()
-    dtypes = sorted({str(tensor.dtype).removeprefix("torch.") for tensor in tensors})
+    squares, peak = 0.0, 0.0
+    step = max(1, _CHUNK_BYTES // flat.element_size())
+    for start in range(0, flat.numel(), step):
+        # A copy even on the host: numpy() marks the storage it aliases as not resizable.
+        chunk = flat.detach()[start : start + step].to("cpu", copy=True)
+        sha.update(chunk.view(torch.uint8).numpy())
+        wide = chunk.double()
+        squares += float(torch.dot(wide, wide))
+        largest = float(wide.abs_().max())
+        peak = largest if largest > peak or math.isnan(largest) else peak
     l2, peak = (value if math.isfinite(value) else str(value) for value in (math.sqrt(squares), peak))
-    return dict(dtype="+".join(dtypes), numel=numel, sha256=sha.hexdigest(), l2=l2, max_abs=peak)
+    dtype = str(flat.dtype).removeprefix("torch.")
+    return dict(dtype=dtype, numel=flat.numel(), sha256=sha.hexdigest(), l2=l2, max_abs=peak)
 
 
 def log_digest(engine) -> None:
@@ -112,9 +103,9 @@ def log_digest(engine) -> None:
     groups = []
     param_groups = optimizer.optimizer.param_groups if hasattr(optimizer, "averaged_gradients") else ()
     for index, group in enumerate(param_groups):
-        source, tensors = accumulated_gradient(optimizer, index)
+        source, flat = accumulated_gradient(optimizer, index)
         described = dict(group=index, name=group.get("name"), moe=bool(group.get("moe")), source=source)
-        groups.append({**described, **(digest(tensors) if source else dict(sha256=None))})
+        groups.append({**described, **(digest(flat) if source else dict(sha256=None))})
     line = dict(call=_CALLS, rank=_rank(), boundary=bool(engine.is_gradient_accumulation_boundary()), groups=groups)
     _CALLS += 1
     logger.info("grad digest: %s", json.dumps(line, separators=(",", ":")))
