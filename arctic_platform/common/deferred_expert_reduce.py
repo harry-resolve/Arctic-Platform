@@ -143,7 +143,8 @@ class DeferredExpertReduce:
                 output_bucket=output_bucket,
             )
             return
-        layout = tuple((buf.numel(), output is not None) for buf, output in zip(small_bucket, output_bucket, strict=True))
+        slices = zip(small_bucket, output_bucket, strict=True)
+        layout = tuple((buf.numel(), output is not None) for buf, output in slices)
         if self.position == len(self.chunks) and not self.sealed:
             self.chunks.append(_Chunk(process_group, layout, [None] * len(layout), []))
         if self.position >= len(self.chunks) or (process_group, layout) != (
