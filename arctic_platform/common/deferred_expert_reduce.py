@@ -143,6 +143,8 @@ class DeferredExpertReduce:
                 output_bucket=output_bucket,
             )
             return
+        if divide:  # average_tensor divides the bucket itself and passes divide=False; a dividing caller is unknown
+            raise self._error("an expert gradient exchange asked to divide by the group size, which deferral does not do")
         slices = zip(small_bucket, output_bucket, strict=True)
         layout = tuple((buf.numel(), output is not None) for buf, output in slices)
         if self.position == len(self.chunks) and not self.sealed:
