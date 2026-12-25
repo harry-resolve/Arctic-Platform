@@ -46,6 +46,9 @@ _ENV = "ARCTIC_EXPERT_REDUCE_INTERVAL"
 _WORLD, _EP = 8, 2
 _COPIES = _WORLD // _EP
 _GROUP = f"ep_size_{_EP}"
+# A second expert-parallel size, for a parameter tagged as a dense shard: its copies are the 2 ranks 4 apart.
+_SHARD_EP = 4
+_SHARD_COPIES = _WORLD // _SHARD_EP
 _DIM, _HIDDEN, _LOCAL = 8, 6, 2
 # Parameters are 64 (dense), 8 (bias) and 96 (expert) elements: a backward fills several buckets, and the dense
 # weights between the expert stacks share buckets with them.
@@ -53,10 +56,14 @@ _BUCKET = 200
 _HAS_PHASE_TIMER = importlib.util.find_spec("arctic_platform.debug.phase_timer") is not None
 
 
-def _scenario(env, kind="net", requests=(5,), boundary=True, checkpoint=False, overlap=False, timer=False):
-    return dict(
+def _scenario(env, kind="net", requests=(5,), boundary=True, checkpoint=False, overlap=False, timer=False, **more):
+    """``steps``: ``step()`` after every request. ``swap``: the call whose backward reaches the first stack's two
+    same-size expert weights in the other order. ``shard``: the head weight is a dense shard. ``reinstall``: install
+    a second time on the built engine."""
+    scenario = dict(
         env=env, kind=kind, requests=requests, boundary=boundary, checkpoint=checkpoint, overlap=overlap, timer=timer
     )
+    return dict(scenario, steps=False, swap=None, shard=False, reinstall=False) | more
 
 
 _SCENARIOS = dict(
@@ -80,7 +87,16 @@ _SCENARIOS = dict(
     overlap_unset=_scenario(None, requests=(), overlap=True),
     overlap_request=_scenario("request", requests=(), overlap=True),
     **{f"bad_{value}": _scenario(value, requests=()) for value in ("0", "-3", "abc")},
+    steps_unset=_scenario(None, kind="dyadic", requests=(3, 2), steps=True),
+    steps_request=_scenario("request", kind="dyadic", requests=(3, 2), steps=True),
+    shard_unset=_scenario(None, requests=(3,), shard=True),
+    shard_request=_scenario("request", requests=(3,), shard=True),
+    reinstall_request=_scenario("request", requests=(), reinstall=True),
+    # Last: the refused backward leaves its engine unusable.
+    swap_unset=_scenario(None, kind="dyadic", requests=(3,), swap=1),
+    swap_request=_scenario("request", kind="dyadic", requests=(3,), swap=1),
 )
+_SWAPPED = ("layers.0.mlp.experts.w1", "layers.0.mlp.experts.w3")
 
 
 class _Net(torch.nn.Module):
@@ -106,9 +122,13 @@ class _Net(torch.nn.Module):
             self.layers.append(block)
         self.head = torch.nn.Linear(_DIM, _DIM, bias=False)
 
-    def forward(self, x, coefficients=None):
+    def forward(self, x, coefficients=None, swap=False):
         if coefficients is not None:
-            loss = sum((param.float() * coefficients[name]).sum() for name, param in self.named_parameters())
+            params = dict(self.named_parameters())
+            # The backward reaches the parameters in the reverse of the order their terms are added in.
+            other = dict(zip(_SWAPPED, reversed(_SWAPPED))) if swap else {}
+            names = [other.get(name, name) for name in params]
+            loss = sum((params[name].float() * coefficients[name]).sum() for name in names)
             return loss, loss.detach()
         h = self.proj(x)
         for block in self.layers:
@@ -148,6 +168,12 @@ def _build(scenario: dict, rank: int):
         for param in block.mlp.experts.parameters():
             param.allreduce = False
             param.group_name = _GROUP
+    if scenario["shard"]:
+        from arctic_platform.model.implementations.moe.dense_shard import DENSE_SHARD_ATTR
+
+        model.head.weight.allreduce = False
+        model.head.weight.group_name = f"ep_size_{_SHARD_EP}"
+        setattr(model.head.weight, DENSE_SHARD_ATTR, True)
     patch_deepspeed_moe_detection()
     zero = {"stage": 2, "reduce_bucket_size": _BUCKET, "allgather_bucket_size": _BUCKET}
     if scenario["overlap"]:
@@ -180,7 +206,7 @@ def _inputs(scenario: dict, engine, call: int, rank: int) -> tuple:
         name: _coefficients(scenario["kind"], call, rank, name, param.shape)
         for name, param in engine.module.named_parameters()
     }
-    return torch.zeros(1), coefficients
+    return torch.zeros(1), coefficients, call == scenario["swap"]
 
 
 def _local_abs_gradients(module, inputs: tuple) -> dict:
@@ -227,6 +253,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
     from deepspeed.utils import safe_get_full_grad
 
     result = dict(error=None, built=False, outputs=[], reduces=reduces, held=[], abs={})
+    result.update(held_after_boundary=[], steps=[], order=[], failed_call=None, reinstall_error=None)
     env = {} if scenario["env"] is None else {_ENV: scenario["env"]}
     with mock.patch.dict(os.environ, env):
         if scenario["env"] is None:
@@ -238,6 +265,23 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             return result
         result["built"] = True
         result["wrapped"] = _wrapped_methods(engine.optimizer)
+        if scenario["reinstall"]:
+            from arctic_platform.common import deferred_expert_reduce
+
+            try:
+                deferred_expert_reduce.install(engine.optimizer, 0)
+            except Exception as e:
+                result["reinstall_error"] = f"{type(e).__name__}: {e}"
+            result["wrapped_after_reinstall"] = _wrapped_methods(engine.optimizer)
+        if scenario["swap"] is not None:
+            names = {id(param): name for name, param in engine.module.named_parameters()}
+            bucket_param = engine.optimizer.reduce_independent_p_g_buckets_and_remove_grads
+
+            def recording(param, i):
+                result["order"].append((phase[1], names[id(param)]))
+                bucket_param(param, i)
+
+            engine.optimizer.reduce_independent_p_g_buckets_and_remove_grads = recording
         if scenario["timer"]:
             from arctic_platform.debug import phase_timer
 
@@ -257,13 +301,26 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
                     result["timed"] = vars(engine.optimizer).get("reduce_ipg_grads") is not own
                 loss, output = engine(*inputs)
                 result["outputs"].append((loss.detach().clone(), output.clone()))
-                engine.backward(loss)
+                try:
+                    engine.backward(loss)
+                except RuntimeError as e:
+                    result.update(error=f"{type(e).__name__}: {e}", failed_call=call)
+                    return result
                 if scenario["timer"]:
                     phase_timer.end_call()
                 if call == 0:
                     result["held"] = _held_tensor_dtypes(engine.optimizer)
                 call += 1
-        if len(scenario["requests"]) == 0:
+            if scenario["boundary"]:
+                result["held_after_boundary"].append(_held_tensor_dtypes(engine.optimizer))
+            if scenario["steps"]:
+                phase[:] = ["read"]
+                grads = {name: safe_get_full_grad(param).clone() for name, param in engine.module.named_parameters()}
+                phase[:] = ["step"]
+                engine.step()
+                after = {name: param.detach().clone() for name, param in engine.module.named_parameters()}
+                result["steps"].append(dict(grads=grads, after=after, held=_held_tensor_dtypes(engine.optimizer)))
+        if len(scenario["requests"]) == 0 or scenario["steps"]:
             return result
         result["wrapped_after_calls"] = _wrapped_methods(engine.optimizer)
         phase[:] = ["read"]
@@ -292,6 +349,7 @@ def _rank_main(rank: int, world: int, port: int, root: str) -> None:
     _init(rank, world, port)
     try:
         groups._create_expert_and_data_parallel(_EP)
+        groups._create_expert_and_data_parallel(_SHARD_EP)
         phase, results = ["build"], {}
         all_reduce = dist.all_reduce
 
@@ -524,3 +582,75 @@ def test_overlap_comm_is_refused_only_with_the_switch_on(ranks):
         refused = record["results"]["overlap_request"]
         assert not refused["built"]
         assert "ValueError" in refused["error"] and "overlap_comm=False" in refused["error"], refused["error"]
+
+
+def test_two_requests_each_followed_by_a_step(ranks):
+    first_call = 0
+    for step, count in enumerate(_SCENARIOS["steps_request"]["requests"]):
+        for rank, record in enumerate(ranks):
+            new, old = record["results"]["steps_request"], record["results"]["steps_unset"]
+            assert new["error"] is None and old["error"] is None and len(new["steps"]) == len(old["steps"]) == 2
+            for param, grad in new["steps"][step]["grads"].items():
+                peers = [peer for peer in range(_WORLD) if not _is_expert(param) or peer % _EP == rank % _EP]
+                expected = sum(
+                    _coefficients("dyadic", call, peer, param, grad.shape).double()
+                    for call in range(first_call, first_call + count)
+                    for peer in peers
+                )
+                # A flush into the first step's partition, or a sum kept across the step, would show here.
+                torch_assert_equal(grad.double(), expected / _WORLD, msg=f"step {step} rank {rank} {param}")
+                torch_assert_equal(new["steps"][step]["after"][param], old["steps"][step]["after"][param], msg=param)
+            assert new["steps"][step]["held"] == [], f"tensors held after step {step}: {new['steps'][step]['held']}"
+            assert _calls(new, _COPIES).keys() == {2, 4}
+        first_call += count
+    for record in ranks:
+        old = record["results"]["steps_unset"]["steps"]
+        assert any(not torch.equal(old[0]["after"][name], old[1]["after"][name]) for name in old[0]["after"])
+
+
+@pytest.mark.parametrize("name", ["request", "k2", "two_request", "checkpoint_request", "steps_request"])
+def test_nothing_is_held_after_a_request_s_last_call(ranks, name):
+    for record in ranks:
+        result = record["results"][name]
+        assert len(result["held"]) > 0, "nothing was held inside the request either: the check proves nothing"
+        assert len(result["held_after_boundary"]) == len(_SCENARIOS[name]["requests"])
+        # Neither a sum nor a view of the FP32 partition: a view would keep the whole partition past step().
+        assert all(held == [] for held in result["held_after_boundary"]), result["held_after_boundary"]
+
+
+def test_expert_parameters_reaching_the_buckets_in_another_order_are_refused(ranks):
+    for record in ranks:
+        unset, request = record["results"]["swap_unset"], record["results"]["swap_request"]
+        order = [[name for call, name in unset["order"] if call == index and _is_expert(name)] for index in range(3)]
+        a, b = (order[0].index(name) for name in _SWAPPED)
+        swapped = list(order[0])
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+        assert order[1] == swapped != order[0] == order[2], "the backward of call 1 did not swap the two weights"
+        # The per-call exchange adds each call's sums by parameter: any order is right there.
+        assert unset["error"] is None
+        assert request["failed_call"] == 1, request["error"]
+        for needed in (_ENV, "order"):
+            assert needed in request["error"], request["error"]
+        assert _calls(request, _COPIES) == {}
+    # Every rank refuses the same parameters at the same flush, whatever it owns: none is left in a collective.
+    assert len({record["results"]["swap_request"]["error"] for record in ranks}) == 1
+
+
+def test_dense_shard_gradients_are_exchanged_on_every_call(ranks):
+    _assert_same_partitions(ranks, "shard_request", "shard_unset", 1)
+    for record in ranks:
+        new, old = record["results"]["shard_request"], record["results"]["shard_unset"]
+        shard = _calls(old, _SHARD_COPIES)
+        assert sorted(shard) == [0, 1, 2] and min(shard.values()) >= 64, shard
+        assert _calls(new, _SHARD_COPIES) == shard
+        assert _calls(new, _COPIES) == {2: _calls(old, _COPIES)[2]}
+        assert new["held_after_boundary"] == [[]]
+
+
+def test_a_second_install_is_refused(ranks):
+    for record in ranks:
+        result = record["results"]["reinstall_request"]
+        assert result["built"] and result["wrapped"] != []
+        assert result["reinstall_error"] is not None and "ValueError" in result["reinstall_error"], result
+        assert _ENV in result["reinstall_error"] and "already" in result["reinstall_error"], result["reinstall_error"]
+        assert result["wrapped_after_reinstall"] == result["wrapped"]
