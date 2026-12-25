@@ -57,6 +57,7 @@ _SIGNATURES = dict(
     is_gradient_accumulation_boundary=(),
     _use_compact_grad_partition_buffer=("group_idx",),
     _get_compact_grad_partition_slice=("group_idx", "partition_id", "param_id", "num_elements"),
+    get_param_comm_dtype=("param",),
 )
 _ATTRIBUTES = (
     "expert_dp_process_group",
@@ -64,6 +65,7 @@ _ATTRIBUTES = (
     "real_dp_process_group",
     "bit16_groups",
     "ipg_buckets",
+    "sequence_parallel_size",
     "partition_size",
     "gradient_accumulation_dtype",
     "dtype",
@@ -99,10 +101,9 @@ def interval_from_env() -> int | None:
 
 @dataclass
 class _Chunk:
-    """One deferred all-reduce: its expert group, its slices as (elements, owned) and the FP32 sums of the slices
-    this rank does not own."""
+    """One deferred all-reduce: its slices as (elements, owned) and the FP32 sums of the slices this rank does not
+    own."""
 
-    group: Any
     layout: tuple[tuple[int, bool], ...]
     sums: list[torch.Tensor | None]
     outputs: list[torch.Tensor | None]  # the owned slices' views of the FP32 partition, as of the latest call
@@ -111,10 +112,10 @@ class _Chunk:
 class DeferredExpertReduce:
     """The deferred exchange of one optimizer: chunks are matched by their position in a model call."""
 
-    def __init__(self, optimizer: Any, interval: int, groups: list) -> None:
+    def __init__(self, optimizer: Any, interval: int, group: Any) -> None:
         self.optimizer = optimizer
         self.interval = interval
-        self.groups = groups  # in the optimizer's parameter group order: the same list position on every copy
+        self.group = group  # the process group of the copies of this rank's experts
         # The chunks and the deferred parameters as (group, parameter id), in the order the first whole call since
         # a request's last exchange bucketed them. The chunks' slices differ between copies by what a rank owns; the
         # parameter sequence does not.
@@ -147,7 +148,7 @@ class DeferredExpertReduce:
         bucket_ranks=None,
         output_bucket=None,
     ):
-        if process_group not in self.groups:
+        if process_group != self.group:
             self._exchange(
                 small_bucket,
                 communication_data_type,
@@ -163,16 +164,12 @@ class DeferredExpertReduce:
         slices = zip(small_bucket, output_bucket, strict=True)
         layout = tuple((buf.numel(), output is not None) for buf, output in slices)
         if self.position == len(self.chunks) and not self.sealed:
-            self.chunks.append(_Chunk(process_group, layout, [None] * len(layout), []))
-        if self.position >= len(self.chunks) or (process_group, layout) != (
-            self.chunks[self.position].group,
-            self.chunks[self.position].layout,
-        ):
-            known = self.chunks[self.position] if self.position < len(self.chunks) else None
+            self.chunks.append(_Chunk(layout, [None] * len(layout), []))
+        if self.position >= len(self.chunks) or layout != self.chunks[self.position].layout:
+            known = self.chunks[self.position].layout if self.position < len(self.chunks) else None
             raise self._error(
-                f"expert gradient chunk {self.position} of this model call has slices (elements, owned) {layout} "
-                f"for {process_group}, an earlier call had {known and known.layout} for {known and known.group}: "
-                "the bucket layout changed between calls, so their sums cannot be added"
+                f"expert gradient chunk {self.position} of this model call has slices (elements, owned) {layout}, "
+                f"an earlier call had {known}: the bucket layout changed between calls, so their sums cannot be added"
             )
         chunk = self.chunks[self.position]
         self.position += 1
@@ -204,15 +201,7 @@ class DeferredExpertReduce:
     def _check_order(self, comm_dtype) -> None:
         """Raises, before the buckets about to be flushed are reduced, unless their deferred parameters continue the
         first call's sequence: sums are kept by position, so another order would add different parameters."""
-        optimizer = self.optimizer
-        # The original's order of buckets (sort_dtypes).
-        dtypes = sorted(optimizer.ipg_buckets, key=str) if comm_dtype is None else [comm_dtype]
-        flushed = [
-            (group, param)
-            for dtype in dtypes
-            for group, _, param in optimizer.ipg_buckets[dtype].params
-            if optimizer.real_dp_process_group[group] in self.groups
-        ]
+        flushed = self._bucketed_params(comm_dtype)
         if not self.sealed:
             self.params.extend(flushed)
         elif self.params[self.bucketed : self.bucketed + len(flushed)] != flushed:
@@ -223,6 +212,18 @@ class DeferredExpertReduce:
                 "their sums cannot be added"
             )
         self.bucketed += len(flushed)
+
+    def _bucketed_params(self, comm_dtype=None) -> list[tuple[int, int]]:
+        """The deferred parameters, as (group, parameter id), in the buckets of ``comm_dtype`` (None: of all)."""
+        optimizer = self.optimizer
+        # The original's order of buckets (sort_dtypes).
+        dtypes = sorted(optimizer.ipg_buckets, key=str) if comm_dtype is None else [comm_dtype]
+        return [
+            (group, param)
+            for dtype in dtypes
+            for group, _, param in optimizer.ipg_buckets[dtype].params
+            if optimizer.real_dp_process_group[group] == self.group
+        ]
 
     def _end_call(self) -> None:
         self.in_epilogue = False
@@ -261,21 +262,16 @@ class DeferredExpertReduce:
         def digest(items: list) -> int:
             return int.from_bytes(hashlib.blake2b(repr(items).encode(), digest_size=8).digest(), "big") >> 2
 
-        optimizer = self.optimizer
         names = ("chunks", "whole calls", "parameter order", "chunk sizes")
-        differing = []
-        for group in self.groups:  # a rank with no chunk for a group joins its check too
-            sizes = [sum(numel for numel, _ in chunk.layout) for chunk in self.chunks if chunk.group == group]
-            params = [key for key in self.params if optimizer.real_dp_process_group[key[0]] == group]
-            mine = torch.tensor([len(sizes), self.calls, digest(params), digest(sizes)], device=optimizer.device)
-            extremes = torch.cat([mine, -mine])
-            dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=group)
-            highest, lowest = extremes[:4], -extremes[4:]
-            differing += [
-                f"{name} (this rank {int(own)}, the copies {int(low)} to {int(high)})"
-                for name, own, low, high in zip(names, mine, lowest, highest, strict=True)
-                if low != high
-            ]
+        sizes = [sum(numel for numel, _ in chunk.layout) for chunk in self.chunks]
+        mine = torch.tensor([len(sizes), self.calls, digest(self.params), digest(sizes)], device=self.optimizer.device)
+        extremes = torch.cat([mine, -mine])
+        dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=self.group)
+        differing = [
+            f"{name} (this rank {int(own)}, the copies {int(low)} to {int(high)})"
+            for name, own, low, high in zip(names, mine, -extremes[4:], extremes[:4], strict=True)
+            if low != high
+        ]
         if differing:
             raise self._error(
                 "the copies of an expert are about to exchange different gradients, they differ in "
@@ -295,19 +291,23 @@ class DeferredExpertReduce:
                 piece.copy_(total)
                 if not release:
                     total.zero_()
+                elif total.is_cuda:
+                    # Freed next, and maybe allocated on a gradient hook's stream: keep it until this copy has run.
+                    total.record_stream(torch.cuda.current_stream())
         if release:
             chunk.sums = [None] * len(chunk.sums)
-        dist.all_reduce(exchanged, group=chunk.group)
+        dist.all_reduce(exchanged, group=self.group)
         for piece, output in zip(pieces, chunk.outputs, strict=True):
             if output is not None:
                 output.add_(piece)
 
     def step(self, closure=None):
-        if self.calls > 0 or self.bucketed > 0 or self.position > 0:
+        pending = len(self._bucketed_params())  # of a backward that raised before it reduced them
+        if self.calls > 0 or self.bucketed > 0 or self.position > 0 or pending > 0:
             raise self._error(
-                f"step() with expert gradients of {self.calls} whole model calls and {self.position} chunks of an "
-                "unfinished one not exchanged across copies: no call since the last exchange was a request's last "
-                "(gradient accumulation boundary)"
+                f"step() with expert gradients of {self.calls} whole model calls, {self.position} chunks of an "
+                f"unfinished one and {pending} parameters still in a gradient bucket not exchanged across copies: "
+                "no call since the last exchange was a request's last (gradient accumulation boundary)"
             )
         return self._step(closure)
 
@@ -376,6 +376,17 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
             )
         if group not in groups:
             groups.append(group)
+        # What the per-call exchange sends these in: allreduce_bucket's dtype for them.
+        sent = {
+            torch.float32 if optimizer.sequence_parallel_size > 1 else optimizer.get_param_comm_dtype(param)
+            for param in params
+        }
+        if sent != {torch.float32}:
+            raise refuse(
+                f"the per-call exchange of expert parameter group {index} to be FP32; it is {sorted(map(str, sent))}: "
+                "with torch autocast initialised and sequence_parallel_size 1, DeepSpeed communicates a parameter in "
+                "its own dtype, whatever communication_data_type says, so the deferred FP32 sums would not equal it"
+            )
         accumulator_bytes += 4 * max(0, sum(param.numel() for param in params) - int(optimizer.partition_size[index]))
     if shard_groups.intersection(groups):
         raise refuse(
@@ -385,12 +396,15 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
     if len(groups) == 0:
         logger.info("%s is set, but no expert has more than one copy: nothing to defer or install", INTERVAL_ENV)
         return None
+    # Chunks are exchanged in bucket order: two groups could wait on each other across ranks that bucket differently.
+    if len(groups) > 1:
+        raise refuse(f"this rank's experts to have one group of copies; they have {sorted(map(str, groups))}")
     logger.info(
-        "deferred expert gradient exchange installed: %s=%s, %d expert groups with more than one copy, "
+        "deferred expert gradient exchange installed: %s=%s, experts with %d copies, "
         "%d bytes of FP32 accumulators on this rank (allocated at the first deferred call)",
         INTERVAL_ENV,
         interval or "request",
-        len(groups),
+        dist.get_world_size(group=groups[0]),
         accumulator_bytes,
     )
-    return DeferredExpertReduce(optimizer, interval, groups)
+    return DeferredExpertReduce(optimizer, interval, groups[0])
