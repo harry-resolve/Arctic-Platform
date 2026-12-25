@@ -20,7 +20,8 @@ slice's owner adds the FP32 sum into its FP32 gradient partition. With :data:`IN
 wraps methods of one optimizer instance so that the owner adds its own FP32 term on every call, every other copy sums
 its terms in an FP32 accumulator, and the accumulators are all-reduced once per interval and at the last call of a
 request (the gradient accumulation boundary). The same FP32 terms are summed in another association, so the
-partition at ``step()`` equals the per-call exchange up to FP32 rounding. Dense gradients are reduced as before.
+partition at ``step()`` equals the per-call exchange up to FP32 rounding. Dense gradients, and those of dense shards
+(moe/dense_shard.py), are reduced on every call as before.
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ _ATTRIBUTES = (
     "dp_process_group",
     "real_dp_process_group",
     "bit16_groups",
+    "ipg_buckets",
     "partition_size",
     "gradient_accumulation_dtype",
     "dtype",
@@ -106,7 +108,11 @@ class DeferredExpertReduce:
         self.interval = interval
         self.groups = groups
         self.chunks: list[_Chunk] = []
-        self.sealed = False  # a whole call has fixed the number of chunks
+        # The deferred parameters as (group, parameter id), in the order the first whole call bucketed them. Every
+        # copy of an expert sees the same sequence, where the chunks' slices differ by what a rank owns.
+        self.params: list[tuple[int, int]] = []
+        self.sealed = False  # a whole call has fixed the parameter order and the number of chunks
+        self.bucketed = 0  # deferred parameters reduced in the open call
         self.position = 0  # chunks deferred in the open call
         self.calls = 0  # whole calls accumulated and not exchanged
         self.in_epilogue = False
@@ -153,10 +159,11 @@ class DeferredExpertReduce:
             self.chunks[self.position].group,
             self.chunks[self.position].layout,
         ):
-            known = self.chunks[self.position].layout if self.position < len(self.chunks) else None
+            known = self.chunks[self.position] if self.position < len(self.chunks) else None
             raise self._error(
-                f"expert gradient chunk {self.position} of this model call has slices (elements, owned) {layout}, "
-                f"an earlier call had {known}: the bucket layout changed between calls, so their sums cannot be added"
+                f"expert gradient chunk {self.position} of this model call has slices (elements, owned) {layout} "
+                f"for {process_group}, an earlier call had {known and known.layout} for {known and known.group}: "
+                "the bucket layout changed between calls, so their sums cannot be added"
             )
         chunk = self.chunks[self.position]
         self.position += 1
@@ -164,12 +171,13 @@ class DeferredExpertReduce:
         # No stream event: overlap_comm is refused, so these reads are queued on the current stream where the
         # replaced all-reduce read the bucket, after its producers' events and before the bucket is reused.
         for index, (buf, output) in enumerate(zip(small_bucket, output_bucket, strict=True)):
+            # Adding the bf16 slice in place computes in the FP32 of the sum: the same bits as adding its FP32 cast.
             if output is not None:
-                output.add_(buf.to(output.dtype))
+                output.add_(buf)
                 continue
             if chunk.sums[index] is None:
                 chunk.sums[index] = torch.zeros(buf.numel(), dtype=torch.float32, device=buf.device)
-            chunk.sums[index].add_(buf.to(torch.float32))
+            chunk.sums[index].add_(buf)
 
     def independent_gradient_partition_epilogue(self):
         self.in_epilogue = True
@@ -182,24 +190,52 @@ class DeferredExpertReduce:
             self.in_epilogue = False
 
     def reduce_ipg_grads(self, comm_dtype=None):
+        self._check_order(comm_dtype)
         self._reduce(comm_dtype=comm_dtype)
         # The epilogue's reduce is the last of a model call; exchanging here books the time to the reduce.
         if self.in_epilogue:
             self._end_call()
 
+    def _check_order(self, comm_dtype) -> None:
+        """Raises, before the buckets about to be flushed are reduced, unless their deferred parameters continue the
+        first call's sequence: sums are kept by position, so another order would add different parameters."""
+        optimizer = self.optimizer
+        # The original's order of buckets (sort_dtypes).
+        dtypes = sorted(optimizer.ipg_buckets, key=str) if comm_dtype is None else [comm_dtype]
+        flushed = [
+            (group, param)
+            for dtype in dtypes
+            for group, _, param in optimizer.ipg_buckets[dtype].params
+            if optimizer.real_dp_process_group[group] in self.groups
+        ]
+        if not self.sealed:
+            self.params.extend(flushed)
+        elif self.params[self.bucketed : self.bucketed + len(flushed)] != flushed:
+            expected = self.params[self.bucketed : self.bucketed + len(flushed)]
+            raise self._error(
+                f"expert parameters (group, id) {flushed} reached the gradient buckets where earlier calls had "
+                f"{expected} (from index {self.bucketed} of {len(self.params)}): the order changed between calls, so "
+                "their sums cannot be added"
+            )
+        self.bucketed += len(flushed)
+
     def _end_call(self) -> None:
         self.in_epilogue = False
-        if self.sealed and self.position != len(self.chunks):
+        if self.sealed and (self.bucketed, self.position) != (len(self.params), len(self.chunks)):
             raise self._error(
-                f"this model call deferred {self.position} expert gradient chunks, earlier calls {len(self.chunks)}: "
-                "the bucket layout changed between calls, so their sums cannot be added"
+                f"this model call reduced {self.bucketed} expert parameters in {self.position} chunks, earlier calls "
+                f"{len(self.params)} in {len(self.chunks)}: the order changed between calls, so their sums cannot "
+                "be added"
             )
-        self.sealed = self.sealed or self.position > 0
-        self.position = 0
+        self.sealed = self.sealed or self.bucketed > 0
+        self.bucketed = self.position = 0
         self.calls += 1
         boundary = self.optimizer.is_gradient_accumulation_boundary()
         if boundary or self.calls == self.interval:
             self._flush(release=boundary)
+        # Views of the FP32 partition, used only by the flush above: kept, they would hold it past step().
+        for chunk in self.chunks:
+            chunk.outputs = []
 
     def _flush(self, release: bool) -> None:
         """Every copy all-reduces every chunk, in order, also one it summed nothing for. ``release`` frees the sums (a
@@ -214,7 +250,8 @@ class DeferredExpertReduce:
             for piece, total in zip(pieces, chunk.sums, strict=True):
                 if total is not None:
                     piece.copy_(total)
-                    total.zero_()
+                    if not release:
+                        total.zero_()
             if release:
                 chunk.sums = [None] * len(chunk.sums)
             dist.all_reduce(exchanged, group=chunk.group)
@@ -224,7 +261,7 @@ class DeferredExpertReduce:
         self.calls = 0
 
     def step(self, closure=None):
-        if self.calls > 0 or self.position > 0:
+        if self.calls > 0 or self.bucketed > 0 or self.position > 0:
             raise self._error(
                 f"step() with expert gradients of {self.calls} whole model calls and {self.position} chunks of an "
                 "unfinished one not exchanged across copies: no call since the last exchange was a request's last "
@@ -239,9 +276,13 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
     more than one copy."""
     from deepspeed import comm as dist
 
+    from arctic_platform.model.implementations.moe.dense_shard import is_dense_shard
+
     def refuse(condition: str) -> ValueError:
         return ValueError(f"{INTERVAL_ENV} is set, and deferring the expert gradient exchange needs {condition}")
 
+    if isinstance(getattr(getattr(optimizer, "step", None), "__self__", None), DeferredExpertReduce):
+        raise refuse("an optimizer it is not already installed on")
     if not getattr(optimizer, "partition_gradients", False):
         raise refuse(f"a ZeRO stage 2 optimizer (partition_gradients); got {type(optimizer).__name__}")
     for name, expected in _SIGNATURES.items():
@@ -254,6 +295,9 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
     missing = [attribute for attribute in _ATTRIBUTES if not hasattr(optimizer, attribute)]
     if missing:
         raise refuse(f"{type(optimizer).__name__} attributes {missing}, which this DeepSpeed does not have")
+    # ZenFlow orders its own reduction: the bucket would be read without the producers' events.
+    if getattr(optimizer, "zenflow", False):
+        raise refuse("zero_optimization without zenflow")
     for attribute, needed in dict(
         overlap_comm=False,
         cpu_offload=False,
@@ -263,15 +307,19 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
     ).items():
         if getattr(optimizer, attribute) != needed:
             raise refuse(f"zero_optimization {attribute}={needed}; it is {getattr(optimizer, attribute)}")
-    expert_groups = optimizer.expert_dp_process_group or {}
-    groups = {group for group in expert_groups.values() if dist.get_world_size(group=group) > 1}
-    if len(groups) == 0:
-        logger.info("%s is set, but no expert has more than one copy: nothing to defer or install", INTERVAL_ENV)
-        return None
-    accumulator_bytes = 0
+    # The groups this optimizer reduces routed experts over. A dense shard (moe/dense_shard.py) is expert-parallel
+    # to DeepSpeed too, over its node's group; it is reduced on every call, like dense gradients.
+    groups, shard_groups, accumulator_bytes = set(), set(), 0
     for index, params in enumerate(optimizer.bit16_groups):
-        if optimizer.real_dp_process_group[index] not in groups:
+        group = optimizer.real_dp_process_group[index]
+        if group is optimizer.dp_process_group or dist.get_world_size(group=group) == 1:
             continue
+        shards = sum(is_dense_shard(param) for param in params)
+        if shards == len(params):
+            shard_groups.add(group)
+            continue
+        if shards > 0:
+            raise refuse(f"parameter group {index} to hold experts or dense shards, not both")
         # Without the FP32 partition buffer the owner's gradient is the bucket slice the all-reduce writes back.
         if not optimizer._use_compact_grad_partition_buffer(index):
             raise refuse(
@@ -279,7 +327,16 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
                 f"{optimizer.gradient_accumulation_dtype} and the parameter dtype {optimizer.dtype} (needs "
                 "data_types.grad_accum_dtype fp32 with bf16 or fp16 parameters, and no Muon group)"
             )
-        accumulator_bytes += 4 * (sum(param.numel() for param in params) - int(optimizer.partition_size[index]))
+        groups.add(group)
+        accumulator_bytes += 4 * max(0, sum(param.numel() for param in params) - int(optimizer.partition_size[index]))
+    if groups & shard_groups:
+        raise refuse(
+            "experts and dense shards reduced over different process groups; both are reduced over "
+            f"{sorted(map(str, groups & shard_groups))}, which is routed by group alone"
+        )
+    if len(groups) == 0:
+        logger.info("%s is set, but no expert has more than one copy: nothing to defer or install", INTERVAL_ENV)
+        return None
     logger.info(
         "deferred expert gradient exchange installed: %s=%s, %d expert groups with more than one copy, "
         "%d bytes of FP32 accumulators on this rank (allocated at the first deferred call)",
