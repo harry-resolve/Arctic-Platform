@@ -41,6 +41,7 @@ any NCCL op. A group with an older rank runs as before.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -77,6 +78,8 @@ _PINNED_CHUNK_BYTES = 64 << 20
 _FLOOR_BYTES_PER_S = 100 * 1000**2
 # How often a rank in the data phase looks for an abort published by a peer.
 _ABORT_POLL_S = 1.0
+# "1" on every rank, senders and receivers: each sender fills its staged rounds in its own receiver order (_stagger).
+STAGGER_ROUNDS_ENV = "ARCTIC_ROUTER_REPLAY_STAGGER_ROUNDS"
 _STORE_UNREACHABLE = "router-replay group's store is unreachable"
 
 Role = Literal["sender", "receiver"]
@@ -104,6 +107,9 @@ class _PerRankManifest:
     ``token_ranges`` lets a receiver ask for one ``[start, end)`` slice of a
     capture's token axis per sid (a sid it omits arrives whole), and
     ``supports_token_ranges`` is that field's handshake.
+    ``stagger_rounds`` says this rank runs with ``ARCTIC_ROUTER_REPLAY_STAGGER_ROUNDS=1``
+    and knows ``_stagger``'s order; the planner uses it only when every rank
+    says so. A different order would need a new field.
     ``free_bytes`` estimates a staging sender's remaining capacity on its NCCL device.
     ``exchange_token`` (random per call) names this exchange's abort key, and
     ``comm_aborted`` says this rank's communicator was aborted by an earlier
@@ -124,6 +130,7 @@ class _PerRankManifest:
     supports_receiver_staging: bool = False
     token_ranges: dict[str, tuple[int, int]] | None = None
     supports_token_ranges: bool = False
+    stagger_rounds: bool = False
     free_bytes: int | None = None
     exchange_token: str | None = None
     comm_aborted: bool = False
@@ -275,6 +282,9 @@ def _plan_rounds(
     receiver staging budgets senders only, so then every rank does. With no
     budget advertised, or a peer whose planner predates rounds (it runs one
     fused op), the plan is a single round.
+
+    When every rank advertised ``stagger_rounds``, the ops fill the rounds by
+    the same rule in ``_stagger``'s order, unless that takes more rounds.
     """
     budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
@@ -283,6 +293,41 @@ def _plan_rounds(
     receivers = all(m.supports_receiver_staging for m in manifests) and any(
         m.staging_bytes for m in manifests if m.role == "receiver"
     )
+    rounds = _fill_rounds(plan, budget, receivers)
+    if all(m.stagger_rounds for m in manifests):
+        rounds = min(_fill_rounds(_stagger(manifests, plan), budget, receivers), rounds, key=len)
+    return rounds
+
+
+def _stagger(manifests: Sequence[_PerRankManifest], plan: list[_TransferOp]) -> list[_TransferOp]:
+    """The plan reordered so that the ops filling one round spread over the receivers.
+
+    The plan lists receiver after receiver, so every sender fills its first
+    rounds for the same receivers. Here each sender visits the receivers from
+    its own starting point in strides of about 0.618 of their number, so that
+    neighbouring receivers, which often share a node and a capture, are far
+    apart in the visit. A visit takes one non-empty op per receiver, and the
+    senders advance together. Each sender/receiver pair keeps its plan order.
+    """
+    receivers = {rank: i for i, rank in enumerate(sorted(m.rank for m in manifests if m.role == "receiver"))}
+    senders = {rank: i for i, rank in enumerate(sorted(m.rank for m in manifests if m.role == "sender"))}
+    n = len(receivers)
+    stride = next(k for k in range(max(round(0.618 * n), 1), 2 * n + 1) if math.gcd(k, n) == 1)
+    position = [0] * n  # of the receiver this many places past a sender's starting point
+    for i in range(n):
+        position[i * stride % n] = i
+    visits: Counter[tuple[int, int]] = Counter()  # non-empty ops of each pair so far
+    keys = []
+    for op in plan:
+        pair = (op.sender_rank, op.recv_rank)
+        start = senders[op.sender_rank] * n // len(senders)
+        keys.append((visits[pair], position[(receivers[op.recv_rank] - start) % n]))
+        visits[pair] += op.nbytes > 0
+    return [plan[i] for i in sorted(range(len(plan)), key=keys.__getitem__)]
+
+
+def _fill_rounds(plan: list[_TransferOp], budget: int, receivers: bool) -> list[list[_TransferOp]]:
+    """Place the ops in list order by ``_plan_rounds``'s rule; ``receivers`` budgets the receivers too."""
     rounds: list[list[_TransferOp]] = []
     load: Counter[tuple[int, int]] = Counter()  # (round, rank) -> bytes the rank sends or receives in it
     latest: dict[tuple[int, ...], int] = {}  # round of the latest op of each sender, or of each pair
@@ -444,6 +489,7 @@ class RouterReplayGroup:
             raise ValueError(f"router-replay staging_bytes must be positive, got {staging_bytes}")
         # None sizes each round from the device memory free when the send starts.
         self.staging_bytes = staging_bytes
+        self.stagger_rounds = os.environ.get(STAGGER_ROUNDS_ENV) == "1"
         self._stager: _PinnedStager | None = None
         self._closed = False
         # The store timeout bounds each manifest read; it is also the data phase's fixed allowance.
@@ -628,6 +674,7 @@ class RouterReplayGroup:
             supports_staged_rounds=True,
             supports_receiver_staging=True,
             supports_token_ranges=True,
+            stagger_rounds=self.stagger_rounds,
             free_bytes=_device_free_bytes(self.device) if stages else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
@@ -662,6 +709,7 @@ class RouterReplayGroup:
             supports_receiver_staging=True,
             token_ranges=None if token_ranges is None else dict(token_ranges),
             supports_token_ranges=True,
+            stagger_rounds=self.stagger_rounds,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
         )
@@ -697,6 +745,13 @@ class RouterReplayGroup:
             # so the data collective never runs and no rank blocks.
             raise RouterReplayMissingError(sorted(missing))
         rounds = _plan_rounds(all_manifests, plan)
+        if mine.stagger_rounds:
+            without = [m.rank for m in all_manifests if not m.stagger_rounds]
+            logger.info(
+                "router-replay: staggered rounds %s, %d round(s)",
+                f"refused; ranks {without[:16]} run without them" if without else "requested by every rank",
+                len(rounds),
+            )
         unfit = _unfit_senders(all_manifests, rounds)
         if abort_key is not None and unfit:
             raise RouterReplayExchangeError("router-replay send refused before any transfer: " + "; ".join(unfit))

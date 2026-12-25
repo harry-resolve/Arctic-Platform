@@ -568,10 +568,15 @@ def _many_to_many(rx_device, budget):
     )
 
 
-def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_round(device_buffers):
+@pytest.mark.parametrize("stagger", [False, True])
+def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_round(
+    monkeypatch, device_buffers, stagger,
+):
     budget = 40
+    monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, "1" if stagger else "0")
     ex = _many_to_many("cuda:0", budget)
     rounds = _plan_rounds(ex.manifests, ex.plan)
+    assert (rounds == all2all._fill_rounds(ex.plan, budget, receivers=True)) is not stagger
     for group in ex.groups.values():
         group.pg = _FakePG(ex.manifests)
     peaks = {}
@@ -769,3 +774,166 @@ def test_staged_rounds_leave_exact_and_never_hold_more_than_per_round_buffers_di
 
     assert wire == captures
     assert host_staging.peak <= _per_round_peak(sender, budget)
+
+
+def _staggered(manifests):
+    return [dataclasses.replace(m, stagger_rounds=True) for m in manifests]
+
+
+def _random_exchange(seed, senders, receivers, budget, receiver_budget=True):
+    """Lumpy traffic: 0 to 12 captures per receiver from random senders, some empty, some larger than ``budget``,
+    some shared by all receivers and asked for as slices."""
+    rng = random.Random(seed)
+    held = defaultdict(dict)
+    needed = {rank: [] for rank in range(receivers)}
+    ranges = {rank: {} for rank in range(receivers)}
+    for i in range(6):
+        held[rng.randrange(senders)][f"rr1:shared{i}"] = n = rng.randint(1, 12)
+        for rank in range(receivers):
+            needed[rank].append(f"rr1:shared{i}")
+            start = rng.randint(0, n)
+            ranges[rank][f"rr1:shared{i}"] = (start, rng.randint(start, n))
+    for rank in range(receivers):
+        for i in range(rng.randint(0, 12)):
+            held[rng.randrange(senders)][f"rr1:{rank}-{i}"] = rng.choice([0, 1, 2, 3, 5, 8, budget // 4 + 1])
+            needed[rank].append(f"rr1:{rank}-{i}")
+        rng.shuffle(needed[rank])
+    return [
+        dataclasses.replace(
+            _receiver(rank, needed[rank], token_ranges=ranges[rank]), staging_bytes=budget if receiver_budget else None,
+        )
+        for rank in range(receivers)
+    ] + [
+        dataclasses.replace(
+            _sender(receivers + s, held[s], staging_bytes=budget), shapes={sid: [n, 2, 2] for sid, n in held[s].items()},
+        )
+        for s in range(senders)
+    ]
+
+
+def _side_loads(rounds, side):
+    """Per round, the op sizes of each rank on ``side``."""
+    loads = []
+    for ops in rounds:
+        loads.append(defaultdict(list))
+        for op in ops:
+            if op.nbytes:
+                loads[-1][getattr(op, side)].append(op.nbytes)
+    return loads
+
+
+@pytest.mark.parametrize("receiver_budget", [True, False], ids=["both sides", "senders only"])
+@pytest.mark.parametrize(("senders", "receivers"), [(1, 1), (1, 7), (6, 1), (3, 2), (5, 8), (8, 12)])
+def test_staggered_rounds_move_the_same_ops_within_the_same_budgets(senders, receivers, receiver_budget):
+    budget = 40
+    moved = 0
+    for seed in range(40):
+        manifests = _random_exchange(seed, senders, receivers, budget, receiver_budget)
+        plan, _ = _compute_plan(manifests)
+        off = _plan_rounds(manifests, plan)
+        on = _plan_rounds(_staggered(manifests), plan)
+        moved += on != off
+
+        flat = [op for ops in on for op in ops]
+        assert Counter(flat) == Counter(plan)
+        by_pair, plan_by_pair = defaultdict(list), defaultdict(list)
+        for ops, pairs in ((flat, by_pair), (plan, plan_by_pair)):
+            for op in ops:
+                pairs[op.sender_rank, op.recv_rank].append(op)
+        assert by_pair == plan_by_pair  # NCCL matches a pair's sends and receives by order
+        for side in ("sender_rank", "recv_rank") if receiver_budget else ("sender_rank",):
+            for loads in _side_loads(on, side):
+                assert all(sum(sizes) <= budget or len(sizes) == 1 for sizes in loads.values())
+        assert len(on) <= len(off)
+    assert moved > 0 or receivers == 1
+
+
+def _busiest(rounds, block):
+    """Most 16-byte captures any ``block`` consecutive receivers take in one round."""
+    return max(Counter((i, op.recv_rank // block) for i, ops in enumerate(rounds) for op in ops).values())
+
+
+@pytest.mark.parametrize(
+    ("senders", "each", "expected_off", "expected_on"),
+    [
+        # A round moves 32 captures: spread evenly, 1 per receiver and 8 per block of 8 receivers.
+        (8, 1, (4, 32), (1, 8)),
+        # A round moves 8 captures, 2 per block. A pair's two captures leave in different visits.
+        (2, 2, (4, 8), (1, 2)),
+    ],
+)
+def test_staggered_rounds_spread_each_round_over_the_receivers(senders, each, expected_off, expected_on):
+    # Every sender holds ``each`` captures for every one of 32 receivers; the budget is four captures.
+    ids = {(r, s): [f"rr1:{r}-{s}-{i}" for i in range(each)] for r in range(32) for s in range(senders)}
+    manifests = [
+        dataclasses.replace(_receiver(r, [sid for s in range(senders) for sid in ids[r, s]]), staging_bytes=64)
+        for r in range(32)
+    ] + [_sender(32 + s, [sid for r in range(32) for sid in ids[r, s]], staging_bytes=64) for s in range(senders)]
+    plan, _ = _compute_plan(manifests)
+
+    off, on = _plan_rounds(manifests, plan), _plan_rounds(_staggered(manifests), plan)
+
+    assert len(on) == len(off) == 8 * each
+    assert (_busiest(off, 1), _busiest(off, 8)) == expected_off
+    assert (_busiest(on, 1), _busiest(on, 8)) == expected_on
+
+
+def test_staggered_rounds_never_take_more_rounds():
+    fallbacks = 0
+    for seed in range(200):
+        manifests = _random_exchange(seed, 5, 8, 40)
+        plan, _ = _compute_plan(manifests)
+        off = _plan_rounds(manifests, plan)
+        alone = all2all._fill_rounds(all2all._stagger(manifests, plan), 40, receivers=True)
+        assert _plan_rounds(_staggered(manifests), plan) == (alone if len(alone) <= len(off) else off)
+        fallbacks += len(alone) > len(off)
+    assert fallbacks > 0  # the case is covered
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["switch off", "older planner"])
+@pytest.mark.parametrize("rank", [0, 4], ids=["receiver", "sender"])
+def test_one_rank_without_the_switch_keeps_every_rank_on_the_plan_order(rank, older):
+    manifests = _random_exchange(0, 3, 4, 40)
+    plan, _ = _compute_plan(manifests)
+    mixed = _staggered(manifests)
+    mixed[rank] = dataclasses.replace(mixed[rank], stagger_rounds=False)
+    if older:
+        mixed[rank] = _legacy(mixed[rank], fields=("stagger_rounds",))
+        assert mixed[rank].stagger_rounds is False
+
+    assert _plan_rounds(mixed, plan) == _plan_rounds(manifests, plan) != _plan_rounds(_staggered(manifests), plan)
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, False), ("0", False), ("", False), ("true", False), ("1", True)])
+def test_every_rank_advertises_the_stagger_switch(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv(all2all.STAGGER_ROUNDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, value)
+
+    assert _group("sender", 1, [])._build_send_manifest({}).stagger_rounds is expected
+    assert _group("receiver", 0, [])._build_recv_manifest([]).stagger_rounds is expected
+
+
+def test_a_staged_send_puts_the_same_bytes_on_the_wire_to_each_receiver_when_staggered(monkeypatch, host_staging):
+    captures = {f"rr1:{i}": (torch.arange(16) + 16 * i).to(torch.uint8).reshape(4, 2, 2) for i in range(12)}
+    needed = {rank: sorted(captures)[rank::4] for rank in range(4)}
+    to_receiver = {}
+    for value in ("0", "1"):
+        monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, value)
+        host_staging.send_stream.wire.clear()
+        tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
+        for sid, capture in captures.items():
+            tx.put(sid, capture)
+        peers = [dataclasses.replace(_receiver(r, needed[r]), stagger_rounds=value == "1") for r in range(4)]
+        sender = _group("sender", 4, [*peers, _sender(4, [])], _StreamNCCL(), device="cuda:0", staging_bytes=32)
+
+        assert sender.send(tx) == {"tensors_sent": 12}
+        assert len(tx) == 0
+
+        assert sender.stats()["n_rounds"] == 6
+        wire = [(dst, tensor.reshape(-1).tolist()) for dst, tensor in host_staging.send_stream.wire]
+        to_receiver[value] = {r: [data for dst, data in wire if dst == r] for r in range(4)}
+        assert to_receiver[value] == {r: [captures[sid].reshape(-1).tolist() for sid in needed[r]] for r in range(4)}
+        # The switch changed the order: receiver after receiver without it, one capture per receiver in turn with it.
+        assert len({dst for dst, _ in wire[:4]}) == (4 if value == "1" else 2)

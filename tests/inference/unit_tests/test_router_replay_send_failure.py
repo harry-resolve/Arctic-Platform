@@ -213,6 +213,52 @@ def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
     assert len(txs[2]) == len(txs[3]) == 0  # consumed, as before
 
 
+@pytest.mark.parametrize("missing", [False, True], ids=["complete", "missing capture"])
+@pytest.mark.parametrize("switched_on", [(), (0, 1, 2, 3), tuple(range(7))], ids=["off", "receivers only", "on"])
+def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_rounds(monkeypatch, switched_on, missing):
+    """Ranks that derived different rounds would block each other here, as they would in NCCL."""
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the receivers' cuda buffers
+    roles = ["receiver"] * 4 + ["sender"] * 3
+    groups = _groups(roles, _Net(), store_timeout_s=30)
+    captures = {f"{r}{s}{i}": 12 * r + 4 * s + i for r in range(4) for s in range(3) for i in range(4)}
+    txs = {4 + s: _tx(**{sid: value for sid, value in captures.items() if sid[1] == str(s)}) for s in range(3)}
+    rxs = {rank: _rx() for rank in range(4)}
+    needed = {rank: [f"rr1:{sid}" for sid in captures if sid[0] == str(rank)] for rank in range(4)}
+    if missing:
+        needed[2].insert(3, "rr1:gone")
+    for rank, group in enumerate(groups):
+        group.stagger_rounds = rank in switched_on
+        if rank < 4:
+            # A host receive cache behind a CUDA communicator advertises its budget: two captures per round.
+            group.device, group.staging_bytes = torch.device("cuda:0"), 32
+
+    def calls(allow_missing):
+        return {
+            **{r: lambda r=r: groups[r].recv(
+                rxs[r], needed_sample_ids=needed[r], allow_missing=allow_missing) for r in range(4)},
+            **{r: lambda r=r: groups[r].send(txs[r]) for r in range(4, 7)},
+        }
+
+    if missing:
+        outcomes, _ = _run_all(calls(allow_missing=False), timeout_s=10)
+        assert {str(error) for _, error in outcomes.values()} == {
+            "router-replay missing for 1 sample_id(s): ['rr1:gone']"
+        }
+        assert all(group.nccl.trace == [] for group in groups)
+    outcomes, _ = _run_all(calls(allow_missing=missing), timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(7), "ok")
+    assert outcomes[2][1]["dropped_sample_ids"] == (["rr1:gone"] if missing else [])
+    for sid, value in captures.items():
+        assert torch.equal(rxs[int(sid[0])].pop(f"rr1:{sid}"), torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
+    assert [len(tx) for tx in txs.values()] == [0, 0, 0]
+    assert len({group.stats()["n_rounds"] for group in groups}) == 1
+    first_round = groups[4].nccl.trace[1:groups[4].nccl.trace.index(("group_end",))]
+    # Two captures to receiver 0 in plan order; to two receivers when every rank staggers.
+    assert len({dst for _, dst, _ in first_round}) == (2 if len(switched_on) == 7 else 1)
+
+
 def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_next_one_rebuilds(rebuilt):
     net = _Net()
     groups, txs, _, calls = _four_ranks(net, store_timeout_s=30, comms={3: _Comm(net, 3, fail=NCCL_LAUNCH_OOM)})
