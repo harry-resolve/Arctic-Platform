@@ -15,10 +15,11 @@
 
 """Digests of the gradient ZeRO has accumulated, logged after a forward-backward call.
 
-With DeepSpeed ZeRO stage 1 or 2, each backward adds its reduced gradients into this rank's partition of every
-optimizer parameter group, and the partition keeps the running sum until the optimizer step. :func:`log_digest` hashes
-that sum per group, so two jobs given the same requests can be compared exactly from their logs: equal digests on
-every rank and group mean bit-identical accumulated gradients. It only reads: no step, no write to any tensor.
+With DeepSpeed's ZeRO optimizer (stage 2, or stage 1 with an offloaded optimizer), each backward adds its reduced
+gradients into this rank's partition of every optimizer parameter group, and the partition keeps the running sum until
+the optimizer step. :func:`log_digest` hashes that sum per group, so two jobs given the same requests can be compared
+exactly from their logs: equal digests on every rank and group mean bit-identical accumulated gradients. It only
+reads: no step, no write to any tensor.
 """
 
 from __future__ import annotations
@@ -50,42 +51,50 @@ def accumulated_gradient(optimizer, group: int) -> tuple[str | None, list[torch.
 
     ``partition``: the flat buffer each reduction adds into (accumulation dtype other than the parameters').
     ``list``: the tensors staged for the optimizer step at an accumulation boundary, in whatever dtype they have.
-    ``host``: the host gradient of the group's master partition, where an offloaded optimizer keeps the sum.
-    ``None``: nothing is held (no backward since the last step, or a list-form group before its boundary).
+    ``host``: the host gradient of the group's master partition, once an offloaded optimizer moved the flat buffer's
+    exact sum there and freed the buffer.
+    ``None``: nothing complete is held (no backward since the last step, or a list-form group, whose sum is staged
+    only at a boundary and, with an offloaded optimizer, not on the device at all).
     """
     held = optimizer.averaged_gradients.get(group)
     if held is not None:
         flat = getattr(held, "flat_partition", None)
         return ("partition", [flat]) if flat is not None else ("list", list(held))
-    if getattr(optimizer, "cpu_offload", False):
-        host = optimizer.single_partition_of_fp32_groups[group].grad
-        if host is not None:
-            return "host", [host]
+    if group in getattr(optimizer, "_host_owned_compact_partitions", ()):
+        return "host", [optimizer.single_partition_of_fp32_groups[group].grad]
     return None, []
 
 
 def digest(tensors: list[torch.Tensor]) -> dict:
     """SHA-256 of the tensors' raw bytes in order, with their element count, dtype, and L2 norm and largest magnitude
-    in float64. Each tensor reaches the host one chunk at a time."""
+    in float64 (a string where not finite). Each tensor reaches the host as copies of one chunk at a time; a
+    non-contiguous one is first copied whole to the host."""
     sha = hashlib.sha256()
     squares, peak, numel = 0.0, 0.0, 0
     for tensor in tensors:
-        flat = tensor.detach().reshape(-1)
+        flat = tensor.detach()
+        if not flat.is_contiguous():
+            flat = flat.cpu()  # reshape would copy it on its device
+        flat = flat.reshape(-1)
         step = max(1, _CHUNK_BYTES // flat.element_size())
         for start in range(0, flat.numel(), step):
-            chunk = flat[start : start + step].cpu().contiguous()
+            # A copy even on the host: numpy() marks the storage it aliases as not resizable.
+            chunk = flat[start : start + step].to("cpu", copy=True)
             sha.update(chunk.view(torch.uint8).numpy())
             wide = chunk.double()
-            squares += float(wide.square().sum())
-            peak = max(peak, float(wide.abs().max()))
+            squares += float(torch.dot(wide, wide))
+            largest = float(wide.abs_().max())
+            peak = largest if largest > peak or math.isnan(largest) else peak
         numel += flat.numel()
     dtypes = sorted({str(tensor.dtype).removeprefix("torch.") for tensor in tensors})
-    return dict(dtype="+".join(dtypes), numel=numel, sha256=sha.hexdigest(), l2=math.sqrt(squares), max_abs=peak)
+    l2, peak = (value if math.isfinite(value) else str(value) for value in (math.sqrt(squares), peak))
+    return dict(dtype="+".join(dtypes), numel=numel, sha256=sha.hexdigest(), l2=l2, max_abs=peak)
 
 
 def log_digest(engine) -> None:
     """Logs one line of per-group digests of the accumulated gradient when :data:`DIGEST_ENV` selects this rank; call
-    it after a forward-backward call's backward. ``sha256`` is ``None`` for a group that holds nothing."""
+    it after a forward-backward call's backward. ``sha256`` is ``None`` for a group that holds nothing, and ``groups``
+    is empty for an optimizer that is not DeepSpeed's ZeRO optimizer."""
     global _CALLS
     mode = os.environ.get(DIGEST_ENV)
     if mode != "all" and (mode != "1" or _rank() != 0):
@@ -95,7 +104,8 @@ def log_digest(engine) -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     groups = []
-    for index, group in enumerate(optimizer.optimizer.param_groups):
+    param_groups = optimizer.optimizer.param_groups if hasattr(optimizer, "averaged_gradients") else ()
+    for index, group in enumerate(param_groups):
         source, tensors = accumulated_gradient(optimizer, index)
         described = dict(group=index, name=group.get("name"), moe=bool(group.get("moe")), source=source)
         groups.append({**described, **(digest(tensors) if source else dict(sha256=None))})

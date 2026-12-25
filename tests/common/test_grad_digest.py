@@ -89,7 +89,7 @@ def _worker(zero: str, nudge: float = 0.0):
     )
     worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
     worker.rank, worker.world_size, worker.sp_size = 0, 1, 1
-    worker._device = worker.cpu_device = torch.device("cpu")
+    worker.cpu_device = torch.device("cpu")
     worker.engine, _, _ = initialize_training_engine(
         _Scorer(nudge),
         build_deepspeed_config(spec),
@@ -99,6 +99,7 @@ def _worker(zero: str, nudge: float = 0.0):
         model_path="tiny",
         rank=0,
     )
+    worker._device = torch.device(worker.engine.device)
     return worker
 
 
@@ -113,12 +114,12 @@ def _held(worker) -> list[torch.Tensor]:
     held = []
     for index, master in enumerate(optimizer.single_partition_of_fp32_groups):
         group = optimizer.averaged_gradients.get(index)
-        held.append((master.grad if group is None else group.flat_partition).clone())
+        held.append((master.grad if group is None else group.flat_partition).cpu().clone())
     return held
 
 
 def _sha(tensor: torch.Tensor) -> str:
-    return hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
+    return hashlib.sha256(tensor.clone().numpy().tobytes()).hexdigest()
 
 
 def _lines(caplog) -> list[dict]:
@@ -148,11 +149,17 @@ def test_an_unset_switch_logs_nothing_and_a_set_one_changes_no_value(monkeypatch
     plain, unset, logged = _held(never_called), _held(off), _held(on)
     assert len(plain) == 2 and all(gradient.abs().sum() > 0 for gradient in plain)
     for a, b, c in zip(plain, unset, logged, strict=True):
-        assert a.dtype == torch.float32 and torch.equal(a, b) and torch.equal(a, c)
-    # The digest read the gradient the optimizer step is about to consume: the step still runs.
-    on.engine.step()
+        assert a.dtype == torch.float32 and _sha(a) == _sha(b) == _sha(c)
     (line,) = _lines(caplog)
     assert _shas(line) == [_sha(gradient) for gradient in plain]
+    # The optimizer step consumes the gradient the digest read, and moves the weights as it does unread.
+    before = {name: parameter.detach().clone() for name, parameter in on.engine.module.named_parameters()}
+    stepped = []
+    for worker in (never_called, on):
+        worker.engine.step()
+        stepped.append({name: parameter.detach() for name, parameter in worker.engine.module.named_parameters()})
+    assert all(torch.equal(stepped[0][name], stepped[1][name]) for name in before)
+    assert any(not torch.equal(before[name], stepped[1][name]) for name in before)
 
 
 @require_deepspeed
@@ -200,11 +207,11 @@ def test_a_second_call_without_a_step_digests_the_sum_of_both(monkeypatch, caplo
     assert all(a != b for a, b in zip(_shas(one), _shas(two), strict=True))
 
 
-def _optimizer(*groups, cpu_offload=False, host=()):
-    """What :func:`grad_digest.log_digest` reads of a ZeRO optimizer."""
+def _optimizer(*groups, host=()):
+    """What :func:`grad_digest.log_digest` reads of a ZeRO optimizer: ``host`` gradients are the groups' exact sums."""
     return types.SimpleNamespace(
         averaged_gradients=dict(enumerate(groups)),
-        cpu_offload=cpu_offload,
+        _host_owned_compact_partitions={index for index, grad in enumerate(host) if grad is not None},
         optimizer=types.SimpleNamespace(param_groups=[dict(name=f"g{i}", moe=i > 0) for i in range(len(groups))]),
         single_partition_of_fp32_groups=[types.SimpleNamespace(grad=grad) for grad in host],
     )
@@ -233,14 +240,27 @@ def test_a_sign_flip_or_one_ulp_changes_the_digest_but_not_the_norm():
     assert len({base["sha256"], sign["sha256"], ulp["sha256"]}) == 3
 
 
+def test_a_gradient_that_is_not_finite_reports_it_in_strict_json(monkeypatch, caplog):
+    monkeypatch.setenv(grad_digest.DIGEST_ENV, "1")
+    gradients = [torch.tensor([1.0, float("nan"), 2.0])], [torch.tensor([float("-inf"), 3.0])]
+    grad_digest.log_digest(types.SimpleNamespace(optimizer=_optimizer(*gradients)))
+    (message,) = [record.getMessage() for record in caplog.records]
+    line = json.loads(message.removeprefix("grad digest: "), parse_constant=pytest.fail)
+    assert [(group["l2"], group["max_abs"]) for group in line["groups"]] == [("nan", "nan"), ("inf", "inf")]
+
+
 def test_chunks_and_list_tensors_hash_as_their_bytes_in_order(monkeypatch):
     set_seed(0)
     whole = torch.randn(4, 5)[:, 1:4]  # a non-contiguous view
     parts = [whole, torch.randn(7).to(torch.bfloat16)]
     expected = hashlib.sha256(whole.contiguous().numpy().tobytes() + parts[1].view(torch.uint8).numpy().tobytes())
     monkeypatch.setattr(grad_digest, "_CHUNK_BYTES", 20)  # five float32 elements, ten bfloat16 ones
+    sha, sizes = hashlib.sha256(), []
+    update = lambda chunk: sizes.append(chunk.nbytes) or sha.update(chunk)  # noqa: E731
+    hashed = types.SimpleNamespace(update=update, hexdigest=sha.hexdigest)
+    monkeypatch.setattr(grad_digest.hashlib, "sha256", lambda: hashed)
     read = grad_digest.digest(parts)
-    assert read["sha256"] == expected.hexdigest()
+    assert sizes == [20, 20, 8, 14] and read["sha256"] == expected.hexdigest()
     assert (read["numel"], read["dtype"]) == (19, "bfloat16+float32")
     assert read["l2"] == float(torch.cat([whole.reshape(-1).double(), parts[1].double()]).norm())
 
@@ -249,13 +269,14 @@ def test_each_group_is_read_where_zero_holds_it_and_the_device_is_synchronized_f
     monkeypatch.setenv(grad_digest.DIGEST_ENV, "1")
     syncs = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(1))
     flat, staged, host = torch.arange(6.0), [torch.ones(2, 2), torch.zeros(3)], torch.full((5,), -3.0)
-    compact = list(flat.split(3))
-    compact = type("Group", (list,), {})(compact)
+    # A reduction still pending on the device lands in the partition when the device synchronizes.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(1) or flat.add_(1.0))
+    compact = type("Group", (list,), {})(flat.split(3))
     compact.flat_partition = flat
-    optimizer = _optimizer(compact, staged, None, None, cpu_offload=True, host=[None, None, host, None])
-    before = [flat.clone(), host.clone()]
+    optimizer = _optimizer(compact, staged, None, None, host=[None, None, host, None])
+    optimizer.single_partition_of_fp32_groups[3].grad = torch.zeros(4)  # allocated, but not the group's sum
+    before = [flat + 1.0, host.clone()]
 
     grad_digest.log_digest(types.SimpleNamespace(optimizer=optimizer))
     assert len(syncs) == 1
@@ -270,7 +291,11 @@ def test_each_group_is_read_where_zero_holds_it_and_the_device_is_synchronized_f
     ]
     assert line["groups"][3].keys() == {"group", "name", "moe", "source", "sha256"}
     assert torch.equal(flat, before[0]) and torch.equal(host, before[1])
+    host.resize_(6)  # the read left the gradient's storage as it was
 
+    # An optimizer without ZeRO's partitions has no groups to digest.
+    grad_digest.log_digest(types.SimpleNamespace(optimizer=torch.optim.SGD([torch.nn.Parameter(flat)], lr=1.0)))
+    assert _lines(caplog)[1] == dict(call=1, rank=0, groups=[])
     monkeypatch.delenv(grad_digest.DIGEST_ENV)
     grad_digest.log_digest(None)  # off: the engine is not touched
-    assert len(syncs) == 1 and len(_lines(caplog)) == 1
+    assert len(syncs) == 2 and len(_lines(caplog)) == 2
