@@ -120,7 +120,7 @@ class DeferredExpertReduce:
         optimizer.step = self.step
 
     def _error(self, what: str) -> RuntimeError:
-        return RuntimeError(f"{what} ({INTERVAL_ENV} is on: expert gradients are exchanged across copies at intervals)")
+        return RuntimeError(f"{what} ({INTERVAL_ENV} is on: expert gradients are exchanged at intervals)")
 
     def allreduce_and_copy_with_multiple_ranks(
         self,
