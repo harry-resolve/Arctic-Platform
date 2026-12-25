@@ -26,6 +26,7 @@ partition at ``step()`` equals the per-call exchange up to FP32 rounding. Dense 
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import os
@@ -74,6 +75,13 @@ _ATTRIBUTES = (
     "use_multi_rank_bucket_allreduce",
 )
 
+_WRAPPED = (
+    "allreduce_and_copy_with_multiple_ranks",
+    "reduce_ipg_grads",
+    "independent_gradient_partition_epilogue",
+    "step",
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -103,13 +111,14 @@ class _Chunk:
 class DeferredExpertReduce:
     """The deferred exchange of one optimizer: chunks are matched by their position in a model call."""
 
-    def __init__(self, optimizer: Any, interval: int, groups: set) -> None:
+    def __init__(self, optimizer: Any, interval: int, groups: list) -> None:
         self.optimizer = optimizer
         self.interval = interval
-        self.groups = groups
+        self.groups = groups  # in the optimizer's parameter group order: the same list position on every copy
+        # The chunks and the deferred parameters as (group, parameter id), in the order the first whole call since
+        # a request's last exchange bucketed them. The chunks' slices differ between copies by what a rank owns; the
+        # parameter sequence does not.
         self.chunks: list[_Chunk] = []
-        # The deferred parameters as (group, parameter id), in the order the first whole call bucketed them. Every
-        # copy of an expert sees the same sequence, where the chunks' slices differ by what a rank owns.
         self.params: list[tuple[int, int]] = []
         self.sealed = False  # a whole call has fixed the parameter order and the number of chunks
         self.bucketed = 0  # deferred parameters reduced in the open call
@@ -182,9 +191,6 @@ class DeferredExpertReduce:
         self.in_epilogue = True
         try:
             self._epilogue()
-            # Reached only when another wrapper (a per-call timer's restore) displaced reduce_ipg_grads below.
-            if self.in_epilogue:
-                self._end_call()
         finally:
             self.in_epilogue = False
 
@@ -237,27 +243,64 @@ class DeferredExpertReduce:
             chunk.outputs = []
 
     def _flush(self, release: bool) -> None:
-        """Every copy all-reduces every chunk, in order, also one it summed nothing for. ``release`` frees the sums (a
-        request ended: step, save and export get the memory back) where a flush inside a request zeroes them."""
+        """Every copy all-reduces every chunk, in order. ``release`` drops the sums and the layout (a request ended:
+        step, save and export get the memory back, and the next request may bucket in another order) where a flush
+        inside a request zeroes the sums."""
+        self._check_copies_agree()
+        for chunk in self.chunks:
+            self._exchange_chunk(chunk, release)  # its exchange tensor is freed before the next one is allocated
+        self.calls = 0
+        if release:
+            self.chunks, self.params, self.sealed = [], [], False
+
+    def _check_copies_agree(self) -> None:
+        """Raises on every copy of an expert, before any of them exchanges a gradient, unless all are about to
+        exchange the same chunks of the same parameters: each rank checked its calls against its own first only."""
         from deepspeed import comm as dist
 
-        for chunk in self.chunks:
-            sizes = [numel for numel, _ in chunk.layout]
-            exchanged = torch.zeros(sum(sizes), dtype=torch.float32, device=self.optimizer.device)
-            pieces = exchanged.split(sizes)
-            # An owner sends zeros: its own terms are already in its partition.
-            for piece, total in zip(pieces, chunk.sums, strict=True):
-                if total is not None:
-                    piece.copy_(total)
-                    if not release:
-                        total.zero_()
-            if release:
-                chunk.sums = [None] * len(chunk.sums)
-            dist.all_reduce(exchanged, group=chunk.group)
-            for piece, output in zip(pieces, chunk.outputs, strict=True):
-                if output is not None:
-                    output.add_(piece)
-        self.calls = 0
+        def digest(items: list) -> int:
+            return int.from_bytes(hashlib.blake2b(repr(items).encode(), digest_size=8).digest(), "big") >> 2
+
+        optimizer = self.optimizer
+        names = ("chunks", "whole calls", "parameter order", "chunk sizes")
+        differing = []
+        for group in self.groups:  # a rank with no chunk for a group joins its check too
+            sizes = [sum(numel for numel, _ in chunk.layout) for chunk in self.chunks if chunk.group == group]
+            params = [key for key in self.params if optimizer.real_dp_process_group[key[0]] == group]
+            mine = torch.tensor([len(sizes), self.calls, digest(params), digest(sizes)], device=optimizer.device)
+            extremes = torch.cat([mine, -mine])
+            dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=group)
+            highest, lowest = extremes[:4], -extremes[4:]
+            differing += [
+                f"{name} (this rank {int(own)}, the copies {int(low)} to {int(high)})"
+                for name, own, low, high in zip(names, mine, lowest, highest, strict=True)
+                if low != high
+            ]
+        if differing:
+            raise self._error(
+                "the copies of an expert are about to exchange different gradients, they differ in "
+                + "; ".join(differing)
+                + " (parameter order and chunk sizes as digests): their sums cannot be added"
+            )
+
+    def _exchange_chunk(self, chunk: _Chunk, release: bool) -> None:
+        from deepspeed import comm as dist
+
+        sizes = [numel for numel, _ in chunk.layout]
+        exchanged = torch.zeros(sum(sizes), dtype=torch.float32, device=self.optimizer.device)
+        pieces = exchanged.split(sizes)
+        # An owner sends zeros: its own terms are already in its partition.
+        for piece, total in zip(pieces, chunk.sums, strict=True):
+            if total is not None:
+                piece.copy_(total)
+                if not release:
+                    total.zero_()
+        if release:
+            chunk.sums = [None] * len(chunk.sums)
+        dist.all_reduce(exchanged, group=chunk.group)
+        for piece, output in zip(pieces, chunk.outputs, strict=True):
+            if output is not None:
+                output.add_(piece)
 
     def step(self, closure=None):
         if self.calls > 0 or self.bucketed > 0 or self.position > 0:
@@ -280,8 +323,13 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
     def refuse(condition: str) -> ValueError:
         return ValueError(f"{INTERVAL_ENV} is set, and deferring the expert gradient exchange needs {condition}")
 
-    if isinstance(getattr(getattr(optimizer, "step", None), "__self__", None), DeferredExpertReduce):
-        raise refuse("an optimizer it is not already installed on")
+    # A per-call wrapper that restores what it found (a timer) would put back the method from before this install.
+    replaced = [name for name in _WRAPPED if name in getattr(optimizer, "__dict__", {})]
+    if replaced:
+        raise refuse(
+            f"to wrap {_WRAPPED} of an optimizer nobody has wrapped; {replaced} are already replaced on this one "
+            "(install once, at engine build, before any model call)"
+        )
     if not getattr(optimizer, "partition_gradients", False):
         raise refuse(f"a ZeRO stage 2 optimizer (partition_gradients); got {type(optimizer).__name__}")
     for name, expected in _SIGNATURES.items():
@@ -308,7 +356,7 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
             raise refuse(f"zero_optimization {attribute}={needed}; it is {getattr(optimizer, attribute)}")
     # The groups this optimizer reduces routed experts over. A dense shard (moe/dense_shard.py) is expert-parallel
     # to DeepSpeed too, over its node's group; it is reduced on every call, like dense gradients.
-    groups, shard_groups, accumulator_bytes = set(), set(), 0
+    groups, shard_groups, accumulator_bytes = [], set(), 0
     for index, params in enumerate(optimizer.bit16_groups):
         group = optimizer.real_dp_process_group[index]
         if group is optimizer.dp_process_group or dist.get_world_size(group=group) == 1:
@@ -326,12 +374,13 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
                 f"{optimizer.gradient_accumulation_dtype} and the parameter dtype {optimizer.dtype} (needs "
                 "data_types.grad_accum_dtype fp32 with bf16 or fp16 parameters, and no Muon group)"
             )
-        groups.add(group)
+        if group not in groups:
+            groups.append(group)
         accumulator_bytes += 4 * max(0, sum(param.numel() for param in params) - int(optimizer.partition_size[index]))
-    if groups & shard_groups:
+    if shard_groups.intersection(groups):
         raise refuse(
             "experts and dense shards reduced over different process groups; both are reduced over "
-            f"{sorted(map(str, groups & shard_groups))}, which is routed by group alone"
+            f"{sorted(map(str, shard_groups.intersection(groups)))}, which is routed by group alone"
         )
     if len(groups) == 0:
         logger.info("%s is set, but no expert has more than one copy: nothing to defer or install", INTERVAL_ENV)
