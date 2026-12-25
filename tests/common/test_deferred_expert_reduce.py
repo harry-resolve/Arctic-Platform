@@ -60,11 +60,14 @@ def _scenario(env, kind="net", requests=(5,), boundary=True, checkpoint=False, o
     """``steps``: ``step()`` after every request. ``swap``: the calls whose backward reaches the first stack's two
     same-size expert weights in the other order; ``"copies"`` in it: every call of every other copy of an expert does.
     ``order``: record the order the backward buckets the parameters in. ``shard``: the head weight is a dense shard.
-    ``reinstall``: install a second time on the built engine."""
+    ``reinstall``: install a second time on the built engine. ``interrupt``: the call whose backward raises once an
+    expert gradient is in a bucket, after which the caller steps anyway. ``autocast``: the worker's default
+    ``torch_autocast`` block."""
     scenario = dict(
         env=env, kind=kind, requests=requests, boundary=boundary, checkpoint=checkpoint, overlap=overlap, timer=timer
     )
-    return dict(scenario, steps=False, swap=(), order=False, shard=False, reinstall=False) | more
+    defaults = dict(steps=False, swap=(), order=False, shard=False, reinstall=False, interrupt=None, autocast=False)
+    return scenario | defaults | more
 
 
 _SCENARIOS = dict(
@@ -98,6 +101,10 @@ _SCENARIOS = dict(
     swap_unset=_scenario(None, kind="dyadic", requests=(3,), swap=(1,), order=True),
     swap_request=_scenario("request", kind="dyadic", requests=(3,), swap=(1,), order=True),
     copies_request=_scenario("request", kind="dyadic", requests=(3,), swap=("copies",), order=True),
+    interrupt_request=_scenario("request", kind="dyadic", requests=(3, 2), order=True, interrupt=3),
+    # Last of all: DeepSpeed's autocast initialization is global to the process.
+    autocast_unset=_scenario(None, requests=(), autocast=True),
+    autocast_request=_scenario("request", requests=(), autocast=True),
 )
 _SWAPPED = ("layers.0.mlp.experts.w1", "layers.0.mlp.experts.w3")
 
@@ -181,9 +188,11 @@ def _build(scenario: dict, rank: int):
     zero = {"stage": 2, "reduce_bucket_size": _BUCKET, "allgather_bucket_size": _BUCKET}
     if scenario["overlap"]:
         zero["overlap_comm"] = True
+    # deepspeed_worker's default, with which this DeepSpeed takes each parameter's own dtype to communicate in.
+    autocast = {"torch_autocast": {"enabled": True, "dtype": "bfloat16"}} if scenario["autocast"] else {}
     # bf16 weights and masters, FP32 gradient accumulation and FP32 reduction, as the builder gives a bf16 job.
     ds_config = build_deepspeed_config(
-        TrainingEngineSpec(dtype="bfloat16", world_size=_WORLD, ds_overrides={"zero_optimization": zero})
+        TrainingEngineSpec(dtype="bfloat16", world_size=_WORLD, ds_overrides={"zero_optimization": zero, **autocast})
     )
     assert ds_config["data_types"]["grad_accum_dtype"] == "fp32" and ds_config["communication_data_type"] == "fp32"
     engine, _, _ = initialize_training_engine(
@@ -258,6 +267,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
 
     result = dict(error=None, built=False, outputs=[], reduces=reduces, held=[], abs={})
     result.update(held_after_boundary=[], steps=[], order=[], failed_call=None, reinstall_error=None)
+    result["step_error"] = None
     env = {} if scenario["env"] is None else {_ENV: scenario["env"]}
     with mock.patch.dict(os.environ, env):
         if scenario["env"] is None:
@@ -284,6 +294,8 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             def recording(param, i):
                 result["order"].append((phase[1], names[id(param)]))
                 bucket_param(param, i)
+                if phase[1] == scenario["interrupt"] and _is_expert(names[id(param)]):
+                    raise RuntimeError("interrupted with an expert gradient in a bucket")
 
             engine.optimizer.reduce_independent_p_g_buckets_and_remove_grads = recording
         if scenario["timer"]:
@@ -309,6 +321,16 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
                     engine.backward(loss)
                 except RuntimeError as e:
                     result.update(error=f"{type(e).__name__}: {e}", failed_call=call)
+                    if scenario["interrupt"] is not None:
+                        # A caller that catches the failed backward and sends the step request anyway.
+                        result["before"] = {name: p.detach().clone() for name, p in engine.module.named_parameters()}
+                        phase[:] = ["step"]
+                        engine.set_gradient_accumulation_boundary(True)
+                        try:
+                            engine.step()
+                        except Exception as step_error:
+                            result["step_error"] = f"{type(step_error).__name__}: {step_error}"
+                        result["after"] = {name: p.detach().clone() for name, p in engine.module.named_parameters()}
                     return result
                 if scenario["timer"]:
                     phase_timer.end_call()
@@ -686,3 +708,29 @@ def test_copies_bucketing_expert_parameters_in_different_orders_are_refused_toge
         # The copies compared before exchanging: no gradient crossed between them.
         assert _calls(result, _COPIES) == {} and _calls(result, _COPIES, "torch.int64") == {2: 8}
     assert len(orders) == 2, "the copies bucketed the expert weights in the same order"
+
+
+def test_step_after_a_backward_interrupted_before_its_first_reduce_raises(ranks):
+    for record in ranks:
+        result = record["results"]["interrupt_request"]
+        assert result["failed_call"] == 3 and "interrupted" in result["error"], result["error"]
+        bucketed = [name for call, name in result["order"] if call == 3]
+        assert _is_expert(bucketed[-1]) and len(bucketed) < len([1 for call, _ in result["order"] if call == 0])
+        # Nothing of the interrupted call was reduced: its expert gradient is still in the bucket.
+        assert not any(entry[:2] == ("call", 3) for entry in result["reduces"])
+        # The first request was whole and exchanged: without the interrupted call this step would be allowed.
+        assert _calls(result, _COPIES).keys() == {2}
+        assert result["step_error"] is not None, "step() used the first request's gradients alone"
+        for needed in ("RuntimeError", _ENV, "bucket"):
+            assert needed in result["step_error"], result["step_error"]
+        for name, weight in result["after"].items():
+            torch_assert_equal(weight, result["before"][name], msg=name)
+
+
+def test_autocast_that_makes_the_per_call_exchange_bf16_is_refused_only_with_the_switch_on(ranks):
+    for record in ranks:
+        assert record["results"]["autocast_unset"]["built"], record["results"]["autocast_unset"]["error"]
+        refused = record["results"]["autocast_request"]
+        assert not refused["built"]
+        for needed in ("ValueError", _ENV, "torch.bfloat16", "autocast", "sequence_parallel_size"):
+            assert needed in refused["error"], refused["error"]
