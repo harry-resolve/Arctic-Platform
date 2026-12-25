@@ -419,12 +419,13 @@ class Buffer:
         return config_map[num_ranks]
 
     @staticmethod
-    def get_combine_config(num_ranks: int) -> Config:
+    def get_combine_config(num_ranks: int, hidden_bytes: int) -> Config:
         """
         Get a recommended combine config.
 
         Argument:
             num_ranks: the number of ranks.
+            hidden_bytes: the bytes per token row the RDMA buffer is sized for.
 
         Returns:
             config: the recommended config.
@@ -444,6 +445,12 @@ class Buffer:
             160: Config(Buffer.num_sms, 2, 720, 8, 128),
         }
         assert num_ranks in config_map, f"Unsupported number of EP ranks: {num_ranks}"
+        if num_ranks == 32 and Buffer._is_efa():
+            # 64-row writes stay below nvl_recv / 4 nodes = 72 (uccl's combine assert); 1024 / 64 keeps a full ring
+            # within the 16 sequence numbers of the EFA tail update; the RDMA buffer must stay within int32 bytes.
+            wide = Config(Buffer.num_sms, 1, 288, 64, 1024)
+            if wide.get_rdma_buffer_size_hint(hidden_bytes, num_ranks) <= (1 << 31) - 1:
+                return wide
         return config_map[num_ranks]
 
     # noinspection PyTypeChecker
@@ -898,7 +905,7 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
         """
         # Default config
-        config = self.get_combine_config(self.group_size) if config is None else config
+        config = self.get_combine_config(self.group_size, get_hidden_bytes(x)) if config is None else config
 
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
