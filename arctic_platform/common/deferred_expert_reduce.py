@@ -171,13 +171,12 @@ class DeferredExpertReduce:
         # No stream event: overlap_comm is refused, so these reads are queued on the current stream where the
         # replaced all-reduce read the bucket, after its producers' events and before the bucket is reused.
         for index, (buf, output) in enumerate(zip(small_bucket, output_bucket, strict=True)):
-            # Adding the bf16 slice in place computes in the FP32 of the sum: the same bits as adding its FP32 cast.
             if output is not None:
-                output.add_(buf)
+                output.add_(buf.to(torch.float32))  # cast first, as the per-call path does before its reduce
                 continue
             if chunk.sums[index] is None:
                 chunk.sums[index] = torch.zeros(buf.numel(), dtype=torch.float32, device=buf.device)
-            chunk.sums[index].add_(buf)
+            chunk.sums[index].add_(buf.to(torch.float32))
 
     def independent_gradient_partition_epilogue(self):
         self.in_epilogue = True
