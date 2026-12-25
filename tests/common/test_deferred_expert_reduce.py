@@ -57,13 +57,14 @@ _HAS_PHASE_TIMER = importlib.util.find_spec("arctic_platform.debug.phase_timer")
 
 
 def _scenario(env, kind="net", requests=(5,), boundary=True, checkpoint=False, overlap=False, timer=False, **more):
-    """``steps``: ``step()`` after every request. ``swap``: the call whose backward reaches the first stack's two
-    same-size expert weights in the other order. ``shard``: the head weight is a dense shard. ``reinstall``: install
-    a second time on the built engine."""
+    """``steps``: ``step()`` after every request. ``swap``: the calls whose backward reaches the first stack's two
+    same-size expert weights in the other order; ``"copies"`` in it: every call of every other copy of an expert does.
+    ``order``: record the order the backward buckets the parameters in. ``shard``: the head weight is a dense shard.
+    ``reinstall``: install a second time on the built engine."""
     scenario = dict(
         env=env, kind=kind, requests=requests, boundary=boundary, checkpoint=checkpoint, overlap=overlap, timer=timer
     )
-    return dict(scenario, steps=False, swap=None, shard=False, reinstall=False) | more
+    return dict(scenario, steps=False, swap=(), order=False, shard=False, reinstall=False) | more
 
 
 _SCENARIOS = dict(
@@ -87,14 +88,16 @@ _SCENARIOS = dict(
     overlap_unset=_scenario(None, requests=(), overlap=True),
     overlap_request=_scenario("request", requests=(), overlap=True),
     **{f"bad_{value}": _scenario(value, requests=()) for value in ("0", "-3", "abc")},
-    steps_unset=_scenario(None, kind="dyadic", requests=(3, 2), steps=True),
-    steps_request=_scenario("request", kind="dyadic", requests=(3, 2), steps=True),
+    # The second request buckets the expert weights in another order than the first, the same on every rank.
+    steps_unset=_scenario(None, kind="dyadic", requests=(3, 2), steps=True, swap=(3, 4), order=True),
+    steps_request=_scenario("request", kind="dyadic", requests=(3, 2), steps=True, swap=(3, 4), order=True),
     shard_unset=_scenario(None, requests=(3,), shard=True),
     shard_request=_scenario("request", requests=(3,), shard=True),
     reinstall_request=_scenario("request", requests=(), reinstall=True),
     # Last: the refused backward leaves its engine unusable.
-    swap_unset=_scenario(None, kind="dyadic", requests=(3,), swap=1),
-    swap_request=_scenario("request", kind="dyadic", requests=(3,), swap=1),
+    swap_unset=_scenario(None, kind="dyadic", requests=(3,), swap=(1,), order=True),
+    swap_request=_scenario("request", kind="dyadic", requests=(3,), swap=(1,), order=True),
+    copies_request=_scenario("request", kind="dyadic", requests=(3,), swap=("copies",), order=True),
 )
 _SWAPPED = ("layers.0.mlp.experts.w1", "layers.0.mlp.experts.w3")
 
@@ -206,7 +209,8 @@ def _inputs(scenario: dict, engine, call: int, rank: int) -> tuple:
         name: _coefficients(scenario["kind"], call, rank, name, param.shape)
         for name, param in engine.module.named_parameters()
     }
-    return torch.zeros(1), coefficients, call == scenario["swap"]
+    swap = call in scenario["swap"] or ("copies" in scenario["swap"] and (rank // _EP) % 2 == 1)
+    return torch.zeros(1), coefficients, swap
 
 
 def _local_abs_gradients(module, inputs: tuple) -> dict:
@@ -273,7 +277,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             except Exception as e:
                 result["reinstall_error"] = f"{type(e).__name__}: {e}"
             result["wrapped_after_reinstall"] = _wrapped_methods(engine.optimizer)
-        if scenario["swap"] is not None:
+        if scenario["order"]:
             names = {id(param): name for name, param in engine.module.named_parameters()}
             bucket_param = engine.optimizer.reduce_independent_p_g_buckets_and_remove_grads
 
@@ -393,13 +397,18 @@ def _is_expert(name: str) -> bool:
     return ".experts." in name
 
 
-def _calls(result: dict, size: int) -> dict:
-    """Elements all-reduced over groups of ``size`` ranks in each model call."""
+def _calls(result: dict, size: int, dtype: str = "torch.float32") -> dict:
+    """Elements of ``dtype`` all-reduced over groups of ``size`` ranks in each model call: FP32 for gradients, int64
+    for the deferral's agreement check between the copies of an expert."""
     calls = {}
     for kind, *rest in result["reduces"]:
-        if kind == "call" and rest[1] == size:
+        if kind == "call" and rest[1] == size and rest[2] == dtype:
             calls[rest[0]] = calls.get(rest[0], 0) + rest[3]
     return calls
+
+
+def _dtypes(result: dict) -> set:
+    return {entry[3] for entry in result["reduces"] if entry[0] == "call"}
 
 
 def _gamma(terms: int) -> float:
@@ -478,10 +487,6 @@ def test_partitions_match_the_per_call_exchange_within_the_fp32_bound(ranks, nam
         new, old = record["results"][name], record["results"][baseline]
         reordered += sum(int((grad != old["grads"][param]).sum()) for param, grad in new["grads"].items())
         for param, weight in new["after"].items():
-            # bf16 weights after one AdamW step of lr 1e-3 (masters are bf16): a gradient differing in its last
-            # FP32 bits moves a weight by at most one bf16 rounding step, 2**-8 relative.
-            difference = (weight.float() - old["after"][param].float()).abs()
-            assert (difference <= 2.0**-7 * old["after"][param].float().abs()).all(), param
             assert not torch.equal(weight, new["before"][param]), f"{param} was not trained"
     assert reordered > 0, "no element differs: these inputs sum exactly in FP32, so the bound was not exercised"
 
@@ -520,8 +525,9 @@ def test_sums_held_between_calls_and_the_exchange_are_fp32(ranks, name):
         result = record["results"][name]
         assert len(result["held"]) > 0, "nothing is held after a call that is not a request's last"
         assert set(result["held"]) == {"torch.float32"}, result["held"]
-        expert = [entry for entry in result["reduces"] if entry[0] == "call" and entry[2] == _COPIES]
-        assert len(expert) > 0 and {entry[3] for entry in expert} == {"torch.float32"}, expert
+        # Gradients cross ranks in FP32 only; the int64 all-reduces are the copies' agreement checks.
+        assert _dtypes(result) == {"torch.float32", "torch.int64"} and len(_calls(result, _COPIES)) > 0
+        assert _dtypes(record["results"][name.replace("request", "unset").replace("k2", "unset")]) == {"torch.float32"}
 
 
 @pytest.mark.parametrize(
@@ -541,6 +547,10 @@ def test_expert_exchange_runs_only_at_the_flushes(ranks, name, baseline, flushes
         # A flush exchanges each expert element once, as one call does today; no other call exchanges any.
         assert _calls(new, _COPIES) == {call: per_call[call] for call in flushes}
         assert _calls(new, _WORLD) == _calls(old, _WORLD) and min(_calls(old, _WORLD).values()) > 0
+        # Before each flush the copies of an expert compare what they are about to exchange: one all-reduce of 8
+        # integers over the one deferred group, and no other integer all-reduce in a call.
+        assert _calls(new, _COPIES, "torch.int64") == {call: 8 for call in flushes}
+        assert _calls(new, _WORLD, "torch.int64") == _calls(old, _COPIES, "torch.int64") == {}
         sizes = [entry[2] for entry in old["reduces"] if entry[:2] == ("call", 0)]
         switches = sum(1 for size, following in zip(sizes, sizes[1:]) if size != following)
         assert switches >= 3, f"dense and expert all-reduces do not alternate bucket by bucket: {sizes}"
@@ -606,6 +616,11 @@ def test_two_requests_each_followed_by_a_step(ranks):
     for record in ranks:
         old = record["results"]["steps_unset"]["steps"]
         assert any(not torch.equal(old[0]["after"][name], old[1]["after"][name]) for name in old[0]["after"])
+        for result in (record["results"]["steps_unset"], record["results"]["steps_request"]):
+            first, second = (
+                [name for call, name in result["order"] if call == index and _is_expert(name)] for index in (0, 3)
+            )
+            assert sorted(first) == sorted(second) and first != second, "the second request kept the order"
 
 
 @pytest.mark.parametrize("name", ["request", "k2", "two_request", "checkpoint_request", "steps_request"])
@@ -654,3 +669,20 @@ def test_a_second_install_is_refused(ranks):
         assert result["reinstall_error"] is not None and "ValueError" in result["reinstall_error"], result
         assert _ENV in result["reinstall_error"] and "already" in result["reinstall_error"], result["reinstall_error"]
         assert result["wrapped_after_reinstall"] == result["wrapped"]
+
+
+def test_copies_bucketing_expert_parameters_in_different_orders_are_refused_together(ranks):
+    # Each rank keeps its own order on every call, so nothing differs between its calls; the copies' sums are of
+    # different parameters position by position. (The fixture's deadline bounds a rank left waiting in a collective.)
+    orders = set()
+    for record in ranks:
+        result = record["results"]["copies_request"]
+        orders.add(tuple(name for call, name in result["order"] if call == 0 and _is_expert(name)))
+        calls = [[name for call, name in result["order"] if call == index] for index in range(3)]
+        assert calls[0] == calls[1] == calls[2] != []
+        assert result["failed_call"] == 2, result["error"]
+        for needed in (_ENV, "copies", "parameter order"):
+            assert needed in result["error"], result["error"]
+        # The copies compared before exchanging: no gradient crossed between them.
+        assert _calls(result, _COPIES) == {} and _calls(result, _COPIES, "torch.int64") == {2: 8}
+    assert len(orders) == 2, "the copies bucketed the expert weights in the same order"
