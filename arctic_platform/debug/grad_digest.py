@@ -13,17 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Digests of the gradient ZeRO has accumulated, logged after a forward-backward call.
+"""Digests of the gradient ZeRO has accumulated, logged after each backward of a model call.
 
 With DeepSpeed's ZeRO optimizer (stage 2, or stage 1 with an offloaded optimizer), each backward adds its reduced
 gradients into this rank's partition of every optimizer parameter group, and the partition keeps the running sum until
 the optimizer step. :func:`log_digest` hashes that sum per group, so two jobs given the same requests can be compared
 exactly from their logs: equal digests on every rank and group mean bit-identical accumulated gradients. It only
 reads: no step, no write to any tensor.
+
+The loss pipeline calls it wherever it runs ``engine.backward``: ``run_pipeline(backward=True)`` and
+``apply_packed_loss_reduction(backward=True)`` (rl/processors). A request of several model calls logs one line per
+call, each a digest of the sum so far; compare the line whose ``boundary`` is true, the request's last call.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -32,7 +37,7 @@ import os
 
 import torch
 
-# "1": rank 0 logs one "grad digest" line after every forward-backward call ("all": every rank logs its own).
+# "1": rank 0 logs one "grad digest" line after every backward of a model call ("all": every rank logs its own).
 DIGEST_ENV = "ARCTIC_GRAD_DIGEST"
 # Bytes of a partition on the host at a time.
 _CHUNK_BYTES = 64 << 20
@@ -93,8 +98,9 @@ def digest(tensors: list[torch.Tensor]) -> dict:
 
 def log_digest(engine) -> None:
     """Logs one line of per-group digests of the accumulated gradient when :data:`DIGEST_ENV` selects this rank; call
-    it after a forward-backward call's backward. ``sha256`` is ``None`` for a group that holds nothing, and ``groups``
-    is empty for an optimizer that is not DeepSpeed's ZeRO optimizer."""
+    it once ``engine.backward`` has returned. ``boundary`` is the engine's accumulation-boundary flag, which callers
+    set on a request's last model call. ``sha256`` is ``None`` for a group that holds nothing, and ``groups`` is empty
+    for an optimizer that is not DeepSpeed's ZeRO optimizer."""
     global _CALLS
     mode = os.environ.get(DIGEST_ENV)
     if mode != "all" and (mode != "1" or _rank() != 0):
@@ -109,6 +115,19 @@ def log_digest(engine) -> None:
         source, tensors = accumulated_gradient(optimizer, index)
         described = dict(group=index, name=group.get("name"), moe=bool(group.get("moe")), source=source)
         groups.append({**described, **(digest(tensors) if source else dict(sha256=None))})
-    line = dict(call=_CALLS, rank=_rank(), groups=groups)
+    line = dict(call=_CALLS, rank=_rank(), boundary=bool(engine.is_gradient_accumulation_boundary()), groups=groups)
     _CALLS += 1
     logger.info("grad digest: %s", json.dumps(line, separators=(",", ":")))
+
+
+def after_backward(fn):
+    """Decorator of ``fn(engine, ..., backward=)``: :func:`log_digest` once a call with ``backward=True`` returns."""
+
+    @functools.wraps(fn)
+    def wrapper(engine, *args, backward, **kwargs):
+        result = fn(engine, *args, backward=backward, **kwargs)
+        if backward is True:
+            log_digest(engine)
+        return result
+
+    return wrapper
