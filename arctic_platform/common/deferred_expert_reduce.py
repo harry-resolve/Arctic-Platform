@@ -125,6 +125,7 @@ class DeferredExpertReduce:
         self.bucketed = 0  # deferred parameters reduced in the open call
         self.position = 0  # chunks deferred in the open call
         self.calls = 0  # whole calls accumulated and not exchanged
+        self.logged = False
         self.in_epilogue = False
         self._exchange = optimizer.allreduce_and_copy_with_multiple_ranks
         self._reduce = optimizer.reduce_ipg_grads
@@ -248,6 +249,15 @@ class DeferredExpertReduce:
         step, save and export get the memory back, and the next request may bucket in another order) where a flush
         inside a request zeroes the sums."""
         self._check_copies_agree()
+        if not self.logged:  # once per process, after logging is set up: shows a job that the switch is active
+            self.logged = True
+            elements = sum(numel for chunk in self.chunks for numel, _ in chunk.layout)
+            logger.info(
+                "deferred expert gradient exchange: first exchange after %d model calls, %d chunks, %d elements",
+                self.calls,
+                len(self.chunks),
+                elements,
+            )
         for chunk in self.chunks:
             self._exchange_chunk(chunk, release)  # its exchange tensor is freed before the next one is allocated
         self.calls = 0
