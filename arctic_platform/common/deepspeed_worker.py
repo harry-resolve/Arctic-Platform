@@ -48,6 +48,7 @@ from arctic_platform.common.utils.debug import enable_full_determinism
 from arctic_platform.common.utils.debug import pr0
 from arctic_platform.common.utils.debug import see_memory_usage
 from arctic_platform.common.weight_checksum import tensor_l2_sq
+from arctic_platform.debug import grad_digest
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
 from arctic_platform.debug.training import maybe_finish_router_replay_after_destroy
@@ -623,6 +624,7 @@ class DeepSpeedWorker:
         tname = timers.start("forward_backward")
         results = self._forward_maybe_backward(batch, backward=True)
         timers.stop_and_print_elapsed(tname)
+        grad_digest.log_digest(self.engine)
         return results
 
     def forward_no_grad(self, batch: dict) -> dict:

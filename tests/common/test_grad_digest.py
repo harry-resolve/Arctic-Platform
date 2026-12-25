@@ -1,0 +1,276 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The accumulated-gradient digest: the engine tests enter at the worker's ``forward_backward`` on a real single-rank
+DeepSpeed ZeRO-2 engine (BF16 parameters, FP32 masters and accumulation) and read the logged line."""
+
+import hashlib
+import json
+import logging
+import types
+
+import pytest
+import torch
+
+from arctic_platform.common.deepspeed_engine import OptimizerSettings
+from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
+from arctic_platform.common.deepspeed_engine import build_deepspeed_config
+from arctic_platform.common.deepspeed_engine import initialize_training_engine
+from arctic_platform.debug import grad_digest
+from arctic_platform.rl.processors import BaseLoss
+from arctic_platform.testing_utils import require_deepspeed
+from arctic_platform.testing_utils import set_seed
+from arctic_platform.testing_utils import single_rank_process_group
+
+ZERO = dict(
+    partition=dict(stage=2),
+    overlap=dict(stage=2, overlap_comm=True),
+    host=dict(stage=2, offload_optimizer=dict(device="cpu", pin_memory=False)),
+)
+INPUT_IDS = torch.tensor([[1, 5, 9, 3], [2, 2, 7, 11]])
+LABELS = torch.tensor([[0.5, -1.0, 2.0, 0.25], [1.5, 0.0, -0.75, 3.0]])
+
+
+class _SquaredError(BaseLoss):
+    name = "_grad_digest_squared_error"
+
+    def model_forward_callback(self, model_kwargs, context, config, output_keys):
+        output_keys.append("objective_score")
+
+    def loss(self, model_outputs, batch, meta, config, device):
+        return (model_outputs["objective_score"].float() - batch["labels"]).square().mean(), {}
+
+    def output_callback(self, model_outputs):
+        model_outputs.pop("objective_score")
+
+
+class _Scorer(torch.nn.Module):
+    def __init__(self, nudge: float = 0.0):
+        super().__init__()
+        set_seed(0)
+        self.embed = torch.nn.Embedding(16, 8)
+        self.out = torch.nn.Linear(8, 1)
+        with torch.no_grad():
+            self.embed.weight[5, 0] += nudge
+
+    def forward(self, input_ids, **_):
+        return {"objective_score": self.out(torch.tanh(self.embed(input_ids))).squeeze(-1)}
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch, caplog):
+    monkeypatch.setattr(grad_digest, "_CALLS", 0)
+    monkeypatch.delenv(grad_digest.DIGEST_ENV, raising=False)
+    caplog.set_level(logging.INFO, logger=grad_digest.__name__)
+    with single_rank_process_group():
+        yield
+
+
+def _worker(zero: str, nudge: float = 0.0):
+    from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
+
+    spec = TrainingEngineSpec(
+        dtype="bfloat16",
+        world_size=1,
+        fp32_masters=True,
+        ds_overrides={"zero_optimization": ZERO[zero], "zero_force_ds_cpu_optimizer": False},
+    )
+    worker = object.__new__(DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.rank, worker.world_size, worker.sp_size = 0, 1, 1
+    worker._device = worker.cpu_device = torch.device("cpu")
+    worker.engine, _, _ = initialize_training_engine(
+        _Scorer(nudge),
+        build_deepspeed_config(spec),
+        optimizer=OptimizerSettings(name="torch_adamw", lr=1e-3),
+        ep_size=1,
+        mpu=None,
+        model_path="tiny",
+        rank=0,
+    )
+    return worker
+
+
+def _request(labels: torch.Tensor = LABELS) -> dict:
+    batch = dict(input_ids=INPUT_IDS, attention_mask=torch.ones_like(INPUT_IDS), labels=labels)
+    return dict(batch=batch, meta=dict(pad_token_id=0), processing=dict(loss_fn=_SquaredError.name, config={}))
+
+
+def _held(worker) -> list[torch.Tensor]:
+    """Each group's accumulated gradient, read from DeepSpeed without the module under test."""
+    optimizer = worker.engine.optimizer
+    held = []
+    for index, master in enumerate(optimizer.single_partition_of_fp32_groups):
+        group = optimizer.averaged_gradients.get(index)
+        held.append((master.grad if group is None else group.flat_partition).clone())
+    return held
+
+
+def _sha(tensor: torch.Tensor) -> str:
+    return hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
+
+
+def _lines(caplog) -> list[dict]:
+    prefix = "grad digest: "
+    messages = [r.getMessage() for r in caplog.records if r.name == grad_digest.__name__]
+    assert all(m.startswith(prefix) for m in messages)
+    return [json.loads(m.removeprefix(prefix)) for m in messages]
+
+
+def _shas(line: dict) -> list[str]:
+    return [group["sha256"] for group in line["groups"]]
+
+
+@require_deepspeed
+@pytest.mark.parametrize("zero", list(ZERO))
+def test_an_unset_switch_logs_nothing_and_a_set_one_changes_no_value(monkeypatch, caplog, zero):
+    never_called = _worker(zero)
+    plain_result = never_called._forward_maybe_backward(_request(), backward=True)
+    off = _worker(zero)
+    off_result = off.forward_backward(_request())
+    assert _lines(caplog) == []
+    monkeypatch.setenv(grad_digest.DIGEST_ENV, "1")
+    on = _worker(zero)
+    on_result = on.forward_backward(_request())
+
+    assert plain_result["avg_loss"] == off_result["avg_loss"] == on_result["avg_loss"] != 0
+    plain, unset, logged = _held(never_called), _held(off), _held(on)
+    assert len(plain) == 2 and all(gradient.abs().sum() > 0 for gradient in plain)
+    for a, b, c in zip(plain, unset, logged, strict=True):
+        assert a.dtype == torch.float32 and torch.equal(a, b) and torch.equal(a, c)
+    # The digest read the gradient the optimizer step is about to consume: the step still runs.
+    on.engine.step()
+    (line,) = _lines(caplog)
+    assert _shas(line) == [_sha(gradient) for gradient in plain]
+
+
+@require_deepspeed
+@pytest.mark.parametrize("zero", list(ZERO))
+def test_a_call_logs_one_line_whose_digests_follow_the_request_and_the_weights(monkeypatch, caplog, zero):
+    monkeypatch.setenv(grad_digest.DIGEST_ENV, "1")
+    first = _worker(zero)
+    first.forward_backward(_request())
+    _worker(zero).forward_backward(_request())
+    relabeled = LABELS.clone()
+    relabeled[1, 2] += 0.5
+    _worker(zero).forward_backward(_request(relabeled))
+    _worker(zero, nudge=0.25).forward_backward(_request())
+
+    same, again, other_label, other_weight = _lines(caplog)
+    held = _held(first)
+    assert (same["call"], again["call"], same["rank"]) == (0, 1, 0)
+    for group, gradient in zip(same["groups"], held, strict=True):
+        assert group["sha256"] == _sha(gradient) and group["numel"] == gradient.numel()
+        assert (group["dtype"], group["source"]) == ("float32", "host" if zero == "host" else "partition")
+        assert (group["name"], group["moe"]) == (None, False)
+        assert group["l2"] == float(gradient.double().norm()) and group["max_abs"] == float(gradient.abs().max())
+    assert [group["group"] for group in same["groups"]] == [0, 1]
+    assert _shas(again) == _shas(same)
+    assert all(a != b for a, b in zip(_shas(other_label), _shas(same), strict=True))
+    assert _shas(other_weight)[0] != _shas(same)[0]
+
+
+@require_deepspeed
+@pytest.mark.parametrize("zero", list(ZERO))
+def test_a_second_call_without_a_step_digests_the_sum_of_both(monkeypatch, caplog, zero):
+    monkeypatch.setenv(grad_digest.DIGEST_ENV, "1")
+    relabeled = LABELS.flip(0)
+    both = _worker(zero)
+    both.forward_backward(_request())
+    first = _held(both)
+    both.forward_backward(_request(relabeled))
+    only_second = _worker(zero)
+    only_second.forward_backward(_request(relabeled))
+
+    one, two, _ = _lines(caplog)
+    assert (one["call"], two["call"]) == (0, 1)
+    assert _shas(one) == [_sha(gradient) for gradient in first]
+    assert _shas(two) == [_sha(a + b) for a, b in zip(first, _held(only_second), strict=True)]
+    assert all(a != b for a, b in zip(_shas(one), _shas(two), strict=True))
+
+
+def _optimizer(*groups, cpu_offload=False, host=()):
+    """What :func:`grad_digest.log_digest` reads of a ZeRO optimizer."""
+    return types.SimpleNamespace(
+        averaged_gradients=dict(enumerate(groups)),
+        cpu_offload=cpu_offload,
+        optimizer=types.SimpleNamespace(param_groups=[dict(name=f"g{i}", moe=i > 0) for i in range(len(groups))]),
+        single_partition_of_fp32_groups=[types.SimpleNamespace(grad=grad) for grad in host],
+    )
+
+
+@pytest.mark.parametrize(
+    "mode, rank, logs",
+    [(None, 0, False), ("", 0, False), ("0", 0, False), ("1", 0, True), ("1", 3, False), ("all", 3, True)],
+)
+def test_one_selects_rank_zero_and_all_selects_every_rank(monkeypatch, caplog, mode, rank, logs):
+    if mode is not None:
+        monkeypatch.setenv(grad_digest.DIGEST_ENV, mode)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    grad_digest.log_digest(types.SimpleNamespace(optimizer=_optimizer([torch.ones(3)])))
+    assert [line["rank"] for line in _lines(caplog)] == [rank] * logs
+
+
+def test_a_sign_flip_or_one_ulp_changes_the_digest_but_not_the_norm():
+    gradient = torch.tensor([1.0, -2.0, 1e-20, 0.5])
+    flipped = gradient * torch.tensor([1.0, 1.0, -1.0, 1.0])
+    nudged = gradient.clone()
+    nudged[2] = torch.nextafter(gradient[2], torch.tensor(1.0))
+    assert nudged[2] != gradient[2]
+    base, sign, ulp = (grad_digest.digest([tensor]) for tensor in (gradient, flipped, nudged))
+    assert base["l2"] == sign["l2"] == ulp["l2"] and base["max_abs"] == sign["max_abs"] == ulp["max_abs"] == 2.0
+    assert len({base["sha256"], sign["sha256"], ulp["sha256"]}) == 3
+
+
+def test_chunks_and_list_tensors_hash_as_their_bytes_in_order(monkeypatch):
+    set_seed(0)
+    whole = torch.randn(4, 5)[:, 1:4]  # a non-contiguous view
+    parts = [whole, torch.randn(7).to(torch.bfloat16)]
+    expected = hashlib.sha256(whole.contiguous().numpy().tobytes() + parts[1].view(torch.uint8).numpy().tobytes())
+    monkeypatch.setattr(grad_digest, "_CHUNK_BYTES", 20)  # five float32 elements, ten bfloat16 ones
+    read = grad_digest.digest(parts)
+    assert read["sha256"] == expected.hexdigest()
+    assert (read["numel"], read["dtype"]) == (19, "bfloat16+float32")
+    assert read["l2"] == float(torch.cat([whole.reshape(-1).double(), parts[1].double()]).norm())
+
+
+def test_each_group_is_read_where_zero_holds_it_and_the_device_is_synchronized_first(monkeypatch, caplog):
+    monkeypatch.setenv(grad_digest.DIGEST_ENV, "1")
+    syncs = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(1))
+    flat, staged, host = torch.arange(6.0), [torch.ones(2, 2), torch.zeros(3)], torch.full((5,), -3.0)
+    compact = list(flat.split(3))
+    compact = type("Group", (list,), {})(compact)
+    compact.flat_partition = flat
+    optimizer = _optimizer(compact, staged, None, None, cpu_offload=True, host=[None, None, host, None])
+    before = [flat.clone(), host.clone()]
+
+    grad_digest.log_digest(types.SimpleNamespace(optimizer=optimizer))
+    assert len(syncs) == 1
+    (line,) = _lines(caplog)
+    assert [group["source"] for group in line["groups"]] == ["partition", "list", "host", None]
+    assert _shas(line) == [_sha(flat), _sha(torch.cat([staged[0].reshape(-1), staged[1]])), _sha(host), None]
+    assert [(group["name"], group["moe"]) for group in line["groups"]] == [
+        ("g0", False),
+        ("g1", True),
+        ("g2", True),
+        ("g3", True),
+    ]
+    assert line["groups"][3].keys() == {"group", "name", "moe", "source", "sha256"}
+    assert torch.equal(flat, before[0]) and torch.equal(host, before[1])
+
+    monkeypatch.delenv(grad_digest.DIGEST_ENV)
+    grad_digest.log_digest(None)  # off: the engine is not touched
+    assert len(syncs) == 1 and len(_lines(caplog)) == 1
