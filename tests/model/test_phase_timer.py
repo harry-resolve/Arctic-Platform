@@ -71,13 +71,17 @@ def fake_cuda(monkeypatch) -> list:
 def _cpu_kernels(monkeypatch):
     """Stands in for the kernels only CUDA runs (FLA's KDA, causal_conv1d, an int64 histc) and restarts the timers."""
     monkeypatch.setattr(torch, "histc", lambda values, *a, **kw: _HISTC(values.float(), *a, **kw).to(values.dtype))
-    monkeypatch.setattr(cp, "_chunk_kda", lambda self, query, key, value, decay, beta, cu_seqlens: value + query * key)
+    kda = types.SimpleNamespace(chunk_kda=lambda query, key, value, **_: (value + query * key, None))
+    monkeypatch.setitem(sys.modules, "fla.ops.kda", kda)
     conv = types.SimpleNamespace(causal_conv1d_fn=lambda x, weight, **_: torch.tanh(x * weight.sum(-1)[None, :, None]))
     monkeypatch.setitem(sys.modules, "causal_conv1d", conv)
     monkeypatch.setattr(phase_timer, "_ON", False)
     monkeypatch.setattr(phase_timer, "_CALL", dict(phase_timer._CALL, index=-1, end=None, open=[]))
     monkeypatch.delenv(phase_timer.PROFILE_ENV, raising=False)
     monkeypatch.delenv(phase_timer.PROFILE_SYNC_ENV, raising=False)
+    monkeypatch.delenv(phase_timer.PROFILE_DETAIL_ENV, raising=False)
+    monkeypatch.setattr(phase_timer, "DETAIL_ON", False)
+    monkeypatch.setattr(phase_timer, "_DETAIL", None)
 
 
 class _Engine:
