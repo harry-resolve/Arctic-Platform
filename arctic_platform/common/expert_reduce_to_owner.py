@@ -38,14 +38,7 @@ _DEFERRED_ENV = "ARCTIC_EXPERT_REDUCE_INTERVAL"
 
 # The DeepSpeed methods wrapped or called, with the parameter names this module was written against.
 _SIGNATURES = dict(
-    allreduce_and_scatter=(
-        "bucket",
-        "communication_data_type",
-        "numel_per_bucket",
-        "log",
-        "divide",
-        "process_group",
-    ),
+    allreduce_and_scatter=("bucket", "communication_data_type", "numel_per_bucket", "log", "divide", "process_group"),
     allreduce_no_retain=(
         "bucket",
         "communication_data_type",
@@ -58,7 +51,8 @@ _SIGNATURES = dict(
     ),
 )
 _ATTRIBUTES = (
-    "expert_dp_process_group",
+    "bit16_groups",
+    "real_dp_process_group",
     "dp_process_group",
     "overlap_comm",
     "cpu_offload",
@@ -84,6 +78,8 @@ def install(optimizer: Any) -> bool:
     """
     from deepspeed import comm as dist
 
+    from arctic_platform.model.implementations.moe.dense_shard import is_dense_shard
+
     def refuse(condition: str) -> ValueError:
         return ValueError(f"{ENV}=1 needs {condition}")
 
@@ -105,46 +101,44 @@ def install(optimizer: Any) -> bool:
         raise refuse(f"{type(optimizer).__name__} attributes {missing}, which this DeepSpeed does not have")
     # With overlap_comm the reduce path synchronizes the whole device before every reduce (allreduce_and_copy).
     for attribute, needed in dict(
-        overlap_comm=False,
-        cpu_offload=False,
-        reduce_scatter=True,
-        use_multi_rank_bucket_allreduce=True,
+        overlap_comm=False, cpu_offload=False, reduce_scatter=True, use_multi_rank_bucket_allreduce=True
     ).items():
         if getattr(optimizer, attribute) != needed:
             raise refuse(f"zero_optimization {attribute}={needed}; it is {getattr(optimizer, attribute)}")
-    groups = [group for group in optimizer.expert_dp_process_group.values() if dist.get_world_size(group=group) > 1]
+    # The process groups routed experts are reduced over. Dense shards (moe/dense_shard.py) are expert-parallel to
+    # DeepSpeed too; they keep the all-reduce, like dense gradients.
+    groups, shard_groups = [], []
+    for index, params in enumerate(optimizer.bit16_groups):
+        group = optimizer.real_dp_process_group[index]
+        if group is optimizer.dp_process_group or dist.get_world_size(group=group) == 1:
+            continue
+        target = shard_groups if all(is_dense_shard(param) for param in params) else groups
+        if not any(group is known for known in target):
+            target.append(group)
+    if any(group is shard for group in groups for shard in shard_groups):
+        raise refuse("routed experts and dense shards reduced over different process groups (routing is by group)")
     if not groups:
         logger.info("%s=1, but no expert has more than one copy: nothing to install", ENV)
         return False
     original = optimizer.allreduce_and_scatter
 
     def allreduce_and_scatter(
-        bucket,
-        communication_data_type,
-        numel_per_bucket=500000000,
-        log=None,
-        divide=True,
-        process_group=None,
+        bucket, communication_data_type, numel_per_bucket=500000000, log=None, divide=True, process_group=None
     ):
         # average_tensor hands over (copy_ranks, slice, partition_output); a slice with several consumers (a split
         # Muon matrix) needs the all-reduce.
         if not any(process_group is group for group in groups) or any(len(item[0]) != 1 for item in bucket):
-            return original(
-                bucket,
-                communication_data_type,
-                numel_per_bucket,
-                log,
-                divide,
-                process_group,
-            )
-        # Every copy buckets the same parameters in the same order, so all issue the same reduces in the same order.
+            return original(bucket, communication_data_type, numel_per_bucket, log, divide, process_group)
         owners: dict[int, tuple[list, list]] = {}
         for copy_ranks, grad_slice, output in bucket:
             (owner,) = copy_ranks
             slices, outputs = owners.setdefault(owner, ([], []))
             slices.append(grad_slice)
             outputs.append(output)
-        for owner, (slices, outputs) in owners.items():
+        # In owner order, not bucket order: copies whose backward presents two owners' slices in different orders
+        # still issue the same reduces in the same order.
+        for owner in sorted(owners):
+            slices, outputs = owners[owner]
             optimizer.allreduce_no_retain(
                 slices,
                 communication_data_type,

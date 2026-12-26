@@ -42,6 +42,9 @@ _ENV = "ARCTIC_EXPERT_REDUCE_TO_OWNER"
 _WORLD, _EP = 8, 2
 _COPIES = _WORLD // _EP
 _GROUP = f"ep_size_{_EP}"
+# A second expert-parallel size, for a parameter tagged as a dense shard: its copies are the 2 ranks 4 apart.
+_SHARD_EP = 4
+_SHARD_COPIES = _WORLD // _SHARD_EP
 _DIM, _HIDDEN, _LOCAL = 8, 6, 2
 # Parameters are 64 (dense), 8 (bias) and 96 (expert) elements: a backward fills several buckets, dense and expert
 # slices share buckets, and the expert partitions (one per copy) start inside parameters.
@@ -49,13 +52,7 @@ _BUCKET = 200
 
 
 def _scenario(
-    env,
-    kind="net",
-    requests=(3,),
-    steps=False,
-    checkpoint=False,
-    overlap=False,
-    deferred=None,
+    env, kind="net", requests=(3,), steps=False, checkpoint=False, overlap=False, deferred=None, shard=False
 ):
     return dict(
         env=env,
@@ -65,6 +62,7 @@ def _scenario(
         checkpoint=checkpoint,
         overlap=overlap,
         deferred=deferred,
+        shard=shard,
     )
 
 
@@ -76,6 +74,8 @@ _SCENARIOS = dict(
     dyadic_on=_scenario("1", kind="dyadic", requests=(3, 2), steps=True),
     checkpoint_off=_scenario(None, checkpoint=True),
     checkpoint_on=_scenario("1", checkpoint=True),
+    shard_off=_scenario(None, kind="dyadic", shard=True),
+    shard_on=_scenario("1", kind="dyadic", shard=True),
     wire_on=_scenario("1", kind="wire"),
     small_on=_scenario("1", kind="small"),
     bad=_scenario("2", requests=()),
@@ -151,6 +151,12 @@ def _build(scenario: dict, rank: int):
         for param in block.mlp.experts.parameters():
             param.allreduce = False
             param.group_name = _GROUP
+    if scenario["shard"]:
+        from arctic_platform.model.implementations.moe.dense_shard import DENSE_SHARD_ATTR
+
+        model.head.weight.allreduce = False
+        model.head.weight.group_name = f"ep_size_{_SHARD_EP}"
+        setattr(model.head.weight, DENSE_SHARD_ATTR, True)
     patch_deepspeed_moe_detection()
     zero = {"stage": 2, "reduce_bucket_size": _BUCKET, "allgather_bucket_size": _BUCKET}
     if scenario["overlap"]:
@@ -158,10 +164,7 @@ def _build(scenario: dict, rank: int):
     # bf16 weights, FP32 masters and optimizer state, FP32 gradient accumulation and FP32 reduction.
     ds_config = build_deepspeed_config(
         TrainingEngineSpec(
-            dtype="bfloat16",
-            world_size=_WORLD,
-            fp32_masters=True,
-            ds_overrides={"zero_optimization": zero},
+            dtype="bfloat16", world_size=_WORLD, fp32_masters=True, ds_overrides={"zero_optimization": zero}
         )
     )
     assert ds_config["data_types"]["grad_accum_dtype"] == "fp32" and ds_config["communication_data_type"] == "fp32"
@@ -202,10 +205,7 @@ def _run(scenario: dict, rank: int, phase: list, collectives: list) -> dict:
     result = dict(error=None, collectives=collectives, abs={}, steps=[])
     env = {
         key: value
-        for key, value in (
-            (_ENV, scenario["env"]),
-            ("ARCTIC_EXPERT_REDUCE_INTERVAL", scenario["deferred"]),
-        )
+        for key, value in ((_ENV, scenario["env"]), ("ARCTIC_EXPERT_REDUCE_INTERVAL", scenario["deferred"]))
         if value
     }
     with mock.patch.dict(os.environ, env):
@@ -252,6 +252,7 @@ def _rank_main(rank: int, world: int, port: int, root: str) -> None:
     _init(rank, world, port)
     try:
         groups._create_expert_and_data_parallel(_EP)
+        groups._create_expert_and_data_parallel(_SHARD_EP)
         phase, results, collectives = ["build"], {}, []
         all_reduce, reduce = dist.all_reduce, dist.reduce
 
@@ -260,30 +261,17 @@ def _rank_main(rank: int, world: int, port: int, root: str) -> None:
             collectives.append((*phase, "all_reduce", size, None, str(tensor.dtype), tensor.numel()))
             return all_reduce(tensor, op=op, group=group, async_op=async_op)
 
-        def spy_reduce(
-            tensor,
-            dst=None,
-            op=dist.ReduceOp.SUM,
-            group=None,
-            async_op=False,
-            group_dst=None,
-        ):
+        def spy_reduce(tensor, dst=None, op=dist.ReduceOp.SUM, group=None, async_op=False, group_dst=None):
             size = world if group is None else dist.get_world_size(group)
             collectives.append((*phase, "reduce", size, dst, str(tensor.dtype), tensor.numel()))
             return reduce(tensor, dst, op=op, group=group, async_op=async_op)
 
-        with (
-            mock.patch.object(dist, "all_reduce", spy_all_reduce),
-            mock.patch.object(dist, "reduce", spy_reduce),
-        ):
+        with mock.patch.object(dist, "all_reduce", spy_all_reduce), mock.patch.object(dist, "reduce", spy_reduce):
             for name, scenario in _SCENARIOS.items():
                 phase[:] = ["build"]
                 collectives = []
                 results[name] = _run(scenario, rank, phase, collectives)
-        torch.save(
-            dict(copy=_ep_ranks(_GROUP)[1], results=results),
-            Path(root) / f"rank{rank}.pt",
-        )
+        torch.save(dict(copy=_ep_ranks(_GROUP)[1], results=results), Path(root) / f"rank{rank}.pt")
     finally:
         dist.destroy_process_group()
 
@@ -305,8 +293,9 @@ def ranks(tmp_path_factory):
     return [torch.load(root / f"rank{rank}.pt", weights_only=False) for rank in range(_WORLD)]
 
 
-def _calls(result: dict, kind: str, size: int) -> list:
-    return [c[2:] for c in result["collectives"] if c[0] == "call" and c[2] == kind and c[3] == size]
+def _calls(result: dict, kind: str, size: int, call=None) -> list:
+    rows = result["collectives"]
+    return [c[2:] for c in rows if c[0] == "call" and c[2] == kind and c[3] == size and call in (None, c[1])]
 
 
 def test_off_installs_nothing(ranks):
@@ -317,28 +306,36 @@ def test_off_installs_nothing(ranks):
         assert "allreduce_and_scatter" in rank["results"]["net_on"]["wrapped"]
 
 
-def test_expert_slices_go_to_their_owner_by_fp32_reduce_and_dense_keeps_its_all_reduce(
-    ranks,
-):
+@pytest.mark.parametrize("pair", [("net_off", "net_on"), ("checkpoint_off", "checkpoint_on")])
+def test_expert_slices_go_to_their_owner_by_fp32_reduce_and_dense_keeps_its_all_reduce(ranks, pair):
     for rank in ranks:
-        off, on = rank["results"]["net_off"], rank["results"]["net_on"]
+        off, on = (rank["results"][name] for name in pair)
         assert on["error"] is None
-        assert _calls(off, "all_reduce", _COPIES) and not _calls(off, "reduce", _COPIES)
-        assert not _calls(on, "all_reduce", _COPIES)
-        reduces = _calls(on, "reduce", _COPIES)
-        assert reduces and {c[3] for c in reduces} == {"torch.float32"}
-        # Every expert element still crosses once per call; only the collective differs.
-        assert sum(c[4] for c in reduces) == sum(c[4] for c in _calls(off, "all_reduce", _COPIES))
-        assert _calls(on, "all_reduce", _WORLD) == _calls(off, "all_reduce", _WORLD)
-        assert not _calls(on, "reduce", _WORLD)
+        for call in range(3):
+            assert _calls(off, "all_reduce", _COPIES, call) and not _calls(off, "reduce", _COPIES, call)
+            assert not _calls(on, "all_reduce", _COPIES, call)
+            reduces = _calls(on, "reduce", _COPIES, call)
+            assert reduces and {c[3] for c in reduces} == {"torch.float32"}
+            # Every expert element still crosses once per call; only the collective differs.
+            assert sum(c[4] for c in reduces) == sum(c[4] for c in _calls(off, "all_reduce", _COPIES, call))
+            assert _calls(on, "all_reduce", _WORLD, call) == _calls(off, "all_reduce", _WORLD, call)
+            assert not _calls(on, "reduce", _WORLD, call)
+
+
+def test_dense_shards_keep_their_all_reduce(ranks):
+    for rank in ranks:
+        off, on = rank["results"]["shard_off"], rank["results"]["shard_on"]
+        assert on["error"] is None and off["error"] is None
+        assert _calls(off, "all_reduce", _SHARD_COPIES)
+        assert _calls(on, "all_reduce", _SHARD_COPIES) == _calls(off, "all_reduce", _SHARD_COPIES)
+        assert not _calls(on, "reduce", _SHARD_COPIES) and _calls(on, "reduce", _COPIES)
+        for name in off["grads"]:
+            torch_assert_equal(on["grads"][name], off["grads"][name])
 
 
 @pytest.mark.parametrize("pair", [("net_off", "net_on"), ("checkpoint_off", "checkpoint_on")])
 def test_dense_gradients_are_bit_identical_and_expert_gradients_within_the_fp32_order_bound(ranks, pair):
-    u, terms = (
-        2.0**-24,
-        _COPIES + 3,
-    )  # per element: one reduce of 4 copies, then 3 calls folded into the partition
+    u, terms = (2.0**-24, _COPIES + 3)  # per element: one reduce of 4 copies, then 3 calls folded into the partition
     gamma = terms * u / (1 - terms * u)
     off_name, on_name = pair
     abs_sum = {
@@ -357,9 +354,7 @@ def test_dense_gradients_are_bit_identical_and_expert_gradients_within_the_fp32_
             assert ((on[name].double() - off[name].double()).abs() <= bound).all(), name
 
 
-def test_dyadic_gradients_and_stepped_weights_equal_the_all_reduce_bit_for_bit_over_two_steps(
-    ranks,
-):
+def test_dyadic_gradients_and_stepped_weights_equal_the_all_reduce_bit_for_bit_over_two_steps(ranks):
     for rank in ranks:
         off, on = rank["results"]["dyadic_off"], rank["results"]["dyadic_on"]
         assert off["error"] is None and on["error"] is None
