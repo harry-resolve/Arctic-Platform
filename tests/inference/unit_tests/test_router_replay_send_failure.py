@@ -159,6 +159,11 @@ def _rx():
 
 
 @pytest.fixture(autouse=True)
+def _switch_off(monkeypatch):
+    monkeypatch.delenv(all2all.STAGGER_ROUNDS_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _cpu_stream(monkeypatch):
     # The receive path synchronizes the CUDA stream; the fake communicator blocks in group_end instead.
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: SimpleNamespace(synchronize=lambda: None))
@@ -219,6 +224,7 @@ def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_round
     """Ranks that derived different rounds would block each other here, as they would in NCCL."""
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the receivers' cuda buffers
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 1 << 30)
     roles = ["receiver"] * 4 + ["sender"] * 3
     groups = _groups(roles, _Net(), store_timeout_s=30)
     captures = {f"{r}{s}{i}": 12 * r + 4 * s + i for r in range(4) for s in range(3) for i in range(4)}

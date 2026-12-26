@@ -40,6 +40,7 @@ any NCCL op. A group with an older rank runs as before.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -109,8 +110,10 @@ class _PerRankManifest:
     ``supports_token_ranges`` is that field's handshake.
     ``stagger_rounds`` says this rank runs with ``ARCTIC_ROUTER_REPLAY_STAGGER_ROUNDS=1``
     and knows ``_stagger``'s order; the planner uses it only when every rank
-    says so. A different order would need a new field.
-    ``free_bytes`` estimates a staging sender's remaining capacity on its NCCL device.
+    says so. A different order would need a new field. A manifest without the
+    switch is pickled without the field, as before it existed.
+    ``free_bytes`` estimates a staging sender's remaining capacity on its NCCL device;
+    with ``stagger_rounds`` a staging receiver advertises it too.
     ``exchange_token`` (random per call) names this exchange's abort key, and
     ``comm_aborted`` says this rank's communicator was aborted by an earlier
     exchange. A manifest from an older rank unpickles with ``None`` / ``False``.
@@ -135,6 +138,9 @@ class _PerRankManifest:
     exchange_token: str | None = None
     comm_aborted: bool = False
 
+    def __getstate__(self) -> dict[str, Any]:
+        return {name: value for name, value in self.__dict__.items() if name != "stagger_rounds" or value}
+
 
 @dataclass(frozen=True)
 class _TransferOp:
@@ -153,7 +159,7 @@ class _TransferOp:
             return self.shape
         return (self.token_range[1] - self.token_range[0], *self.shape[1:])
 
-    @property
+    @functools.cached_property
     def nbytes(self) -> int:
         n = self.dtype.itemsize
         for dim in self.transfer_shape:
@@ -284,7 +290,8 @@ def _plan_rounds(
     fused op), the plan is a single round.
 
     When every rank advertised ``stagger_rounds``, the ops fill the rounds by
-    the same rule in ``_stagger``'s order, unless that takes more rounds.
+    the same rule in ``_stagger``'s order, unless that takes more rounds or
+    device memory a rank is not known to have (``_needs_more_memory``).
     """
     budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
@@ -295,8 +302,67 @@ def _plan_rounds(
     )
     rounds = _fill_rounds(plan, budget, receivers)
     if all(m.stagger_rounds for m in manifests):
-        rounds = min(_fill_rounds(_stagger(manifests, plan), budget, receivers), rounds, key=len)
+        staggered = _fill_rounds(_stagger(manifests, plan), budget, receivers)
+        if len(staggered) <= len(rounds) and not _needs_more_memory(manifests, rounds, staggered):
+            return staggered
+        logger.info("router-replay: plan order kept; staggered rounds need more rounds or device memory")
     return rounds
+
+
+def _needs_more_memory(
+    manifests: Sequence[_PerRankManifest],
+    rounds: list[list[_TransferOp]],
+    staggered: list[list[_TransferOp]],
+) -> bool:
+    """True iff ``staggered`` needs more staging memory than ``rounds`` on a rank not known to have it.
+
+    Compares each rank's largest round, its largest two adjacent rounds, and
+    for a staging sender the most its two reused buffers hold. A larger value
+    is accepted only within the ``free_bytes`` the rank advertised; a rank that
+    advertised none must not need more. A receiver without ``staging_bytes``
+    keeps every capture on its device, so the order does not change its need.
+    """
+    before, after = _bytes_per_round(rounds), _bytes_per_round(staggered)
+    for m in manifests:
+        if m.role == "receiver" and not m.staging_bytes:
+            continue
+        needs = []
+        for loads in (before, after):
+            sizes = loads.get(m.rank, [0])
+            held = _pipeline_peak(sizes, m.staging_bytes) if m.role == "sender" and m.staging_bytes else 0
+            needs.append((max(sizes), max(map(sum, zip(sizes, [*sizes[1:], 0]))), held))
+        if any(new > old and (m.free_bytes is None or new > m.free_bytes) for old, new in zip(*needs)):
+            return True
+    return False
+
+
+def _bytes_per_round(rounds: list[list[_TransferOp]]) -> dict[int, list[int]]:
+    """The bytes each rank sends or receives in each round."""
+    loads: dict[int, list[int]] = {}
+    for i, ops in enumerate(rounds):
+        for op in ops:
+            if op.nbytes:
+                for rank in (op.sender_rank, op.recv_rank):
+                    if rank not in loads:
+                        loads[rank] = [0] * len(rounds)
+                    loads[rank][i] += op.nbytes
+    return loads
+
+
+def _pipeline_peak(sizes: list[int], budget: int) -> int:
+    """The most device bytes ``_send_pipelined``'s buffers hold at once for rounds of ``sizes`` bytes."""
+    held, dropped, peak = [0, 0], 0, 0  # the two slots' buffers, and one dropped while its round is on the wire
+    following = [*sizes[1:], 0, 0]
+    for k, size in enumerate(sizes):
+        slot = k % 2
+        held[slot] = max(held[slot], size)
+        peak = max(peak, sum(held) + dropped)
+        dropped = 0
+        if following[k + 1] > held[slot]:
+            held[slot], dropped = 0, held[slot]
+        if held[slot] + max(held[1 - slot], following[k]) > 2 * budget:
+            held[slot] = dropped = 0
+    return peak
 
 
 def _stagger(manifests: Sequence[_PerRankManifest], plan: list[_TransferOp]) -> list[_TransferOp]:
@@ -316,29 +382,49 @@ def _stagger(manifests: Sequence[_PerRankManifest], plan: list[_TransferOp]) -> 
     position = [0] * n  # of the receiver this many places past a sender's starting point
     for i in range(n):
         position[i * stride % n] = i
-    visits: Counter[tuple[int, int]] = Counter()  # non-empty ops of each pair so far
+    starts = {rank: i * n // len(senders) for rank, i in senders.items()}
+    visits: dict[tuple[int, int], int] = {}  # non-empty ops of each pair so far
     keys = []
     for op in plan:
         pair = (op.sender_rank, op.recv_rank)
-        start = senders[op.sender_rank] * n // len(senders)
-        keys.append((visits[pair], position[(receivers[op.recv_rank] - start) % n]))
-        visits[pair] += op.nbytes > 0
+        visit = visits.get(pair, 0)
+        keys.append(visit * n + position[(receivers[op.recv_rank] - starts[op.sender_rank]) % n])
+        if op.nbytes:
+            visits[pair] = visit + 1
     return [plan[i] for i in sorted(range(len(plan)), key=keys.__getitem__)]
 
 
 def _fill_rounds(plan: list[_TransferOp], budget: int, receivers: bool) -> list[list[_TransferOp]]:
     """Place the ops in list order by ``_plan_rounds``'s rule; ``receivers`` budgets the receivers too."""
     rounds: list[list[_TransferOp]] = []
-    load: Counter[tuple[int, int]] = Counter()  # (round, rank) -> bytes the rank sends or receives in it
+    load: dict[int, dict[int, int]] = {}  # rank -> round -> bytes the rank sends or receives in it
     latest: dict[tuple[int, ...], int] = {}  # round of the latest op of each sender, or of each pair
+    smallest = min((op.nbytes for op in plan if op.nbytes), default=0)
+    full: Counter[int] = Counter()  # rank -> bit mask of the rounds in which no non-empty op fits it any more
     for op in plan:
+        nbytes = op.nbytes
         ranks = (op.sender_rank, op.recv_rank) if receivers else (op.sender_rank,)
         index = latest.get(ranks, 0)
-        while any(0 < load[index, rank] and load[index, rank] + op.nbytes > budget for rank in ranks):
-            index += 1
+        skip = 0
+        if nbytes:
+            for rank in ranks:
+                skip |= full[rank]
+        placed = False
+        while not placed:
+            free = ~(skip >> index)
+            index += (free & -free).bit_length() - 1  # the first round from here on that is not known to be full
+            placed = True
+            for rank in ranks:
+                used = load.setdefault(rank, {}).get(index, 0)
+                if used and used + nbytes > budget:
+                    index, placed = index + 1, False
+                    break
         latest[ranks] = index
-        for rank in ranks:
-            load[index, rank] += op.nbytes
+        if nbytes:
+            for rank in ranks:
+                used = load[rank][index] = load[rank].get(index, 0) + nbytes
+                if used + smallest > budget:
+                    full[rank] |= 1 << index
         while len(rounds) <= index:
             rounds.append([])
         rounds[index].append(op)
@@ -710,6 +796,7 @@ class RouterReplayGroup:
             token_ranges=None if token_ranges is None else dict(token_ranges),
             supports_token_ranges=True,
             stagger_rounds=self.stagger_rounds,
+            free_bytes=_device_free_bytes(self.device) if stages and self.stagger_rounds else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
         )

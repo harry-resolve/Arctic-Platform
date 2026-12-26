@@ -54,6 +54,7 @@ def _legacy(
     fields=("allow_missing", "supports_allow_missing", "token_ranges", "supports_token_ranges", *_PRE_ROUNDS_FIELDS),
 ):
     """The manifest as a rank on an older planner sends it: by default the pre-``allow_missing`` one."""
+    manifest.__dict__.pop("stagger_rounds", None)  # newer than every planner simulated here
     for name in fields:
         del manifest.__dict__[name]
     return pickle.loads(pickle.dumps(manifest))
@@ -110,6 +111,11 @@ def _group(role, rank, peers, nccl=None, device="cpu", staging_bytes=None):
         device=torch.device(device),
         staging_bytes=staging_bytes,
     )
+
+
+@pytest.fixture(autouse=True)
+def _switch_off(monkeypatch):
+    monkeypatch.delenv(all2all.STAGGER_ROUNDS_ENV, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -574,6 +580,9 @@ def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_
 ):
     budget = 40
     monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, "1" if stagger else "0")
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 1 << 30)
+    # These senders send in place and report nothing free; the memory rule has its own tests.
+    monkeypatch.setattr(all2all, "_needs_more_memory", lambda *a: False, raising=False)
     ex = _many_to_many("cuda:0", budget)
     rounds = _plan_rounds(ex.manifests, ex.plan)
     assert (rounds == all2all._fill_rounds(ex.plan, budget, receivers=True)) is not stagger
@@ -776,8 +785,8 @@ def test_staged_rounds_leave_exact_and_never_hold_more_than_per_round_buffers_di
     assert host_staging.peak <= _per_round_peak(sender, budget)
 
 
-def _staggered(manifests):
-    return [dataclasses.replace(m, stagger_rounds=True) for m in manifests]
+def _staggered(manifests, free_bytes=1 << 30):
+    return [dataclasses.replace(m, stagger_rounds=True, free_bytes=free_bytes) for m in manifests]
 
 
 def _random_exchange(seed, senders, receivers, budget, receiver_budget=True):
@@ -898,7 +907,7 @@ def test_one_rank_without_the_switch_keeps_every_rank_on_the_plan_order(rank, ol
     mixed = _staggered(manifests)
     mixed[rank] = dataclasses.replace(mixed[rank], stagger_rounds=False)
     if older:
-        mixed[rank] = _legacy(mixed[rank], fields=("stagger_rounds",))
+        mixed[rank] = _legacy(mixed[rank], fields=())
         assert mixed[rank].stagger_rounds is False
 
     assert _plan_rounds(mixed, plan) == _plan_rounds(manifests, plan) != _plan_rounds(_staggered(manifests), plan)
@@ -937,3 +946,144 @@ def test_a_staged_send_puts_the_same_bytes_on_the_wire_to_each_receiver_when_sta
         assert to_receiver[value] == {r: [captures[sid].reshape(-1).tolist() for sid in needed[r]] for r in range(4)}
         # The switch changed the order: receiver after receiver without it, one capture per receiver in turn with it.
         assert len({dst for dst, _ in wire[:4]}) == (4 if value == "1" else 2)
+
+
+def _exchange(needs, sizes, budget, free_bytes, receiver_budget=True, stagger=True):
+    """Manifests with receivers 0.. asking for ``needs[rank]`` in order; ``sizes`` maps each sender to its captures'
+    sizes in 4-byte positions and ``free_bytes`` each staging rank to what it reports free."""
+    return [
+        dataclasses.replace(
+            _receiver(rank, sids), staging_bytes=budget if receiver_budget else None, free_bytes=free_bytes.get(rank),
+            stagger_rounds=stagger,
+        )
+        for rank, sids in enumerate(needs)
+    ] + [
+        dataclasses.replace(
+            _sender(rank, held, staging_bytes=budget), shapes={sid: [n, 2, 2] for sid, n in held.items()},
+            free_bytes=free_bytes.get(rank), stagger_rounds=stagger,
+        )
+        for rank, held in sizes.items()
+    ]
+
+
+def _sent_per_round(rounds, rank):
+    return [sum(op.nbytes for op in ops if op.sender_rank == rank) for ops in rounds]
+
+
+def test_staggering_never_makes_a_sender_unfit_that_fits_in_plan_order():
+    needs = [["rr1:a", "rr1:b", "rr1:c"], ["rr1:d", "rr1:e", "rr1:f"]]
+    sizes = {2: {"rr1:c": 5, "rr1:e": 4, "rr1:f": 3}, 3: {"rr1:a": 6, "rr1:b": 6, "rr1:d": 4}}
+
+    def rounds(free_of_sender_2):
+        manifests = _exchange(needs, sizes, 40, {0: 400, 1: 400, 2: free_of_sender_2, 3: 400})
+        plan, _ = _compute_plan(manifests)
+        return manifests, _plan_rounds(manifests, plan)
+
+    manifests, tight = rounds(32)
+    assert _sent_per_round(tight, 2) == [16, 12, 20]  # the plan order
+    assert all2all._unfit_senders(manifests, tight) == []
+    assert _sent_per_round(rounds(400)[1], 2) == [36, 12, 0]
+
+
+@pytest.mark.parametrize(("free_bytes", "staggers"), [(64, False), (79, False), (80, True), (None, False)])
+def test_staggering_never_needs_more_for_two_adjacent_rounds_than_a_sender_has(caplog, free_bytes, staggers):
+    caplog.set_level(logging.INFO, logger=all2all.__name__)
+    # Plan order: rounds of 20, 40 and 20 bytes, 60 at once. Staggered: 40 and 40, 80 at once.
+    needs, sizes = [["rr1:a"], ["rr1:b"], ["rr1:c"]], {3: {"rr1:a": 5, "rr1:b": 10, "rr1:c": 5}}
+    manifests = _exchange(needs, sizes, 40, {3: free_bytes}, receiver_budget=False)
+    plan, _ = _compute_plan(manifests)
+
+    assert _sent_per_round(_plan_rounds(manifests, plan), 3) == ([40, 40] if staggers else [20, 40, 20])
+    assert ("plan order kept" in caplog.text) is not staggers
+
+
+@pytest.mark.parametrize("free_factor", [None, 1, 1.5, 2])
+def test_staggering_raises_no_ranks_memory_past_what_it_reported_free(free_factor):
+    budget, used = 40, 0
+    free = None if free_factor is None else int(free_factor * budget)
+    for seed in range(150):
+        manifests = _random_exchange(seed, 4, 6, budget)
+        plan, _ = _compute_plan(manifests)
+        off, on = _plan_rounds(manifests, plan), _plan_rounds(_staggered(manifests, free), plan)
+        used += on != off
+        for rank in range(10):
+            loads = [
+                [sum(op.nbytes for op in ops if rank in (op.sender_rank, op.recv_rank)) for ops in rounds]
+                for rounds in (off, on)
+            ]
+            for need in (max, lambda sizes: max(a + b for a, b in zip(sizes, [*sizes[1:], 0]))):
+                before, after = map(need, loads)
+                assert after <= before or (free is not None and after <= free)
+    if free_factor == 2:
+        assert used > 0
+
+
+def test_a_receiver_that_keeps_its_captures_on_the_device_does_not_block_staggering():
+    # Without a receiver budget the order does not change what a receiver holds; it reports nothing free.
+    manifests = _staggered(_random_exchange(0, 3, 4, 40, receiver_budget=False))
+    for m in manifests[:4]:
+        m.free_bytes = None
+    plan, _ = _compute_plan(manifests)
+
+    assert _plan_rounds(manifests, plan) == all2all._fill_rounds(all2all._stagger(manifests, plan), 40, receivers=False)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_planned_pipeline_peak_is_what_a_staged_send_holds(host_staging, seed):
+    # One capture per round: each is at least half the budget. Every third exchange has captures over the budget.
+    rng = random.Random(seed)
+    lengths = [rng.randint(6, 25 if seed % 3 == 0 else 10) for _ in range(rng.randint(1, 9))]
+    _, _, sender = _staged_send(host_staging, lengths, budget=40)
+    sizes = [sum(n for _, _, n in ops) for ops in sender.nccl.ops_per_fuse]
+
+    assert all2all._pipeline_peak(sizes, 40) == host_staging.peak
+
+
+def test_reused_buffers_that_outlive_their_round_count_towards_the_peak():
+    assert all2all._pipeline_peak([4, 40, 8, 4, 40], 40) == 80  # no two adjacent rounds exceed 48
+
+
+def test_a_switched_off_manifest_is_pickled_without_the_new_field():
+    for manifest in (_sender(1, ["rr1:a"]), _receiver(0, ["rr1:a"])):
+        assert b"stagger_rounds" not in pickle.dumps(manifest)
+        assert pickle.loads(pickle.dumps(manifest)) == manifest
+        switched = dataclasses.replace(manifest, stagger_rounds=True)
+        assert pickle.loads(pickle.dumps(switched)).stagger_rounds is True
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_a_staging_receiver_reports_its_free_memory_only_with_the_switch(monkeypatch, value):
+    monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, value)
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 5678)
+    group = _group("receiver", 0, [], device="cuda:0", staging_bytes=1234)
+
+    host = group._build_recv_manifest([], cache_device=torch.device("cpu"))
+    on_device = group._build_recv_manifest([], cache_device=torch.device("cuda:0"))
+
+    assert (host.free_bytes, on_device.free_bytes) == (5678 if value == "1" else None, None)
+
+
+def _fill_rounds_by_scan(plan, budget, receivers):
+    """The placement rule, trying every round from the pair's latest on."""
+    rounds, load, latest = [], Counter(), {}
+    for op in plan:
+        ranks = (op.sender_rank, op.recv_rank) if receivers else (op.sender_rank,)
+        index = latest.get(ranks, 0)
+        while any(0 < load[index, rank] and load[index, rank] + op.nbytes > budget for rank in ranks):
+            index += 1
+        latest[ranks] = index
+        for rank in ranks:
+            load[index, rank] += op.nbytes
+        rounds += [[] for _ in range(index + 1 - len(rounds))]
+        rounds[index].append(op)
+    return rounds
+
+
+@pytest.mark.parametrize("receivers", [True, False])
+def test_skipping_full_rounds_places_every_op_where_a_full_scan_does(receivers):
+    for seed in range(100):
+        manifests = _random_exchange(seed, 5, 8, 40)
+        plan, _ = _compute_plan(manifests)
+        for ops in (plan, all2all._stagger(manifests, plan)):
+            for budget in (4, 20, 40, 100):
+                assert all2all._fill_rounds(ops, budget, receivers) == _fill_rounds_by_scan(ops, budget, receivers)
