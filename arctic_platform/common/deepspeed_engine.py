@@ -302,8 +302,10 @@ def initialize_training_engine(
     import deepspeed
 
     from arctic_platform.common import deferred_expert_reduce
+    from arctic_platform.common import expert_reduce_to_owner
 
     expert_reduce_interval = deferred_expert_reduce.interval_from_env()
+    reduce_to_owner = expert_reduce_to_owner.enabled_from_env()
     init_kwargs = {"mpu": mpu} if mpu is not None else {}
     if built is not None:
         engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=ds_config, **init_kwargs)
@@ -313,6 +315,9 @@ def initialize_training_engine(
         engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
     if expert_reduce_interval is not None:
         deferred_expert_reduce.install(engine.optimizer, expert_reduce_interval)
+    # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
+    if reduce_to_owner:
+        expert_reduce_to_owner.install(engine.optimizer)
     return engine, built, choice
 
 
