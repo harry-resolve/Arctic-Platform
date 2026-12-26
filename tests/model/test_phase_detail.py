@@ -14,6 +14,7 @@
 # limitations under the License.
 """The phase timers' detail line, on the same tiny GLM-5.3 call as test_phase_timer.py."""
 
+import contextlib
 import json
 import logging
 import sys
@@ -177,7 +178,7 @@ def test_a_long_line_loses_its_shortest_spans_and_is_marked_incomplete(caplog, d
                 clock[0] += index + 1
     phase_timer.end_call()
     line = _lines(caplog)[0]
-    assert len(json.dumps(line, separators=(",", ":"))) <= phase_detail.MAX_LINE
+    assert len(_messages(caplog)[1]) <= phase_detail.MAX_LINE
     assert line["incomplete"] == 400 - (len(line["bwd"]) - 2) > 0
     assert "a_part_399" in line["bwd"] and "a_part_0" not in line["bwd"]
 
@@ -429,3 +430,116 @@ def test_cuda_events_time_the_device_and_not_the_host(caplog, detail_on):
         phase_timer.end_call()
     count, device, host = _lines(caplog)[-1]["bwd"]["moe"]
     assert count == 1 and device > host > 0
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record):
+        if record.getMessage().startswith(DETAIL):
+            raise OSError("disk full")
+
+
+def test_a_log_handler_that_raises_and_a_failed_construction_end_no_step(monkeypatch, caplog, detail_on):
+    engine, plain, handler = _Engine(), _call(_Engine()), _RaisingHandler()
+    caplog.clear()
+    phase_timer.logger.addHandler(handler)
+    try:
+        assert _same(plain, _call(engine))
+    finally:
+        phase_timer.logger.removeHandler(handler)
+    monkeypatch.setattr(phase_timer, "CallDetail", lambda names: 1 / 0)
+    _call(engine)
+    assert len(_lines(caplog, PROFILE)) == 2 and not phase_timer.DETAIL_ON
+    assert "phase detail: none for this call after its own ZeroDivisionError" in _messages(caplog)
+
+
+def test_a_synchronized_phase_does_not_own_the_work_queued_before_it(monkeypatch, caplog, detail_on, clock):
+    span = phase_timer._TIMER.span
+
+    @contextlib.contextmanager
+    def synchronizing(key, sync=False):
+        clock[0] += 5  # what the timer's synchronization at the phase's start waits for
+        with span(key):
+            yield
+
+    monkeypatch.setattr(phase_timer._TIMER, "span", synchronizing)
+    phase_timer.begin_call()
+    with phase_timer.phase("bwd"), phase_timer.phase("moe"):
+        clock[0] += 1
+    phase_timer.end_call()
+    line = _lines(caplog)[0]["bwd"]
+    assert line["moe"] == [1, 1, 1] and line["total"] == [6, 6] and line["unnamed"] == [5, 5]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_hook_during_the_last_synchronization_records_nothing(monkeypatch, caplog, detail_on, fails):
+    phase_timer.begin_call()
+    with phase_timer.phase("bwd"):
+        pass
+    detail = phase_timer._DETAIL
+    parts = phase_timer.backward_parts()
+
+    def late(_detail):
+        parts._hook("mlp_grad", None)
+        assert parts.span is None and detail.open == {}
+        if fails:
+            raise RuntimeError("device lost")
+        return log_call(_detail)
+
+    log_call = phase_timer._log_call
+    monkeypatch.setattr(phase_timer, "_log_call", late)
+    if fails:
+        with pytest.raises(RuntimeError, match="device lost"):
+            phase_timer.end_call()
+    else:
+        phase_timer.end_call()
+        assert "outside" not in _lines(caplog)[0] and _lines(caplog)[0]["incomplete"] == 0
+    assert detail.closed and (detail.open, detail.done, detail.base) == ({}, [], None)
+
+
+def test_a_one_token_row_span_ends_before_rows_of_other_ranks(monkeypatch, caplog, detail_on, clock):
+    indexer = _Engine().module.model.language_model.layers[1].self_attn.indexer
+    hidden, residual = torch.randn(1, 4, indexer.wk.in_features), torch.randn(1, 4, indexer.wq_b.in_features)
+    monkeypatch.setattr(cp, "_gather_sequence_no_grad", lambda x, *a, **k: torch.cat([x, x], 1))
+
+    class Boundary(int):  # converting a boundary that the span must not cover takes a second
+        def __int__(self):
+            clock[0] += int.__gt__(self, 5)
+            return int.__add__(self, 0)
+
+    boundaries = [Boundary(v) for v in (0, 3, 4, 5, 6, 7, 8)]
+    phase_timer.begin_call()
+    with phase_timer.phase("fwd"):
+        rows = [(s, e) for s, e in zip(boundaries[:-1], boundaries[1:], strict=True)]
+        assert len(rows) == 6
+        cp._select_sparse_indices(
+            indexer, hidden, residual, torch.ones(1, 4, dtype=torch.bool), boundaries, cp_group=object(), cp_rank=0
+        )
+    phase_timer.end_call()
+    line = _lines(caplog)[0]
+    assert line["fwd"]["indexer_row1"] == [1, 0, 0] and line["incomplete"] == 0
+
+
+def test_a_cut_name_counts_its_spans_and_not_their_rows(caplog, detail_on, clock):
+    phase_timer.begin_call()
+    with phase_timer.phase("bwd"):
+        phase_timer.open_detail("a_run_of_rows").close(32)
+        for index in range(400):
+            with phase_timer.phase(f"a_part_{index}"):
+                clock[0] += index + 1
+    phase_timer.end_call()
+    line = _lines(caplog)[0]
+    assert "a_run_of_rows" not in line["bwd"] and line["incomplete"] == 401 - (len(line["bwd"]) - 2)
+    assert line["bwd"]["unnamed"] == [0, 0]
+
+
+def test_a_renamed_phase_at_the_top_is_a_phase(monkeypatch, caplog, detail_on, clock):
+    monkeypatch.setattr(phase_detail, "MAX_SPANS", 0)
+
+    @phase_timer.timed("moe_dispatch", "dispatch_submit")
+    def submit():
+        clock[0] += 2
+
+    phase_timer.begin_call()
+    submit()
+    phase_timer.end_call()
+    assert _lines(caplog)[0]["moe_dispatch"] == dict(total=[2, 2], unnamed=[2, 2])

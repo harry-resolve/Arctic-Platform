@@ -15,8 +15,8 @@
 """Named parts of one timed model call (``ARCTIC_PHASE_PROFILE_DETAIL=1``, see ``phase_timer``).
 
 The line's fields: ``call`` and ``rank`` as on the profile line; per top-level phase ``{<span>: [count, device seconds,
-host seconds]}`` with ``total`` and ``unnamed`` as ``[device, host]`` seconds; ``incomplete``, the spans the line lacks
-(over a limit, or never closed), which make ``unnamed`` too large; and ``autotuned``, the configurations Triton's
+host seconds]}`` with ``total`` and ``unnamed`` as ``[device, host]`` seconds; ``incomplete``, the spans the line lacks:
+never recorded (over :data:`MAX_SPANS`) or never closed, which make ``unnamed`` too large, or cut to fit the line; and ``autotuned``, the configurations Triton's
 autotuners chose during the call, absent without Triton. Spans nest, so do not add them up. ``unnamed`` is the phase's
 time inside no span but ``block``, which only holds the others.
 
@@ -35,8 +35,9 @@ import torch
 
 # Spans one call may open, each two CUDA events. A top-level phase is always admitted, and an open span always closes.
 MAX_SPANS = 16384
-# Characters of the logged line.
+# Characters of the logged line, its prefix included.
 MAX_LINE = 8000
+PREFIX = "phase detail: "
 
 
 class Span:
@@ -79,7 +80,8 @@ class BackwardParts:
 
 
 class CallDetail:
-    """One model call's spans. Every operation goes through :meth:`run`."""
+    """One model call's spans. Training code reaches them only through :meth:`run`, :meth:`seal`, :meth:`log` and
+    :meth:`close`, none of which raises."""
 
     def __init__(self, names: list[str]):
         self.names = names  # the open phases, outermost first
@@ -100,6 +102,26 @@ class CallDetail:
             self.close()
             return None
 
+    def seal(self) -> None:
+        """Nothing is recorded from here on; what was recorded can still be logged."""
+        with self.lock:
+            self.closed = True
+
+    def log(self, logger, call: int, rank: int) -> None:
+        """Logs the line of a sealed call, or a warning that it is lost. The caller has synchronized the device."""
+        try:
+            if self.failed is None:
+                try:
+                    text = self._report(call, rank)
+                except Exception as error:
+                    self.failed = type(error).__name__
+                else:
+                    logger.info("%s%s", PREFIX, text)
+                    return
+            logger.warning("%sdropped for call %d after its own %s", PREFIX, call, self.failed)
+        except Exception:  # a log handler that raises must not end the training step
+            pass
+
     def close(self) -> None:
         """Nothing is recorded, or kept, from here on."""
         with self.lock:
@@ -110,8 +132,7 @@ class CallDetail:
         self.tuned = tuned_configs()
         self.base = _stamp()
 
-    def _open(self, name: str) -> Span | None:
-        top = len(self.names) == 1 and self.names[0] == name
+    def _open(self, name: str, top: bool = False) -> Span | None:
         if self.opened >= MAX_SPANS and not top:
             self.refused += 1
             return None
@@ -123,7 +144,7 @@ class CallDetail:
         self.done.append((*self.open.pop(key), _stamp(), count))
 
     def _report(self, call: int, rank: int) -> str:
-        """The line. The caller has synchronized the device."""
+        """The line."""
 
         def at(stamp) -> tuple[float, float]:
             host = stamp[0] - self.base[0]
@@ -155,16 +176,18 @@ class CallDetail:
 
     @staticmethod
     def _bounded(line: dict, spans: dict) -> str:
-        """``line`` as JSON of at most :data:`MAX_LINE` characters: the shortest spans go first."""
+        """``line`` as JSON that fits :data:`MAX_LINE`: the names with the shortest spans go first. ``unnamed`` keeps
+        counting their time as named."""
         for top in spans:
             line[top] = {name: [round(value, 4) for value in some] for name, some in line[top].items()}
         shortest = sorted((max(line[top][name][1:]), top, name) for top, names in spans.items() for name in names)
         for _, top, name in [*shortest, (None, None, None)]:
             text = json.dumps(line, separators=(",", ":"))
-            if len(text) <= MAX_LINE:
+            if len(PREFIX) + len(text) <= MAX_LINE:
                 return text
             if name is not None:
-                line["incomplete"] += line[top].pop(name)[0]
+                line["incomplete"] += len(spans[top][name])
+                del line[top][name]
         raise ValueError("the line's fixed fields pass its limit")
 
 

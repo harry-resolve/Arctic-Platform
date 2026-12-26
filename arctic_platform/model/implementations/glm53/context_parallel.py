@@ -265,21 +265,20 @@ def _select_sparse_indices(
         end = int(end_tensor)
         local_start = max(start, query_offset)
         local_end = min(end, query_offset + local_length)
+        if row_span is not None and (local_start >= local_end or end - start > 1):
+            row_span.close(row_count)
+            row_span, row_count = None, 0
         if local_start >= local_end:
             continue
+        if phase_timer.DETAIL_ON and end - start == 1:
+            # Padding tokens are one-token rows, all on the last sequence-parallel ranks: consecutive ones are one span.
+            row_span = phase_timer.open_detail("indexer_row1") if row_count == 0 else row_span
+            row_count += 1
 
         segment_states = packed_states[:, start:end]
         valid_keys = segment_states[..., -1].bool()
         segment_length = end - start
         segment_queries = slice(local_start - query_offset, local_end - query_offset)
-        if phase_timer.DETAIL_ON:
-            # Padding tokens are one-token rows, all on the last sequence-parallel ranks: consecutive ones are one span.
-            if segment_length == 1:
-                row_span = phase_timer.open_detail("indexer_row1") if row_count == 0 else row_span
-                row_count += 1
-            elif row_span is not None:
-                row_span.close(row_count)
-                row_span, row_count = None, 0
         if (
             batch_size == 1
             and hidden_states.is_cuda

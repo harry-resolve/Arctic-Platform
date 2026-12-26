@@ -136,16 +136,21 @@ def _begin_detail(overlaps: bool) -> None:
     if overlaps:
         logger.warning("phase detail: none for a call that began before the last one ended")
         return
-    detail = CallDetail(_CALL["open"])
+    try:
+        detail = CallDetail(_CALL["open"])
+    except Exception as error:
+        logger.warning("phase detail: none for this call after its own %s", type(error).__name__)
+        return
     detail.run(detail._start)
     _DETAIL, DETAIL_ON = detail, True
 
 
-def open_detail(name: str) -> Span | None:
-    """Starts the part ``name`` of the open phase. Call it only while :data:`DETAIL_ON`, and ``close()`` the result
-    unless it is ``None``. A part that an exception leaves open is counted as missing."""
+def open_detail(name: str, top: bool = False) -> Span | None:
+    """Starts the part ``name`` of the open phase, or with ``top`` that phase itself. Call it only while
+    :data:`DETAIL_ON`, and ``close()`` the result unless it is ``None``. A part that an exception leaves open is
+    counted as missing."""
     detail = _DETAIL
-    return None if detail is None else detail.run(detail._open, name)
+    return None if detail is None else detail.run(detail._open, name, top)
 
 
 def backward_parts() -> BackwardParts | None:
@@ -182,9 +187,9 @@ def _phase(name: str, part: str | None = None):
     names.append(name)
     span = None
     try:
-        if DETAIL_ON:
-            span = open_detail(part or name)
         with _TIMER.span(name if len(names) == 1 else f"{names[0]}.{name}", _CALL["sync"]):
+            if DETAIL_ON:  # after the timer's own synchronization: work queued before the phase is not the phase's
+                span = open_detail(part or name, top=len(names) == 1)
             yield
     finally:
         names.pop()
@@ -231,6 +236,8 @@ def aborts_call(fn):
 def _close() -> CallDetail | None:
     global _DETAIL, _ON, DETAIL_ON
     detail, _DETAIL, _ON, DETAIL_ON = _DETAIL, None, False, False
+    if detail is not None:
+        detail.seal()
     _CALL["merge"] = False
     if _CALL["reduce"] is not None:
         optimizer, own = _CALL["reduce"]
@@ -249,6 +256,14 @@ def end_call() -> None:
     if not _ON:
         return
     detail = _close()
+    try:
+        _log_call(detail)
+    finally:
+        if detail is not None:
+            detail.close()
+
+
+def _log_call(detail: CallDetail | None) -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     _CALL["end"] = time.perf_counter()
@@ -268,9 +283,4 @@ def end_call() -> None:
     line = {k: round(v, 3) if isinstance(v, float) else v for k, v in line.items()}
     logger.info("phase profile: %s", json.dumps({**line, **nested}, separators=(",", ":")))
     if detail is not None:
-        text = detail.run(detail._report, line["call"], line["rank"])
-        detail.close()
-        if text is None:
-            logger.warning("phase detail: dropped for call %d after its own %s", line["call"], detail.failed)
-        else:
-            logger.info("phase detail: %s", text)
+        detail.log(logger, line["call"], line["rank"])
