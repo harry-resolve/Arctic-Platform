@@ -301,6 +301,9 @@ def initialize_training_engine(
         )
     import deepspeed
 
+    from arctic_platform.common import expert_reduce_to_owner
+
+    reduce_to_owner = expert_reduce_to_owner.enabled_from_env()
     init_kwargs = {"mpu": mpu} if mpu is not None else {}
     if built is not None:
         engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=ds_config, **init_kwargs)
@@ -308,6 +311,8 @@ def initialize_training_engine(
         if ds_config.get("optimizer") is not None:
             init_kwargs["model_parameters"] = model.parameters()
         engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
+    if reduce_to_owner:
+        expert_reduce_to_owner.install(engine.optimizer)
     return engine, built, choice
 
 
