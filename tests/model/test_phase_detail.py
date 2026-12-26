@@ -444,12 +444,16 @@ def test_a_log_handler_that_raises_and_a_failed_construction_end_no_step(monkeyp
     phase_timer.logger.addHandler(handler)
     try:
         assert _same(plain, _call(engine))
+        phase_timer.begin_call()
+        phase_timer.begin_call()  # inside the open one: a warning
+        phase_timer.end_call()
+        monkeypatch.setattr(phase_timer, "CallDetail", lambda names: 1 / 0)
+        assert _same(plain, _call(engine))  # a warning too
     finally:
         phase_timer.logger.removeHandler(handler)
-    monkeypatch.setattr(phase_timer, "CallDetail", lambda names: 1 / 0)
+    assert not phase_timer.DETAIL_ON and phase_timer._CALL["open"] == []
     _call(engine)
-    assert len(_lines(caplog, PROFILE)) == 2 and not phase_timer.DETAIL_ON
-    assert "phase detail: none for this call after its own ZeroDivisionError" in _messages(caplog)
+    assert _messages(caplog)[-2:][0] == "phase detail: none for this call after its own ZeroDivisionError"
 
 
 def test_a_synchronized_phase_does_not_own_the_work_queued_before_it(monkeypatch, caplog, detail_on, clock):

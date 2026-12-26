@@ -133,13 +133,16 @@ def begin_call(engine=None) -> None:
 
 def _begin_detail(overlaps: bool) -> None:
     global _DETAIL, DETAIL_ON
-    if overlaps:
-        logger.warning("phase detail: none for a call that began before the last one ended")
-        return
     try:
-        detail = CallDetail(_CALL["open"])
-    except Exception as error:
-        logger.warning("phase detail: none for this call after its own %s", type(error).__name__)
+        if overlaps:
+            logger.warning("phase detail: none for a call that began before the last one ended")
+            return
+        try:
+            detail = CallDetail(_CALL["open"])
+        except Exception as error:
+            logger.warning("phase detail: none for this call after its own %s", type(error).__name__)
+            return
+    except Exception:  # a log handler that raises must not end the training step
         return
     detail.run(detail._start)
     _DETAIL, DETAIL_ON = detail, True
