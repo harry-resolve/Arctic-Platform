@@ -32,11 +32,18 @@ import time
 
 import torch
 
+from arctic_platform.debug.phase_detail import BackwardParts
+from arctic_platform.debug.phase_detail import CallDetail
+from arctic_platform.debug.phase_detail import Span
+
 # "1": rank 0 times every model call and logs one "phase profile" line for it ("all": every rank logs its own).
 PROFILE_ENV = "ARCTIC_PHASE_PROFILE"
 # "1" (debug, with PROFILE_ENV): synchronize the device around every timed phase, so each phase owns its collectives'
 # waits; slows the call.
 PROFILE_SYNC_ENV = "ARCTIC_PHASE_PROFILE_SYNC"
+# "1" (debug, with PROFILE_ENV): each call also logs a "phase detail" line: device and host seconds of the phases'
+# parts, and what no part names (phase_detail.py). It adds no device synchronization.
+PROFILE_DETAIL_ENV = "ARCTIC_PHASE_PROFILE_DETAIL"
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +92,9 @@ _TIMER = PhaseTimer()
 _NO_PHASE = contextlib.nullcontext()
 # True from begin_call to end_call on a rank that logs: the one check an unprofiled call pays per phase.
 _ON = False
+# True while the open call has a detail line: the one check each part's site makes.
+DETAIL_ON = False
+_DETAIL: CallDetail | None = None
 # The open call: its index, the names of its open phases (outermost first), the host times it began and the previous
 # one ended, the forwards merged into it, their (tokens, row boundaries), and the optimizer whose reduce it times.
 _CALL: dict = dict(
@@ -102,10 +112,13 @@ def begin_call(engine=None) -> None:
     if _ON and _CALL["merge"]:
         _CALL["calls"] += 1
         return
+    overlaps = _ON or len(_CALL["open"]) > 0
     end_call()
     mode = os.environ.get(PROFILE_ENV)
     if mode != "all" and (mode != "1" or _rank() != 0):
         return
+    if os.environ.get(PROFILE_DETAIL_ENV) == "1":
+        _begin_detail(overlaps)
     _ON = True
     now = time.perf_counter()
     idle = None if _CALL["end"] is None else now - _CALL["end"]
@@ -116,6 +129,30 @@ def begin_call(engine=None) -> None:
     if optimizer is not None and hasattr(optimizer, "reduce_ipg_grads"):
         _CALL["reduce"] = optimizer, vars(optimizer).get("reduce_ipg_grads")
         optimizer.reduce_ipg_grads = timed("zero_reduce")(optimizer.reduce_ipg_grads)
+
+
+def _begin_detail(overlaps: bool) -> None:
+    global _DETAIL, DETAIL_ON
+    if overlaps:
+        logger.warning("phase detail: none for a call that began before the last one ended")
+        return
+    detail = CallDetail(_CALL["open"])
+    detail.run(detail._start)
+    _DETAIL, DETAIL_ON = detail, True
+
+
+def open_detail(name: str) -> Span | None:
+    """Starts the part ``name`` of the open phase. Call it only while :data:`DETAIL_ON`, and ``close()`` the result
+    unless it is ``None``. A part that an exception leaves open is counted as missing."""
+    detail = _DETAIL
+    return None if detail is None else detail.run(detail._open, name)
+
+
+def backward_parts() -> BackwardParts | None:
+    """Times parts of the backward between tensors of the forward that runs now; ``None`` in a checkpoint's recompute,
+    whose graph never runs backward. Call it only while :data:`DETAIL_ON`."""
+    detail = _DETAIL
+    return None if detail is None or _CALL["open"][:1] == ["bwd"] else BackwardParts(detail)
 
 
 def merge_calls(merge: bool) -> None:
@@ -140,25 +177,30 @@ def phase(name: str):
 
 
 @contextlib.contextmanager
-def _phase(name: str):
+def _phase(name: str, part: str | None = None):
     names = _CALL["open"]
     names.append(name)
+    span = None
     try:
+        if DETAIL_ON:
+            span = open_detail(part or name)
         with _TIMER.span(name if len(names) == 1 else f"{names[0]}.{name}", _CALL["sync"]):
             yield
     finally:
         names.pop()
+        if span is not None:
+            span.close()
 
 
-def timed(name: str):
-    """:func:`phase` as a decorator."""
+def timed(name: str, part: str | None = None):
+    """:func:`phase` as a decorator. ``part``: its name on the detail line, if another."""
 
     def decorate(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             if not _ON:
                 return fn(*args, **kwargs)
-            with _phase(name):
+            with _phase(name, part):
                 return fn(*args, **kwargs)
 
         return wrapper
@@ -175,7 +217,9 @@ def aborts_call(fn):
             return fn(*args, **kwargs)
         except BaseException:
             if _ON:
-                _close()
+                detail = _close()
+                if detail is not None:
+                    detail.close()
                 _TIMER.spans.clear()
                 _TIMER.host.clear()
                 _CALL["end"] = None
@@ -184,9 +228,9 @@ def aborts_call(fn):
     return wrapper
 
 
-def _close() -> None:
-    global _ON
-    _ON = False
+def _close() -> CallDetail | None:
+    global _DETAIL, _ON, DETAIL_ON
+    detail, _DETAIL, _ON, DETAIL_ON = _DETAIL, None, False, False
     _CALL["merge"] = False
     if _CALL["reduce"] is not None:
         optimizer, own = _CALL["reduce"]
@@ -195,6 +239,7 @@ def _close() -> None:
             del optimizer.reduce_ipg_grads
         else:
             optimizer.reduce_ipg_grads = own
+    return detail
 
 
 def end_call() -> None:
@@ -203,7 +248,7 @@ def end_call() -> None:
     it merged (``calls``), their packed ``tokens`` and ``rows`` in total and the longest row (``max_row``)."""
     if not _ON:
         return
-    _close()
+    detail = _close()
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     _CALL["end"] = time.perf_counter()
@@ -222,3 +267,10 @@ def end_call() -> None:
             line[f"{top}_s"] = seconds
     line = {k: round(v, 3) if isinstance(v, float) else v for k, v in line.items()}
     logger.info("phase profile: %s", json.dumps({**line, **nested}, separators=(",", ":")))
+    if detail is not None:
+        text = detail.run(detail._report, line["call"], line["rank"])
+        detail.close()
+        if text is None:
+            logger.warning("phase detail: dropped for call %d after its own %s", line["call"], detail.failed)
+        else:
+            logger.info("phase detail: %s", text)

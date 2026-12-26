@@ -232,6 +232,7 @@ def _select_sparse_indices(
     fp8: bool = False,
 ) -> torch.Tensor:
     batch_size, local_length = hidden_states.shape[:2]
+    row_span, row_count = None, 0
     hidden_shape = (batch_size, local_length, -1, indexer.head_dim)
     query = indexer.wq_b(q_resid).view(hidden_shape)
     key = indexer.k_norm(indexer.wk(hidden_states)).view(hidden_shape).squeeze(2)
@@ -271,6 +272,14 @@ def _select_sparse_indices(
         valid_keys = segment_states[..., -1].bool()
         segment_length = end - start
         segment_queries = slice(local_start - query_offset, local_end - query_offset)
+        if phase_timer.DETAIL_ON:
+            # Padding tokens are one-token rows, all on the last sequence-parallel ranks: consecutive ones are one span.
+            if segment_length == 1:
+                row_span = phase_timer.open_detail("indexer_row1") if row_count == 0 else row_span
+                row_count += 1
+            elif row_span is not None:
+                row_span.close(row_count)
+                row_span, row_count = None, 0
         if (
             batch_size == 1
             and hidden_states.is_cuda
@@ -359,6 +368,8 @@ def _select_sparse_indices(
             segment_topk = torch.where(segment_topk >= 0, segment_topk + start, segment_topk)
             segment_topk.masked_fill_(~attention_mask[:, query_slice, None], -1)
             topk_indices[:, query_slice] = segment_topk.to(torch.int32)
+    if row_span is not None:
+        row_span.close(row_count)
     return topk_indices
 
 
@@ -864,6 +875,7 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
     if fp32:
         # Share each fp32 cast so autograd sums both normalization terms before rounding the gradient.
         query, key = (x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (query.float(), key.float()))
+    span = phase_timer.open_detail("kda_kernel") if phase_timer.DETAIL_ON else None
     output, _ = chunk_kda(
         query,
         key,
@@ -873,6 +885,11 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
         use_qk_l2norm_in_kernel=not fp32,
         cu_seqlens=cu_seqlens,
     )
+    if span is not None:
+        span.close()
+        if (parts := phase_timer.backward_parts()) is not None:
+            parts.cross(output, "kda_kernel_grad")
+            parts.cross(query, None)
     return output.to(value.dtype)
 
 

@@ -218,7 +218,7 @@ class _UcclEPReplayedCombine(torch.autograd.Function):
         raise RuntimeError("a replayed UCCL-EP combine is only part of a recompute and has no backward")
 
 
-@phase_timer.timed("moe_combine")
+@phase_timer.timed("moe_combine", "combine_consume")
 @torch.compiler.disable()
 def sync_combine() -> None:
     for pending_event in _pending_combine_events:
@@ -318,7 +318,7 @@ class _PendingDispatchState:
     score_before_experts: bool
 
 
-@phase_timer.timed("moe_dispatch")
+@phase_timer.timed("moe_dispatch", "dispatch_submit")
 def dispatch_tokens_async(
     hidden_states: torch.Tensor,
     selected_experts_indices: torch.Tensor,
@@ -361,7 +361,7 @@ def dispatch_tokens_async(
     )
 
 
-@phase_timer.timed("moe_dispatch")
+@phase_timer.timed("moe_dispatch", "dispatch_consume")
 def finalize_dispatch_tokens(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, _DispatchState]:
@@ -391,7 +391,7 @@ def finalize_dispatch_tokens(
     return hidden_states, num_tokens_per_expert, state
 
 
-@phase_timer.timed("moe_dispatch")
+@phase_timer.timed("moe_dispatch", "dispatch_consume")
 def finalize_dispatch_rows(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -401,7 +401,7 @@ def finalize_dispatch_rows(
     return pending_state.hidden_states, pending_state.dispatched_indices, pending_state.dispatched_scores
 
 
-@phase_timer.timed("moe_combine")
+@phase_timer.timed("moe_combine", "combine_submit")
 def combine_rows(
     hidden_states: torch.Tensor, pending_state: _PendingDispatchState, replay: CombineReplay | None = None
 ) -> torch.Tensor:
@@ -414,7 +414,7 @@ def combine_rows(
     )
 
 
-@phase_timer.timed("moe_combine")
+@phase_timer.timed("moe_combine", "combine_submit")
 def combine_tokens(
     hidden_states: torch.Tensor, state: _DispatchState, replay: CombineReplay | None = None
 ) -> torch.Tensor:
