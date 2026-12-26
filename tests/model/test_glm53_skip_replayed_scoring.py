@@ -45,8 +45,11 @@ class _OnCuda(torch.Tensor):
 
 
 def _relu_scores(q, k, k_scales, w, ks, ke, width):
-    """The fused scorer's contract in torch."""
-    scores = (torch.einsum("hmd,nd->mhn", q.float(), k[:width].float()).relu() * w[..., None]).sum(1)
+    """The fused scorer's contract in torch: one query at a time, because a CPU matmul may round a query differently
+    with the number of queries and threads, and the subset check compares bits."""
+    keys = k[:width].float()
+    products = torch.cat([torch.einsum("hmd,nd->mhn", query, keys) for query in q.float().split(1, dim=1)])
+    scores = (products.relu() * w[..., None]).sum(1)
     columns = torch.arange(width)
     return (scores * k_scales[:width]).masked_fill((columns < ks[:, None]) | (columns >= ke[:, None]), float("-inf"))
 
