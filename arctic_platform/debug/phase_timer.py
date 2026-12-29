@@ -106,9 +106,11 @@ _CALL: dict = dict(
 )
 
 
-# The collector's runs per bucket ("gc", "gc_idle") and generation, and the host time the running one started.
+# The collector's runs per bucket ("gc", "gc_idle") and generation, the host time the running one started, and whether
+# a call is open from its start to its end timestamp (which is later than _ON's reset).
 _GC: dict[str, dict[str, list]] = {}
 _GC_START = [0.0]
+_GC_IN_CALL = [False]
 
 
 def _gc_callback(when: str, info: dict) -> None:
@@ -116,7 +118,7 @@ def _gc_callback(when: str, info: dict) -> None:
         _GC_START[0] = time.perf_counter()
         return
     seconds = time.perf_counter() - _GC_START[0]
-    runs = _GC.setdefault("gc" if _ON else "gc_idle", {}).setdefault(str(info["generation"]), [0, 0.0, 0.0])
+    runs = _GC.setdefault("gc" if _GC_IN_CALL[0] else "gc_idle", {}).setdefault(str(info["generation"]), [0, 0.0, 0.0])
     runs[0], runs[1], runs[2] = runs[0] + 1, runs[1] + seconds, max(runs[2], seconds)
 
 
@@ -139,7 +141,7 @@ def begin_call(engine=None) -> None:
         _begin_detail(overlaps)
     if os.environ.get(PROFILE_GC_ENV) == "1" and _gc_callback not in gc.callbacks:
         gc.callbacks.append(_gc_callback)
-    _ON = True
+    _ON = _GC_IN_CALL[0] = True
     now = time.perf_counter()
     idle = None if _CALL["end"] is None else now - _CALL["end"]
     sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
@@ -250,6 +252,7 @@ def aborts_call(fn):
                     detail.close()
                 _TIMER.spans.clear()
                 _TIMER.host.clear()
+                _GC_IN_CALL[0] = False
                 _GC.clear()
                 _CALL["end"] = None
             raise
@@ -289,9 +292,12 @@ def end_call() -> None:
 
 
 def _log_call(detail: CallDetail | None) -> None:
+    global _GC
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     _CALL["end"] = time.perf_counter()
+    # Detached here: a collection while the line is built counts towards the next call and cannot resize these.
+    _GC_IN_CALL[0], collected, _GC = False, _GC, {}
     line = dict(call=_CALL["index"], rank=_rank(), sync=int(_CALL["sync"]), calls=_CALL["calls"])
     if len(_CALL["shapes"]) > 0:
         rows = torch.cat([cu_seqlens.diff() for _, cu_seqlens in _CALL["shapes"]])
@@ -306,8 +312,7 @@ def _log_call(detail: CallDetail | None) -> None:
         else:
             line[f"{top}_s"] = seconds
     line = {k: round(v, 3) if isinstance(v, float) else v for k, v in line.items()}
-    runs = {key: {g: [n, round(s, 4), round(m, 4)] for g, (n, s, m) in by_gen.items()} for key, by_gen in _GC.items()}
-    _GC.clear()
+    runs = {key: {g: [n, round(s, 4), round(m, 4)] for g, (n, s, m) in v.items()} for key, v in collected.items()}
     logger.info("phase profile: %s", json.dumps({**line, **nested, **runs}, separators=(",", ":")))
     if detail is not None:
         detail.log(logger, line["call"], line["rank"])

@@ -18,7 +18,8 @@
 CPython starts a full collection when enough objects have outlived the younger generations, which in a long request
 happens inside a model call on every rank at about the same call, and the collection's host time delays that call.
 With :data:`ENV` set, the start-up heap is frozen out of the collector's scans, automatic full collections stop, and
-the worker runs one after each request instead. Younger generations are collected as before.
+the worker runs one after each request instead. Younger generations are collected as before. Frozen start-up objects
+are never collected, so a cycle among them that later becomes unreachable keeps its memory until the process exits.
 """
 
 from __future__ import annotations

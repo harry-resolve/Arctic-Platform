@@ -777,8 +777,9 @@ class DeepSpeedWorker:
             logits = self.engine(**kwargs).logits
         log_probs = torch.log_softmax(logits, dim=-1)
         shifted_ids = kwargs["input_ids"][:, 1:]
-        token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1)
-        return token_log_probs.cpu()
+        token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1).cpu()
+        gc_policy.after_request()
+        return token_log_probs
 
     def max_param_bytes(self) -> int:
         max_bytes = 0

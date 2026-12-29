@@ -19,9 +19,11 @@ methods: full collections leave the model calls and run between requests, and th
 import gc
 import json
 import logging
+import types
 import weakref
 
 import pytest
+import torch
 
 from arctic_platform.common import gc_policy
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
@@ -101,6 +103,7 @@ def test_off_leaves_the_collector_as_configured(monkeypatch, value):
     gc_policy.after_startup()
     assert gc.get_threshold() == threshold and gc.get_freeze_count() == frozen
     assert _full_collections(gc_policy.after_request) == 0
+    gc.collect()  # the long-lived count that gates the next full collection is the one this records
     assert _full_collections(lambda: _allocate()) > 0  # the default collector runs full collections itself
 
 
@@ -132,6 +135,7 @@ def test_the_lines_show_where_the_full_collections_ran(monkeypatch, caplog, poli
     monkeypatch.setenv(phase_timer.PROFILE_GC_ENV, "1")
     monkeypatch.setenv(gc_policy.ENV, policy)
     gc_policy.after_startup()
+    gc.collect()
     worker = _worker()
     for _ in range(3):
         worker.forward_backward({})
@@ -146,6 +150,62 @@ def test_the_lines_show_where_the_full_collections_ran(monkeypatch, caplog, poli
         assert in_calls == 0 and between == [1, 1]
     else:
         assert in_calls > 0
+
+
+def test_a_collection_while_the_line_is_built_counts_towards_the_next_call(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=phase_timer.__name__)
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    monkeypatch.setenv(phase_timer.PROFILE_GC_ENV, "1")
+
+    def rounding(value, digits=None):
+        if digits == 4:  # only the collector counts round to 4 digits: collect while the line reads them
+            gc.collect(0)
+        return round(value, digits)
+
+    phase_timer.begin_call()
+    gc.collect(0)
+    phase_timer._GC.pop("gc_idle", None)
+    monkeypatch.setattr(phase_timer, "round", rounding, raising=False)
+    phase_timer.end_call()
+    monkeypatch.undo()
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    phase_timer.begin_call()
+    phase_timer.end_call()
+    first, second = _lines(caplog)
+    assert first["gc"]["0"][0] >= 1 and "gc_idle" not in first and second["gc_idle"]["0"][0] >= 1
+
+
+@pytest.mark.parametrize("request_method", ["forward_backward", "forward_no_grad", "compute_log_probs"])
+def test_every_request_runs_one_full_collection_after_it(monkeypatch, request_method):
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    gc_policy.after_startup()
+    worker = _worker()
+    worker.engine = lambda **kwargs: types.SimpleNamespace(logits=torch.randn(1, kwargs["input_ids"].shape[1], 8))
+    worker._device = "cpu"
+    batch = dict(batch=dict(input_ids=torch.randint(0, 8, (1, 5))), meta={}, processing={})
+    assert _full_collections(lambda: getattr(worker, request_method)(batch)) == 1
+
+
+def test_a_collection_during_the_calls_closing_synchronization_counts_towards_that_call(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=phase_timer.__name__)
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    monkeypatch.setenv(phase_timer.PROFILE_GC_ENV, "1")
+
+    class Event:
+        def record(self):
+            pass
+
+        def elapsed_time(self, end):
+            return 0.0
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Event", lambda enable_timing: Event())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: gc.collect(1))  # the host waits inside the call's time
+    for _ in range(2):
+        phase_timer.begin_call()
+        phase_timer.end_call()
+    first, second = _lines(caplog)
+    assert first["gc"]["1"][0] == 1 and "1" not in second.get("gc_idle", {})
 
 
 def test_without_the_switch_the_line_has_no_collector_counts(monkeypatch, caplog):
