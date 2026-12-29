@@ -407,6 +407,7 @@ class DeferredExpertReduce:
             if owner == me:
                 for piece, index in zip(pieces, picked, strict=True):
                     chunk.outputs[index].add_(piece)
+            del exchanged, pieces  # freed before the next owner's tensor is allocated
         for index, total in enumerate(chunk.sums):
             if total is None:
                 continue
@@ -419,7 +420,9 @@ class DeferredExpertReduce:
 
     def step(self, closure=None):
         pending = len(self._bucketed_params())  # of a backward that raised before it reduced them
-        if self.calls > 0 or self.bucketed > 0 or self.position > 0 or pending > 0:
+        # Budget mode with no chunk deferred has sent every expert gradient to its owner: nothing waits for a flush.
+        deferring = self.budget is None or any(chunk.deferred for chunk in self.chunks)
+        if (self.calls > 0 and deferring) or self.bucketed > 0 or self.position > 0 or pending > 0:
             raise self._error(
                 f"step() with expert gradients of {self.calls} whole model calls, {self.position} chunks of an "
                 f"unfinished one and {pending} parameters still in a gradient bucket not exchanged across copies: "

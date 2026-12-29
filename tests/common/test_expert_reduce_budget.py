@@ -51,9 +51,9 @@ _GIB = 1 << 30
 _ALL, _SOME, _NONE = 1.0, 1000 / _GIB, 1 / _GIB
 
 
-def _scenario(budget, kind="dyadic", requests=(3, 2), boundary=True, others=None):
+def _scenario(budget, kind="dyadic", requests=(3, 2), boundary=True, others=None, checkpoint=False):
     env = {} if budget is None else {_ENV: repr(budget)}
-    return dict(env=env | (others or {}), kind=kind, requests=requests, boundary=boundary, checkpoint=False,
+    return dict(env=env | (others or {}), kind=kind, requests=requests, boundary=boundary, checkpoint=checkpoint,
                 overlap=False, shard=False)  # fmt: skip
 
 
@@ -65,6 +65,9 @@ _SCENARIOS = dict(
     wire_some=_scenario(_SOME, kind="wire", requests=(3,)),
     small_some=_scenario(_SOME, kind="small", requests=(3,)),
     pending_some=_scenario(_SOME, requests=(3,), boundary=False),
+    pending_none=_scenario(_NONE, requests=(3,), boundary=False),
+    checkpoint_off=_scenario(None, kind="net", checkpoint=True),
+    checkpoint_some=_scenario(_SOME, kind="net", checkpoint=True),
     bad_zero=_scenario(None, requests=(), others={_ENV: "0"}),
     bad_text=_scenario(None, requests=(), others={_ENV: "abc"}),
     with_interval=_scenario(_SOME, requests=(), others={"ARCTIC_EXPERT_REDUCE_INTERVAL": "request"}),
@@ -355,9 +358,24 @@ def test_the_deferred_sums_and_the_flush_keep_terms_bf16_cannot_hold(ranks):
             torch_assert_equal(grad, expected.to(grad.dtype))
 
 
-def test_step_with_deferred_calls_not_exchanged_raises(ranks):
+def test_step_with_deferred_calls_not_exchanged_raises_and_without_any_deferred_does_not(ranks):
     for rank in ranks:
         assert "not exchanged across copies" in (rank["pending_some"]["step_error"] or "")
+        assert rank["pending_none"]["step_error"] is None
+
+
+def test_reentrant_activation_checkpointing(ranks):
+    # Gradients through the checkpointed blocks: dense bit-identical, experts equal up to one call's reduce order.
+    for rank in ranks:
+        off, on = rank["checkpoint_off"], rank["checkpoint_some"]
+        assert off["error"] is None and on["error"] is None
+        assert any(on["deferred"]) and not all(on["deferred"])
+        for a, b in zip(off["steps"], on["steps"]):
+            for name in a["grads"]:
+                if ".experts." in name:
+                    assert torch.allclose(b["grads"][name], a["grads"][name], rtol=1e-5, atol=1e-7), name
+                else:
+                    torch_assert_equal(b["grads"][name], a["grads"][name])
 
 
 def test_refusals(ranks):
