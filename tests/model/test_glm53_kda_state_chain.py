@@ -371,11 +371,16 @@ def _compare(length, rows, *, fp32_kda=False, bias=False, checkpointed=False, se
     for name, value in weights.items():
         dist.all_reduce(value)
         worst[name] = float((value - whole[2][name]).norm() / whole[2][name].norm())
+    steps = {}  # between bf16 neighbours, per element of the convolution's gradients
+    for name in weights.keys() & {"conv1d.weight", "conv1d.bias"}:
+        chained, default = (t.bfloat16().view(torch.int16).int() for t in (weights[name], whole[2][name]))
+        steps[name] = (chained - default).abs().flatten().tolist()
     return dict(
         output=torch.equal(output, whole[0][:, part]),
         gradient=torch.equal(input_gradient, whole[1][:, part]),
         finite=bool(output.isfinite().all() and input_gradient.any()),
         weights=worst,
+        steps=steps,
         order=order,
         chained=runs,
         posted=posted,
@@ -583,6 +588,15 @@ def test_weight_gradients_differ_by_rounding_only(ranks):
         for case, result in results.items():
             if case[0] != "mutant" and case not in ("two forwards", "wiring"):
                 assert max(result["weights"].values()) < 2**-7, (case, result["weights"])
+
+
+def test_convolution_gradients_are_summed_in_fp32_and_rounded_once(ranks):
+    """Another FP32 order moves a sum across a bf16 rounding boundary rarely, and then by one step. Rounding each GPU's
+    own sum first moves most elements, and small ones by many steps."""
+    steps = torch.tensor([s for case in LAYOUTS for s in ranks[0][case, False]["steps"]["conv1d.weight"]])
+    bias = torch.tensor(ranks[0]["bias"]["steps"]["conv1d.bias"])
+    for elements in (steps, bias):
+        assert elements.max() <= 1 and (elements > 0).float().mean() < 0.02
 
 
 def test_weights_get_their_gradients_in_the_same_order_for_every_layout(ranks):

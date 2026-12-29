@@ -26,8 +26,8 @@ its FP32 state ``[1, heads, K, V]`` to the next GPU, and the backward hands the 
 * A checkpoint recompute reuses the state its forward received, so it does not repeat the chain.
 * Every GPU builds the same autograd nodes for every row layout.
 
-Not bit-identical to the default: ``conv1d``'s weight and bias gradients. Each GPU sums its own tokens and rounds to the
-parameter's dtype, as for every other dense weight; by default one GPU sums a head's whole line.
+Not bit-identical to the default: ``conv1d``'s weight and bias gradients, whose FP32 sums over the line's tokens add in
+another order. Both paths round that sum to the parameter's dtype once.
 """
 
 from __future__ import annotations
@@ -395,6 +395,25 @@ def _convolve(x, weight, bias, activation, row_of_token):
     return causal_conv1d_fn(x, weight=weight, bias=bias, activation=activation, seq_idx=row_of_token).transpose(1, 2)
 
 
+class _SumOverSlices(torch.autograd.Function):
+    """A convolution parameter in FP32, whose gradient is summed over the line in FP32 before it is rounded.
+
+    Each GPU's own sum rounded to bf16 would lose the small gradients that remain when the GPUs' sums cancel. The first
+    GPU returns the whole gradient and the others zeros, because the optimizer adds the GPUs' gradients.
+    """
+
+    @staticmethod
+    def forward(ctx, parameter, line: Slice):
+        ctx.line, ctx.dtype = line, parameter.dtype
+        return parameter.to(torch.float32, copy=True)
+
+    @staticmethod
+    def backward(ctx, gradient):
+        gradient = gradient.contiguous().clone()
+        dist.all_reduce(gradient, group=ctx.line.group)
+        return (gradient if ctx.line.rank == 0 else torch.zeros_like(gradient)).to(ctx.dtype), None
+
+
 def _swap_edges(line: Slice, x: torch.Tensor, *, forward: bool) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """The next GPU's first 3 tokens of ``x`` ``[batch, tokens, channels]`` and, with ``forward``, the previous GPU's
     last 3. One batch: neighbours that each send first and then receive would wait for each other under NCCL."""
@@ -471,7 +490,8 @@ def chained_kda(self, hidden_states: torch.Tensor, line: Slice) -> torch.Tensor:
     projected = [project(hidden_states) for project in (self.q_proj, self.k_proj, self.v_proj)]
     decay, beta = self.forget_gate(hidden_states), _kda_beta(self, hidden_states)
     mixed = torch.cat(projected, dim=-1)
-    weight, bias = self.conv1d.weight.squeeze(1), self.conv1d.bias
+    weight = _SumOverSlices.apply(self.conv1d.weight.squeeze(1), line)
+    bias = None if self.conv1d.bias is None else _SumOverSlices.apply(self.conv1d.bias, line)
     edge: dict[str, torch.Tensor] = {}
     extended = _AddHalo.apply(mixed, weight, bias, self.activation, line, edge)
     mixed = _DropHalo.apply(_convolve(extended, weight, bias, self.activation, line.convolution), line, edge)
