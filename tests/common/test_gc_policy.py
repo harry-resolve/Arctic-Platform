@@ -106,9 +106,9 @@ def test_off_leaves_the_collector_as_configured(monkeypatch, value):
 
 def test_on_moves_full_collections_out_of_requests_and_frees_cycles_between_them(monkeypatch):
     monkeypatch.setenv(gc_policy.ENV, "1")
-    young, middle, _ = gc.get_threshold()
+    (young, middle, _), frozen = gc.get_threshold(), gc.get_freeze_count()
     gc_policy.after_startup()
-    assert gc.get_freeze_count() > 0 and gc.get_threshold() == (young, middle, gc_policy._FULL_THRESHOLD)
+    assert gc.get_freeze_count() > frozen and gc.get_threshold() == (young, middle, gc_policy._FULL_THRESHOLD)
     cycle = _Cycle()
     dead = weakref.ref(cycle)
     del cycle
