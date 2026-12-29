@@ -31,7 +31,7 @@ from arctic_platform.model.implementations.glm53 import context_parallel as cp
 from arctic_platform.testing_utils import require_torch_gpu
 from arctic_platform.testing_utils import set_seed
 
-HEADS, DIM, KPOOL, SELECT_K = 2, 16, 4, 4
+HEADS, DIM, KPOOL, SELECT_K = 2, 32, 4, 4  # Triton's FP8 dot needs DIM >= 32
 
 require_flashinfer = pytest.mark.skipif(
     cp.fp8_indexer._flashinfer_top_k is None, reason="needs FlashInfer: without it the switch scores no subset"
@@ -562,6 +562,7 @@ def test_the_switch_adds_no_cuda_synchronization(monkeypatch):
                 _run(monkeypatch, replay, switch=switch, chunk=8, device="cuda")
             finally:
                 torch.cuda.set_sync_debug_mode("default")
-        return sum("synchronizing" in str(warning.message) for warning in caught)
+        # The full phrase: torch's one-time notice that this mode is a prototype also says "synchronizing".
+        return sum("called a synchronizing CUDA operation" in str(warning.message) for warning in caught)
 
-    assert count("1") <= count(None)
+    assert 0 < count("1") <= count(None)
