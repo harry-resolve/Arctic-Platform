@@ -35,7 +35,7 @@ from arctic_platform.model.implementations.glm53 import context_parallel as cp
 from arctic_platform.model.implementations.glm53 import kda_state_chain as chain
 from arctic_platform.model.implementations.gpu.core_replay import CoreReplay
 
-WORLD, HEADS, DIM, HIDDEN = 4, 2, 8, 16
+WORLD, HEADS, DIM, HIDDEN = 4, 4, 8, 16
 LN2 = 0.6931471805599453
 # slice length, then row lengths; tokens left over are one-token padding rows
 LAYOUTS = {
@@ -49,6 +49,12 @@ LAYOUTS = {
     "rows shorter than the convolution around an edge": (100, (98, 1, 1, 1, 299)),
     "padding over two slices": (100, (170,)),
 }
+
+
+def _gate(x):
+    """Stands in for sigmoid. CPU sigmoid and silu round an array's last elements differently from the others, so a
+    slice's values would differ from the line's; plain arithmetic does not."""
+    return 0.5 + 0.5 * x / (1 + x.abs())
 
 
 def _chunks(boundaries):
@@ -253,7 +259,7 @@ def _causal_conv1d_fn(x, weight, bias, activation, seq_idx):
         out = out + moved * weight[None, :, -1 - back, None].float()
     if bias is not None:
         out = out + bias[None, :, None].float()
-    return torch.nn.functional.silu(out).to(x.dtype)
+    return (out * _gate(out)).to(x.dtype)
 
 
 class _Sliced(torch.nn.Module):
@@ -285,10 +291,10 @@ class _Attention(torch.nn.Module):
         self._kda_state_replay = CoreReplay()
 
     def forget_gate(self, hidden_states):
-        return -0.05 * torch.sigmoid(self.f_proj(hidden_states).float()).unflatten(-1, (HEADS, DIM))
+        return -0.05 * _gate(self.f_proj(hidden_states).float()).unflatten(-1, (HEADS, DIM))
 
     def o_norm(self, output, gate):
-        return output * torch.sigmoid(gate)
+        return output * _gate(gate)
 
 
 def _boundaries(length, rows):
@@ -393,6 +399,54 @@ def _two_forwards():
     return results
 
 
+class _Backbone(torch.nn.Module):
+    """One linear-attention layer behind the hook that gives layers their rows; the sparse layer is never called."""
+
+    def __init__(self):
+        super().__init__()
+        linear, sparse = torch.nn.Module(), torch.nn.Module()
+        linear.self_attn, linear.block_type = _Attention(False, False), "linear_attention"
+        sparse.self_attn, sparse.block_type = torch.nn.Module(), "indexed_attention"
+        self.layers = torch.nn.ModuleList([linear, sparse])
+
+    def forward(self, input_ids=None, position_ids=None, *, inputs_embeds, cu_seq_lens_q):
+        return self.layers[0].self_attn(inputs_embeds)
+
+
+def _installed(switch, length):
+    """``apply_context_parallelism`` under the switch: its forward's output, and whether the layer chained."""
+    torch.manual_seed(4)
+    model = _Backbone()
+    hidden = torch.randn(1, WORLD * length, HIDDEN, dtype=torch.bfloat16)
+    part = slice(dist.get_rank() * length, (dist.get_rank() + 1) * length)
+    rows = torch.tensor([0, length + 9, WORLD * length], dtype=torch.int32)
+    with (
+        mock.patch.dict("os.environ", {chain.STATE_CHAIN_ENV: switch}),
+        mock.patch.object(chain, "chained_kda", wraps=chain.chained_kda) as chained,
+        mock.patch.object(cp, "_pack_and_exchange_head_tensors", side_effect=NotImplementedError),
+    ):
+        cp.apply_context_parallelism(SimpleNamespace(model=model, config=SimpleNamespace()), WORLD, dist.group.WORLD)
+        try:
+            output = model(inputs_embeds=hidden[:, part], cu_seq_lens_q=rows).detach()
+        except NotImplementedError:  # gloo has no all-to-all: reaching the default's exchange is enough
+            output = None
+    return output, chained.call_count, hidden, rows, model
+
+
+def _wiring():
+    output, calls, hidden, rows, model = _installed("1", 100)
+    attention = model.layers[0].self_attn
+    for module in attention.children():
+        module.cut = 100
+    whole = cp._local_linear_attention_forward(attention, hidden)
+    rank = dist.get_rank()
+    return dict(
+        on=calls == 1 and torch.equal(output, whole[:, rank * 100 : (rank + 1) * 100]),
+        off=_installed("0", 100)[:2] == (None, 0),
+        short=_installed("1", 63)[:2] == (None, 0),
+    )
+
+
 def _mutants():
     """Each breaks one thing the exactness rests on."""
     receive, plan, add_halo = chain._Messages.receive, chain.plan_slice, chain._AddHalo.backward
@@ -436,7 +490,8 @@ def _worker(rank, store, results):
     fla.ops, ops.kda = ops, kda
     modules = {"fla": fla, "fla.ops": ops, "fla.ops.kda": kda, "causal_conv1d": conv}
     out = {}
-    with mock.patch.dict(sys.modules, modules), mock.patch.object(chain, "_kernels", lambda: _Stages):
+    sigmoid, stages = mock.patch.object(torch, "sigmoid", _gate), mock.patch.object(chain, "_kernels", lambda: _Stages)
+    with mock.patch.dict(sys.modules, modules), sigmoid, stages:
         for name, (length, rows) in LAYOUTS.items():
             for checkpointed in (False, True):
                 out[name, checkpointed] = _compare(length, rows, checkpointed=checkpointed)
@@ -450,6 +505,7 @@ def _worker(rank, store, results):
                 rows.append(int(torch.randint(1, most + 1, (1,), generator=generator)))
             out["random", seed] = _compare(length, rows, seed=seed)
         out["two forwards"] = _two_forwards()
+        out["wiring"] = _wiring()
         for name, mutant in _mutants().items():
             with mutant:
                 out["mutant", name] = _compare(100, (400,))
@@ -488,10 +544,14 @@ def test_a_recompute_uses_its_own_forwards_rows(ranks):
     assert all(results["two forwards"] == [True, True] for results in ranks)
 
 
+def test_the_switch_selects_the_chain_and_short_slices_the_default(ranks):
+    assert all(results["wiring"] == dict(on=True, off=True, short=True) for results in ranks)
+
+
 def test_both_ends_of_a_pair_post_their_transfers_in_the_same_order(ranks):
     """NCCL runs a pair's transfers in posting order, so ends that both send first would wait for each other."""
     opposite, seen = {"send": "receive", "receive": "send"}, 0
-    for case in ranks[0].keys() - {"two forwards"}:
+    for case in ranks[0].keys() - {"two forwards", "wiring"}:
         for rank in range(WORLD - 1):
             ours = [(kind, size) for kind, peer, size in ranks[rank][case]["posted"] if peer == rank + 1]
             theirs = [(opposite[kind], size) for kind, peer, size in ranks[rank + 1][case]["posted"] if peer == rank]
@@ -503,7 +563,7 @@ def test_both_ends_of_a_pair_post_their_transfers_in_the_same_order(ranks):
 def test_weight_gradients_differ_by_rounding_only(ranks):
     for results in ranks:
         for case, result in results.items():
-            if case[0] != "mutant" and case != "two forwards":
+            if case[0] != "mutant" and case not in ("two forwards", "wiring"):
                 assert max(result["weights"].values()) < 2**-7, (case, result["weights"])
 
 
