@@ -35,6 +35,8 @@ from typing import Any
 
 import torch
 
+from arctic_platform.common import fp32_gradient_average
+
 # Unset, "" or "1": off, nothing is installed. "request": exchange at the last call of a request. An integer k >= 2:
 # exchange every k calls and at the last call of a request.
 INTERVAL_ENV = "ARCTIC_EXPERT_REDUCE_INTERVAL"
@@ -228,11 +230,11 @@ class DeferredExpertReduce:
         # replaced all-reduce read the bucket, after its producers' events and before the bucket is reused.
         for index, (buf, output) in enumerate(zip(small_bucket, output_bucket, strict=True)):
             if output is not None:
-                output.add_(buf.to(torch.float32))  # cast first, as the per-call path does before its reduce
+                output.add_(fp32_gradient_average.to_fp32(self.optimizer, buf))  # as the per-call path converts
                 continue
             if chunk.sums[index] is None:
                 chunk.sums[index] = torch.zeros(buf.numel(), dtype=torch.float32, device=buf.device)
-            chunk.sums[index].add_(buf.to(torch.float32))
+            chunk.sums[index].add_(fp32_gradient_average.to_fp32(self.optimizer, buf))
 
     @staticmethod
     def _owners(bucket_ranks) -> tuple[int, ...]:
