@@ -21,7 +21,10 @@ whenever the divisor is not a power of two. This switch skips that division and 
 inside ``allreduce_bucket``, where every reduction route of the reduce-scatter path converts (directly through
 ``allreduce_and_copy_with_multiple_ranks`` and through ``allreduce_no_retain``): bucketed gradients and gradients too
 large for the bucket alike. Code that converts a staged gradient itself during the reduction (the deferred expert
-exchange) divides with :func:`to_fp32`. With a power-of-two divisor the result is bit-identical to the switch off.
+exchange) divides with :func:`to_fp32`. The averaging reduces are communicated in FP32 whatever the configured
+communication dtype. With FP32 communication and a power-of-two divisor the result is bit-identical to the switch off,
+except for terms the bf16 division would have pushed below bf16's normal range, which keep more bits. Muon groups still
+receive their averaged gradient in the parameter dtype: DeepSpeed copies their reduce result back to the staging slice.
 """
 
 from __future__ import annotations
@@ -73,13 +76,16 @@ def install(optimizer: Any) -> None:
         raise refuse(
             f"a ZeRO stage 2 optimizer with reduce_scatter (the path that divides in place); got {optimizer!r}"
         )
+    # Without contiguous gradients ZeRO-2 averages in its fallback reduce, which never calls average_tensor.
+    if not optimizer.contiguous_gradients:
+        raise refuse("zero_optimization contiguous_gradients=True")
+    if not optimizer.gradient_average or optimizer.dtype == torch.float32:
+        logger.info("%s=1, but this optimizer does not divide gradients below FP32: nothing to change", ENV)
+        return
     for name, expected in _SIGNATURES.items():
         found = tuple(inspect.signature(getattr(optimizer, name)).parameters)
         if found != expected:
             raise refuse(f"DeepSpeed's {type(optimizer).__name__}.{name}{expected}; this DeepSpeed has {found}")
-    if not optimizer.gradient_average:
-        logger.info("%s=1, but this optimizer sums gradients without averaging: nothing to divide", ENV)
-        return
     divisor = dist.get_world_size(group=optimizer.dp_process_group) / float(optimizer.sequence_parallel_size)
     average_tensor, allreduce_bucket = optimizer.average_tensor, optimizer.allreduce_bucket
 

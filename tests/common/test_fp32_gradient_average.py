@@ -248,7 +248,7 @@ def _worst(result: dict) -> float:
         for name, grad in step["grads"].items():
             reference, magnitude = step["reference"][name]
             error = (grad.double() - reference).abs() / magnitude.clamp(min=2.0**-10)
-            worst = max(worst, float(error.max()))
+            worst = max(worst, float(error.nan_to_num(nan=float("inf")).max()))
     return worst
 
 
@@ -297,7 +297,16 @@ def test_refusals(worlds):
 
     for rank in worlds[4]:
         assert "must be unset, 0 or 1" in rank["bad_value"]["error"]
-    # Without reduce-scatter, ZeRO-2 averages after its own FP32 all-reduce, which skipping the in-place division
-    # would leave undivided. (DeepSpeed refuses that layout with experts, so it is not reachable through the engine.)
+    # Without reduce-scatter or contiguous gradients, ZeRO-2 averages on paths that skipping the in-place division
+    # would leave undivided. (DeepSpeed refuses both with experts, so they are not reachable through the engine.)
     with pytest.raises(ValueError, match="reduce_scatter"):
         fp32_gradient_average.install(SimpleNamespace(partition_gradients=True, reduce_scatter=False))
+    with pytest.raises(ValueError, match="contiguous_gradients"):
+        fp32_gradient_average.install(
+            SimpleNamespace(partition_gradients=True, reduce_scatter=True, contiguous_gradients=False)
+        )
+    # FP32 weights stage FP32 gradients, so DeepSpeed's own division is already FP32: nothing is wrapped.
+    fields = dict(partition_gradients=True, reduce_scatter=True, contiguous_gradients=True, gradient_average=True)
+    fp32 = SimpleNamespace(**fields, dtype=torch.float32)
+    fp32_gradient_average.install(fp32)
+    assert vars(fp32) == dict(fields, dtype=torch.float32)
