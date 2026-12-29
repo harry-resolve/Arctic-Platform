@@ -57,12 +57,17 @@ def _gate(x):
     return 0.5 + 0.5 * x / (1 + x.abs())
 
 
-def _chunks(boundaries):
-    rows = boundaries.tolist()
+def _chunks(cu_seqlens, chunk_indices=None, **_):
+    """``(row, start, stop)`` of the chunks the caller names, or of every chunk."""
+    rows = cu_seqlens.tolist()
+    if chunk_indices is None:
+        return [
+            (row, a, min(a + 64, rows[row + 1]))
+            for row in range(len(rows) - 1)
+            for a in range(*rows[row : row + 2], 64)
+        ]
     return [
-        (row, start, min(start + 64, stop))
-        for row, (begin, stop) in enumerate(zip(rows, rows[1:]))
-        for start in range(begin, stop, 64)
+        (row, rows[row] + 64 * i, min(rows[row] + 64 * i + 64, rows[row + 1])) for row, i in chunk_indices.tolist()
     ]
 
 
@@ -86,13 +91,9 @@ class _Stages:
         return dy * rstd - (dy * y).sum(-1, keepdim=True) * y * rstd
 
     @staticmethod
-    def prepare_chunk_indices(boundaries, chunk_size):
-        return torch.tensor(_chunks(boundaries))
-
-    @staticmethod
-    def chunk_local_cumsum(g, scale=1.0, reverse=False, *, cu_seqlens, **_):
+    def chunk_local_cumsum(g, scale=1.0, reverse=False, **where):
         out = torch.empty_like(g, dtype=torch.float32)
-        for _row, a, b in _chunks(cu_seqlens):
+        for _row, a, b in _chunks(**where):
             piece = g[:, a:b].float() * scale
             out[:, a:b] = piece.flip(1).cumsum(1).flip(1) if reverse else piece.cumsum(1)
         return out
@@ -109,19 +110,19 @@ class _Stages:
         return torch.linalg.solve_triangular(lower, eye, upper=False, unitriangular=True)
 
     @classmethod
-    def chunk_kda_fwd_intra(cls, q, k, v, gk, beta, scale, *, cu_seqlens, **_):
+    def chunk_kda_fwd_intra(cls, q, k, v, gk, beta, scale, **where):
         a_qk, a_kk = (k.new_zeros(*k.shape[:3], 64) for _ in range(2))
-        for _row, a, b in _chunks(cu_seqlens):
+        for _row, a, b in _chunks(**where):
             qc, kc, gc, bc = (_heads_first(t, a, b) for t in (q, k, gk, beta))
             a_qk[0, a:b, :, : b - a] = (cls._pairs(qc, kc, gc).tril() * scale).transpose(0, 1).to(k.dtype)
             a_kk[0, a:b, :, : b - a] = cls._inverse(kc, gc, bc).transpose(0, 1).to(k.dtype)
-        w, u, _qg, kg = cls.recompute_w_u_fwd(k=k, v=v, beta=beta, A=a_kk, gk=gk, cu_seqlens=cu_seqlens)
+        w, u, _qg, kg = cls.recompute_w_u_fwd(k=k, v=v, beta=beta, A=a_kk, gk=gk, **where)
         return w, u, None, kg, a_qk, a_kk
 
     @staticmethod
-    def recompute_w_u_fwd(k, v, beta, A, gk, q=None, *, cu_seqlens, **_):
+    def recompute_w_u_fwd(k, v, beta, A, gk, q=None, **where):
         w, u, kg, qg = torch.empty_like(k), torch.empty_like(v), torch.empty_like(k), torch.empty_like(k)
-        for _row, a, b in _chunks(cu_seqlens):
+        for _row, a, b in _chunks(**where):
             kc, vc, gc, bc, inverse = (_heads_first(t, a, b) for t in (k, v, gk, beta, A[..., : b - a]))
             w[0, a:b] = (inverse @ (kc * torch.exp2(gc) * bc[..., None])).transpose(0, 1).to(k.dtype)
             u[0, a:b] = (inverse @ (vc * bc[..., None])).transpose(0, 1).to(k.dtype)
@@ -131,8 +132,8 @@ class _Stages:
         return w, u, qg if q is not None else None, kg
 
     @staticmethod
-    def chunk_gated_delta_rule_fwd_h(k, w, u, gk, initial_state, output_final_state, cu_seqlens, **_):
-        chunks, v_new = _chunks(cu_seqlens), torch.empty_like(u)
+    def chunk_gated_delta_rule_fwd_h(k, w, u, gk, initial_state, output_final_state, cu_seqlens, **where):
+        chunks, v_new = _chunks(cu_seqlens, **where), torch.empty_like(u)
         h = k.new_empty(1, len(chunks), k.shape[2], k.shape[3], u.shape[3])
         states = torch.zeros(len(cu_seqlens) - 1, *h.shape[2:])
         if initial_state is not None:
@@ -146,25 +147,25 @@ class _Stages:
         return h, v_new, states if output_final_state else None
 
     @staticmethod
-    def chunk_gla_fwd_o_gk(q, v, g, A, h, scale, *, cu_seqlens, **_):
+    def chunk_gla_fwd_o_gk(q, v, g, A, h, scale, **where):
         o = torch.empty_like(v)
-        for index, (_row, a, b) in enumerate(_chunks(cu_seqlens)):
+        for index, (_row, a, b) in enumerate(_chunks(**where)):
             qc, vc, gc, pairs = (_heads_first(t, a, b) for t in (q, v, g, A[..., : b - a]))
             o[0, a:b] = (scale * (qc * torch.exp2(gc)) @ h[0, index].float() + pairs @ vc).transpose(0, 1).to(o.dtype)
         return o
 
     @staticmethod
-    def chunk_kda_bwd_dAv(q, k, v, do, A, scale, *, cu_seqlens, **_):
+    def chunk_kda_bwd_dAv(q, k, v, do, A, scale, **where):
         d_pairs, dv = torch.zeros(*k.shape[:3], 64), torch.empty_like(do)
-        for _row, a, b in _chunks(cu_seqlens):
+        for _row, a, b in _chunks(**where):
             vc, dc, pairs = (_heads_first(t, a, b) for t in (v, do, A[..., : b - a]))
             d_pairs[0, a:b, :, : b - a] = (scale * dc @ vc.mT).transpose(0, 1)
             dv[0, a:b] = (pairs.mT @ dc).transpose(0, 1).to(do.dtype)
         return d_pairs, dv
 
     @staticmethod
-    def chunk_gated_delta_rule_bwd_dhu(q, k, w, gk, h0, dht, do, dv, scale, cu_seqlens, **_):
-        chunks, dv_new = _chunks(cu_seqlens), torch.empty_like(dv)
+    def chunk_gated_delta_rule_bwd_dhu(q, k, w, gk, h0, dht, do, dv, scale, cu_seqlens, **where):
+        chunks, dv_new = _chunks(cu_seqlens, **where), torch.empty_like(dv)
         dh = k.new_empty(1, len(chunks), k.shape[2], k.shape[3], dv.shape[3])
         states = torch.zeros(len(cu_seqlens) - 1, *dh.shape[2:])
         if dht is not None:
@@ -178,9 +179,9 @@ class _Stages:
         return dh, states if h0 is not None else None, dv_new
 
     @classmethod
-    def chunk_kda_bwd_wy_dqkg_fused(cls, q, k, v, v_new, g, beta, A, h, do, dh, dv, scale, *, cu_seqlens, **_):
+    def chunk_kda_bwd_wy_dqkg_fused(cls, q, k, v, v_new, g, beta, A, h, do, dh, dv, scale, **where):
         out = [torch.zeros_like(t, dtype=torch.float32) for t in (q, k, v, beta, g, A)]
-        for index, (_row, a, b) in enumerate(_chunks(cu_seqlens)):
+        for index, (_row, a, b) in enumerate(_chunks(**where)):
             leaves = [_heads_first(t, a, b).requires_grad_() for t in (q, k, v, beta, g * LN2, A[..., : b - a])]
             hc, dhc = h[0, index].float(), dh[0, index].float()
             vc, dc, dvc = (_heads_first(t, a, b) for t in (v_new, do, dv))
@@ -198,9 +199,9 @@ class _Stages:
         return tuple(out)
 
     @classmethod
-    def chunk_kda_bwd_intra(cls, q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, *, cu_seqlens, **_):
+    def chunk_kda_bwd_intra(cls, q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, **where):
         dq, dk, db, dg = (t.clone() for t in (dq, dk, db, dg))
-        for _row, a, b in _chunks(cu_seqlens):
+        for _row, a, b in _chunks(**where):
             leaves = [_heads_first(t, a, b).requires_grad_() for t in (q, k, beta, g * LN2)]
             with torch.enable_grad():
                 qc, kc, bc, gc = leaves
@@ -250,7 +251,13 @@ def _chunk_kda(q, k, v, g, beta, use_qk_l2norm_in_kernel, cu_seqlens):
 
 
 def _causal_conv1d_fn(x, weight, bias, activation, seq_idx):
-    """Sums an output's, and in the backward an input's, 4 terms in FP32 and rounds once."""
+    """Sums an output's, and in the backward an input's, 4 terms in FP32 and rounds once. Like the CUDA extension, takes
+    packed rows only with adjacent channels, for the input and for the output's gradient."""
+
+    def check_layout(tensor):
+        assert tensor.stride(1) == 1 and tensor.stride(2) % 8 == 0, tensor.stride()
+
+    check_layout(x)
     wide = x.float()
     out = wide * weight[None, :, -1:].float()
     for back in range(1, 4):
@@ -259,7 +266,10 @@ def _causal_conv1d_fn(x, weight, bias, activation, seq_idx):
         out = out + moved * weight[None, :, -1 - back, None].float()
     if bias is not None:
         out = out + bias[None, :, None].float()
-    return (out * _gate(out)).to(x.dtype)
+    out = (out * _gate(out)).to(x.dtype).transpose(1, 2).contiguous().transpose(1, 2)
+    if out.requires_grad:
+        out.register_hook(check_layout)
+    return out
 
 
 class _Sliced(torch.nn.Module):
@@ -450,6 +460,7 @@ def _wiring():
 def _mutants():
     """Each breaks one thing the exactness rests on."""
     receive, plan, add_halo = chain._Messages.receive, chain.plan_slice, chain._AddHalo.backward
+    indices = chain._chunk_indices
 
     def rounded(self, like, offset, device):
         got = receive(self, like, offset, device)
@@ -465,12 +476,16 @@ def _mutants():
         ]
 
     def off_grid(boundaries, length, group):
-        with mock.patch.object(chain, "CHUNK", 32):
+        def on_grid(rows):
+            with mock.patch.object(chain, "CHUNK", 64):
+                return indices(rows)
+
+        with mock.patch.object(chain, "CHUNK", 32), mock.patch.object(chain, "_chunk_indices", on_grid):
             return plan(boundaries, length, group)
 
     def partial(ctx, grad):
         gradients = add_halo(ctx, grad)
-        gradients[0][..., -3:] = grad[..., ctx.line.halo :][..., -3:]
+        gradients[0][:, -3:] = grad[:, -3:]
         return gradients
 
     return {
@@ -504,6 +519,8 @@ def _worker(rank, store, results):
                 most = min(WORLD * length - sum(rows), 220)
                 rows.append(int(torch.randint(1, most + 1, (1,), generator=generator)))
             out["random", seed] = _compare(length, rows, seed=seed)
+        with mock.patch.object(chain, "_PART_CHUNKS", 7):
+            out["many parts"] = _compare(100, (110, 20, 30, 70))
         out["two forwards"] = _two_forwards()
         out["wiring"] = _wiring()
         for name, mutant in _mutants().items():
@@ -528,7 +545,7 @@ def test_chain_gives_the_whole_lines_bits(ranks, layout, checkpointed):
         assert result["output"] and result["gradient"] and result["finite"], f"rank {rank}: {result}"
 
 
-@pytest.mark.parametrize("case", ["fp32", "bias", *(("random", seed) for seed in range(12))])
+@pytest.mark.parametrize("case", ["fp32", "bias", "many parts", *(("random", seed) for seed in range(12))])
 def test_options_and_random_rows_give_the_whole_lines_bits(ranks, case):
     assert all(results[case]["output"] and results[case]["gradient"] for results in ranks)
 
@@ -536,8 +553,9 @@ def test_options_and_random_rows_give_the_whole_lines_bits(ranks, case):
 def test_recompute_does_not_repeat_the_chain(ranks):
     for results in ranks:
         for layout in LAYOUTS:
-            assert results[layout, False]["chained"] == [True, False]  # forward, then the backward's own rerun
-            assert results[layout, True]["chained"] == [True, False, False]
+            parts = results[layout, False]["chained"].count(True)
+            assert results[layout, False]["chained"] == parts * [True] + parts * [False]  # the backward's own rerun
+            assert results[layout, True]["chained"] == parts * [True] + 2 * parts * [False]
 
 
 def test_a_recompute_uses_its_own_forwards_rows(ranks):
@@ -605,6 +623,7 @@ def test_stages_compute_the_recurrence():
 @pytest.mark.parametrize("value, enabled", [(None, False), ("0", False), ("1", True)])
 def test_switch(monkeypatch, value, enabled):
     monkeypatch.delenv(chain.STATE_CHAIN_ENV, raising=False)
+    monkeypatch.setitem(sys.modules, "causal_conv1d", types.ModuleType("causal_conv1d"))
     if value is not None:
         monkeypatch.setenv(chain.STATE_CHAIN_ENV, value)
     assert chain.state_chain_enabled() is enabled
@@ -618,3 +637,23 @@ def test_switch_rejects_other_values(monkeypatch):
 
 def test_slices_shorter_than_a_chunk_use_the_default():
     assert chain.plan_slice(torch.tensor([0, 252]), 63, SimpleNamespace()) is None
+
+
+def test_switch_needs_the_convolution_extension(monkeypatch):
+    monkeypatch.setenv(chain.STATE_CHAIN_ENV, "1")
+    monkeypatch.setitem(sys.modules, "causal_conv1d", None)
+    with pytest.raises(ImportError):
+        chain.state_chain_enabled()
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+def test_a_slice_of_padding_runs_in_bounded_parts(monkeypatch, rank):
+    """16384 one-token rows of 64 heads pass CUDA's 65535 launch limit and would hold 16384 states of all heads."""
+    monkeypatch.setattr(dist, "get_rank", lambda _group: rank)
+    monkeypatch.setattr(dist, "get_world_size", lambda _group: 3)
+    length = 16384
+    boundaries = torch.cat([torch.tensor([0]), torch.arange(length + 5000, 3 * length + 1)])
+    line = chain.plan_slice(boundaries, length, None)
+    assert max(len(part.chunk_indices) for part in line.parts) <= 256
+    assert [part.tokens.start for part in line.parts[1:]] == [part.tokens.stop for part in line.parts[:-1]]
+    assert (line.parts[0].tokens.start, line.parts[-1].tokens.stop) == (0, length - line.lead)

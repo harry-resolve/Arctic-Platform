@@ -40,17 +40,20 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
-from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _fallback_depthwise_causal_convolution
-
 STATE_CHAIN_ENV = "ARCTIC_GLM53_KDA_STATE_CHAIN"
 CHUNK = 64
 _HALO = 3  # previous inputs one output of the width-4 convolution reads
+# The kernels store a state of all heads per chunk, and every padding token is a row with a chunk of its own: a slice of
+# padding would hold 64 times the states of a slice of text, and pass CUDA's 65535 limit on rows * heads.
+_PART_CHUNKS = 256
 
 
 def state_chain_enabled() -> bool:
     value = os.environ.get(STATE_CHAIN_ENV, "0")
     if value not in ("0", "1"):
         raise ValueError(f"{STATE_CHAIN_ENV} must be 0 or 1, got {value!r}")
+    if value == "1":
+        import causal_conv1d  # noqa: F401  the chain has no fallback for it
     return value == "1"
 
 
@@ -69,7 +72,6 @@ def _kernels() -> SimpleNamespace:
     from fla.ops.kda.wy_fast import recompute_w_u_fwd
     from fla.ops.utils import chunk_local_cumsum
     from fla.ops.utils.constant import RCP_LN2
-    from fla.ops.utils.index import prepare_chunk_indices
 
     return SimpleNamespace(
         l2norm_bwd=l2norm_bwd,
@@ -84,19 +86,18 @@ def _kernels() -> SimpleNamespace:
         recompute_w_u_fwd=recompute_w_u_fwd,
         chunk_local_cumsum=chunk_local_cumsum,
         RCP_LN2=RCP_LN2,
-        prepare_chunk_indices=prepare_chunk_indices,
     )
 
 
 @dataclass(frozen=True)
 class _Part:
-    """Consecutive rows one state kernel call runs: ``tokens`` and ``chunks`` of the GPU's range."""
+    """Consecutive rows one state kernel call runs: ``tokens`` of the GPU's range."""
 
     tokens: slice
-    chunks: slice
     boundaries: torch.Tensor
-    enters: bool  # the first row's state comes from the previous GPU
-    leaves: bool  # the last row's state goes to the next GPU
+    chunk_indices: torch.Tensor
+    enters: bool  # its first row's state comes from the previous GPU
+    leaves: bool  # its only row's state goes to the next GPU
 
 
 @dataclass(frozen=True)
@@ -109,9 +110,10 @@ class Slice:
     lead: int
     borrowed: int
     boundaries: torch.Tensor
-    parts: tuple[_Part, ...]  # in token order: the entering row alone when other rows follow it
-    convolution: torch.Tensor  # row boundaries of the slice with its halo
-    edge_convolution: torch.Tensor  # row boundaries of the 9 tokens around the slice's end
+    chunk_indices: torch.Tensor
+    parts: tuple[_Part, ...]  # in token order; the rows that enter and leave the slice are alone in theirs
+    convolution: torch.Tensor  # the row of each token of the slice with its halo
+    edge_convolution: torch.Tensor  # the row of each of the 9 tokens around the slice's end
 
     @property
     def halo(self) -> int:
@@ -120,6 +122,13 @@ class Slice:
     def peer(self, offset: int) -> int | None:
         other = self.rank + offset
         return dist.get_global_rank(self.group, other) if 0 <= other < self.world else None
+
+
+def _chunk_indices(boundaries: torch.Tensor) -> torch.Tensor:
+    """fla's ``prepare_chunk_indices``, on the host: ``(row, chunk within the row)`` of every chunk."""
+    counts = -(-boundaries.diff() // CHUNK)
+    row = torch.repeat_interleave(torch.arange(len(counts)), counts)
+    return torch.stack([row, torch.arange(len(row)) - (counts.cumsum(0) - counts)[row]], 1)
 
 
 def plan_slice(boundaries: torch.Tensor, local_length: int, group) -> Slice | None:
@@ -145,19 +154,33 @@ def plan_slice(boundaries: torch.Tensor, local_length: int, group) -> Slice | No
     first, last = begin + lead, end + borrowed
     local = rows(first, last)
     enters, leaves = bool((starts != first).all()), bool((starts != last).all())
-    chunks = torch.cat([torch.zeros(1, dtype=torch.long), (-(-local.diff() // CHUNK)).cumsum(0)]).tolist()
-
-    def part(a: int, b: int) -> _Part:
-        return _Part(
-            tokens=slice(int(local[a]), int(local[b])),
-            chunks=slice(chunks[a], chunks[b]),
-            boundaries=(local[a : b + 1] - local[a]).to(device, torch.int32),
-            enters=enters and a == 0,
-            leaves=leaves and b == len(local) - 1,
-        )
-
     count = len(local) - 1
-    parts = (part(0, 1), part(1, count)) if enters and count > 1 else (part(0, count),)
+    chunks = torch.cat([torch.zeros(1, dtype=torch.long), (-(-local.diff() // CHUNK)).cumsum(0)])
+
+    def upload(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.to(device, torch.int32)
+
+    def row_of_token(first: int, last: int) -> torch.Tensor:
+        lengths = rows(first, last).diff()
+        return upload(torch.repeat_interleave(torch.arange(len(lengths)), lengths)[None])
+
+    cuts = [0, 1] if enters else [0]
+    middle_end = count - 1 if leaves else count
+    while cuts[-1] < middle_end:
+        full = int(torch.searchsorted(chunks, int(chunks[cuts[-1]]) + _PART_CHUNKS, right=True)) - 1
+        cuts.append(min(max(full, cuts[-1] + 1), middle_end))
+    if cuts[-1] < count:
+        cuts.append(count)
+    parts = tuple(
+        _Part(
+            tokens=slice(int(local[a]), int(local[b])),
+            boundaries=upload(local[a : b + 1] - local[a]),
+            chunk_indices=upload(_chunk_indices(local[a : b + 1] - local[a])),
+            enters=enters and a == 0,
+            leaves=leaves and b == count,
+        )
+        for a, b in zip(cuts, cuts[1:])
+    )
     halo = _HALO if rank else 0
     return Slice(
         group=group,
@@ -165,10 +188,11 @@ def plan_slice(boundaries: torch.Tensor, local_length: int, group) -> Slice | No
         world=world,
         lead=lead,
         borrowed=borrowed,
-        boundaries=local.to(device, torch.int32),
+        boundaries=upload(local),
+        chunk_indices=upload(_chunk_indices(local)),
         parts=parts,
-        convolution=rows(begin - halo, end).to(device, torch.int32),
-        edge_convolution=rows(end - 2 * _HALO, min(end + _HALO, local_length * world)).to(device, torch.int32),
+        convolution=row_of_token(begin - halo, end),
+        edge_convolution=row_of_token(end - 2 * _HALO, min(end + _HALO, local_length * world)),
     )
 
 
@@ -232,61 +256,50 @@ def _from_chunk_grid(line: Slice, tensors: list[torch.Tensor]) -> list[torch.Ten
     return kept
 
 
-def _run_states(line: Slice, k, w, u, gk, entry: torch.Tensor | None, *, chain: bool):
-    """States at every chunk, the values the recurrence reads, and the entering state. ``chain`` receives and sends
-    states; without it ``entry`` is the state an earlier pass received."""
-    messages, done = _Messages(line), {}
-    for index in reversed(range(len(line.parts))):  # rows that start here do not wait for the entering row
-        part = line.parts[index]
-        if part.enters and chain:
-            shape = torch.Size((1, u.shape[2], k.shape[-1], u.shape[-1]))
-            entry = messages.receive([(shape, torch.float32)], -1, k.device)[0]
-        h, v_new, final = _kernels().chunk_gated_delta_rule_fwd_h(
-            k=k[:, part.tokens],
-            w=w[:, part.tokens],
-            u=u[:, part.tokens],
-            gk=gk[:, part.tokens],
-            initial_state=entry if part.enters else None,
-            output_final_state=part.leaves and chain,
-            cu_seqlens=part.boundaries,
-            chunk_size=CHUNK,
-        )
-        if part.leaves and chain:
-            messages.send([final[-1:]], 1)
-        done[index] = (h, v_new)
-    messages.finish()
-    h, v_new = (
-        parts[0] if len(parts) == 1 else torch.cat(parts, 1) for parts in zip(*(done[i] for i in sorted(done)))
+def _run_states(messages: _Messages, part: _Part, k, w, u, gk, entry: torch.Tensor | None, *, chain: bool):
+    """States at the part's chunks, the values the recurrence reads, and the entering state. ``chain`` receives and
+    sends states; without it ``entry`` is the state an earlier pass received."""
+    if part.enters and chain:
+        shape = torch.Size((1, u.shape[2], k.shape[-1], u.shape[-1]))
+        entry = messages.receive([(shape, torch.float32)], -1, k.device)[0]
+    h, v_new, final = _kernels().chunk_gated_delta_rule_fwd_h(
+        k=k[:, part.tokens],
+        w=w[:, part.tokens],
+        u=u[:, part.tokens],
+        gk=gk[:, part.tokens],
+        initial_state=entry if part.enters else None,
+        output_final_state=part.leaves and chain,
+        cu_seqlens=part.boundaries,
+        chunk_size=CHUNK,
+        chunk_indices=part.chunk_indices,
     )
+    if part.leaves and chain:
+        messages.send([final], 1)
     return h, v_new, entry
 
 
-def _run_state_gradients(line: Slice, q, k, w, gk, entry: torch.Tensor | None, do, dv):
-    messages, done = _Messages(line), []
-    for part in line.parts:  # the entering row first: the previous GPU waits for its gradient
-        dht = None
-        if part.leaves:
-            count = len(part.boundaries) - 1
-            dht = k.new_zeros(count, dv.shape[2], k.shape[-1], dv.shape[-1], dtype=torch.float32)
-            dht[-1:] = messages.receive([(dht[-1:].shape, torch.float32)], 1, k.device)[0]
-        dh, dh0, dv_new = _kernels().chunk_gated_delta_rule_bwd_dhu(
-            q=q[:, part.tokens],
-            k=k[:, part.tokens],
-            w=w[:, part.tokens],
-            gk=gk[:, part.tokens],
-            h0=entry if part.enters else None,
-            dht=dht,
-            do=do[:, part.tokens],
-            dv=dv[:, part.tokens],
-            scale=k.shape[-1] ** -0.5,
-            cu_seqlens=part.boundaries,
-            chunk_size=CHUNK,
-        )
-        if part.enters:
-            messages.send([dh0], -1)
-        done.append((dh, dv_new))
-    messages.finish()
-    return (parts[0] if len(parts) == 1 else torch.cat(parts, 1) for parts in zip(*done))
+def _run_state_gradients(messages: _Messages, part: _Part, q, k, w, gk, entry: torch.Tensor | None, do, dv):
+    dht = None
+    if part.leaves:
+        shape = torch.Size((1, dv.shape[2], k.shape[-1], dv.shape[-1]))
+        dht = messages.receive([(shape, torch.float32)], 1, k.device)[0]
+    dh, dh0, dv = _kernels().chunk_gated_delta_rule_bwd_dhu(
+        q=q[:, part.tokens],
+        k=k[:, part.tokens],
+        w=w[:, part.tokens],
+        gk=gk[:, part.tokens],
+        h0=entry if part.enters else None,
+        dht=dht,
+        do=do[:, part.tokens],
+        dv=dv,
+        scale=k.shape[-1] ** -0.5,
+        cu_seqlens=part.boundaries,
+        chunk_size=CHUNK,
+        chunk_indices=part.chunk_indices,
+    )
+    if part.enters:
+        messages.send([dh0], -1)
+    return dh, dv
 
 
 class _ChainedKDA(torch.autograd.Function):
@@ -300,35 +313,70 @@ class _ChainedKDA(torch.autograd.Function):
         q_rstd = k_rstd = None
         if normalize:
             (q, q_rstd), (k, k_rstd) = fla.l2norm_fwd(q), fla.l2norm_fwd(k)
-        where = dict(
-            cu_seqlens=line.boundaries,
-            chunk_size=CHUNK,
-            chunk_indices=fla.prepare_chunk_indices(line.boundaries, CHUNK),
-        )
+        where = dict(cu_seqlens=line.boundaries, chunk_size=CHUNK, chunk_indices=line.chunk_indices)
         gk = fla.chunk_local_cumsum(g=g, scale=fla.RCP_LN2, **where)
         w, u, _qg, kg, a_qk, a_kk = fla.chunk_kda_fwd_intra(q=q, k=k, v=v, gk=gk, beta=beta, scale=scale, **where)
         # ``states`` holds the entering state when an earlier pass received it, and otherwise returns it.
-        h, v_new, entry = _run_states(line, kg, w, u, gk, states[0] if states else None, chain=not states)
+        entry, chain, messages, outputs = states[0] if states else None, not states, _Messages(line), []
+        for part in reversed(line.parts):  # rows that start here do not wait for the entering row
+            h, v_new, entry = _run_states(messages, part, kg, w, u, gk, entry, chain=chain)
+            outputs.append(
+                fla.chunk_gla_fwd_o_gk(
+                    q=q[:, part.tokens],
+                    v=v_new,
+                    g=gk[:, part.tokens],
+                    A=a_qk[:, part.tokens],
+                    h=h,
+                    scale=scale,
+                    cu_seqlens=part.boundaries,
+                    chunk_size=CHUNK,
+                    chunk_indices=part.chunk_indices,
+                )
+            )
+            del h, v_new  # before the next part allocates its own
+        messages.finish()
         states[:] = [entry]
-        o = fla.chunk_gla_fwd_o_gk(q=q, v=v_new, g=gk, A=a_qk, h=h, scale=scale, **where).type_as(q)
-        ctx.save_for_backward(q, q_rstd, k, k_rstd, v, gk, beta, a_qk, a_kk, entry, where["chunk_indices"])
-        return _from_chunk_grid(line, [o])[0]
+        ctx.save_for_backward(q, q_rstd, k, k_rstd, v, gk, beta, a_qk, a_kk, entry)
+        return _from_chunk_grid(line, [torch.cat(outputs[::-1], 1).type_as(q)])[0]
 
     @staticmethod
     def backward(ctx, do):
-        q, q_rstd, k, k_rstd, v, gk, beta, a_qk, a_kk, entry, chunk_indices = ctx.saved_tensors
+        q, q_rstd, k, k_rstd, v, gk, beta, a_qk, a_kk, entry = ctx.saved_tensors
         fla, line, scale = _kernels(), ctx.line, k.shape[-1] ** -0.5
-        where = dict(cu_seqlens=line.boundaries, chunk_size=CHUNK, chunk_indices=chunk_indices)
+        where = dict(cu_seqlens=line.boundaries, chunk_size=CHUNK, chunk_indices=line.chunk_indices)
         do = _to_chunk_grid(line, [do])[0]
         w, u, qg, kg = fla.recompute_w_u_fwd(
-            q=q, k=k, v=v, beta=beta, A=a_kk, gk=gk, cu_seqlens=line.boundaries, chunk_indices=chunk_indices
+            q=q, k=k, v=v, beta=beta, A=a_kk, gk=gk, cu_seqlens=line.boundaries, chunk_indices=line.chunk_indices
         )
-        h, v_new, _entry = _run_states(line, kg, w, u, gk, entry, chain=False)
-        da_qk, dv = fla.chunk_kda_bwd_dAv(q=q, k=k, v=v_new, do=do, A=a_qk, scale=scale, **where)
-        dh, dv = _run_state_gradients(line, qg, kg, w, gk, entry, do, dv)
-        dq, dk, dv, db, dg, da_kk = fla.chunk_kda_bwd_wy_dqkg_fused(
-            q=q, k=k, v=v, v_new=v_new, g=gk, beta=beta, A=a_kk, h=h, do=do, dh=dh, dv=dv, scale=scale, **where
-        )
+        messages, done = _Messages(line), []
+        for part in line.parts:  # the entering row first: the previous GPU waits for its gradient
+            tokens = part.tokens
+            here = dict(cu_seqlens=part.boundaries, chunk_size=CHUNK, chunk_indices=part.chunk_indices, scale=scale)
+            h, v_new, _entry = _run_states(messages, part, kg, w, u, gk, entry, chain=False)
+            da_qk, dv = fla.chunk_kda_bwd_dAv(
+                q=q[:, tokens], k=k[:, tokens], v=v_new, do=do[:, tokens], A=a_qk[:, tokens], **here
+            )
+            dh, dv = _run_state_gradients(messages, part, qg, kg, w, gk, entry, do, dv)
+            gradients = fla.chunk_kda_bwd_wy_dqkg_fused(
+                q=q[:, tokens],
+                k=k[:, tokens],
+                v=v[:, tokens],
+                v_new=v_new,
+                g=gk[:, tokens],
+                beta=beta[:, tokens],
+                A=a_kk[:, tokens],
+                h=h,
+                do=do[:, tokens],
+                dh=dh,
+                dv=dv,
+                **here,
+            )
+            done.append((da_qk, *gradients))
+            del h, v_new, dh  # before the next part allocates its own
+        messages.finish()
+        del w, u, qg, kg
+        da_qk, dq, dk, dv, db, dg, da_kk = (torch.cat(pieces, 1) for pieces in zip(*done))
+        del done
         dq, dk, db, dg = fla.chunk_kda_bwd_intra(
             q=q, k=k, g=gk, beta=beta, dAqk=da_qk, dAkk=da_kk, dq=dq, dk=dk, db=db, dg=dg, **where
         )
@@ -339,28 +387,21 @@ class _ChainedKDA(torch.autograd.Function):
         return (*_from_chunk_grid(line, gradients), None, None, None)
 
 
-def _convolve(x, weight, bias, activation, boundaries):
-    try:
-        from causal_conv1d import causal_conv1d_fn
-    except ImportError as error:
-        from .context_parallel import _report_convolution_fallback
+def _convolve(x, weight, bias, activation, row_of_token):
+    """``x`` and the result are ``[batch, tokens, channels]``: the kernel takes packed rows only in that layout."""
+    from causal_conv1d import causal_conv1d_fn
 
-        _report_convolution_fallback(str(error))
-        return _fallback_depthwise_causal_convolution(
-            x, weight=weight, bias=bias, activation=activation, global_cu_seqlens=boundaries
-        )
-    rows = torch.arange(len(boundaries) - 1, dtype=torch.int32, device=x.device)
-    row_of_token = torch.repeat_interleave(rows, boundaries.diff()).unsqueeze(0)
-    return causal_conv1d_fn(x, weight=weight, bias=bias, activation=activation, seq_idx=row_of_token)
+    x = x.transpose(1, 2)
+    return causal_conv1d_fn(x, weight=weight, bias=bias, activation=activation, seq_idx=row_of_token).transpose(1, 2)
 
 
 def _swap_edges(line: Slice, x: torch.Tensor, *, forward: bool) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """The next GPU's first 3 tokens of ``x`` ``[batch, channels, tokens]`` and, with ``forward``, the previous GPU's
+    """The next GPU's first 3 tokens of ``x`` ``[batch, tokens, channels]`` and, with ``forward``, the previous GPU's
     last 3. One batch: neighbours that each send first and then receive would wait for each other under NCCL."""
     operations, received = [], []
-    for offset, sends, receives in ((-1, x[..., :_HALO], forward), (1, x[..., -_HALO:] if forward else None, True)):
+    for offset, sends, receives in ((-1, x[:, :_HALO], forward), (1, x[:, -_HALO:] if forward else None, True)):
         peer = line.peer(offset)
-        buffer = torch.empty((*x.shape[:2], _HALO), dtype=x.dtype, device=x.device)
+        buffer = torch.empty((x.shape[0], _HALO, x.shape[2]), dtype=x.dtype, device=x.device)
         if peer is not None and sends is not None:
             data = sends.contiguous().view(torch.uint8)
             operations.append(dist.P2POp(dist.isend, data, peer, group=line.group))
@@ -384,23 +425,23 @@ class _AddHalo(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, activation, line: Slice, edge: dict):
         behind, ahead = _swap_edges(line, x, forward=True)
-        around = x[..., -2 * _HALO :].clone() if behind is None else torch.cat([x[..., -2 * _HALO :], behind], -1)
+        around = x[:, -2 * _HALO :].clone() if behind is None else torch.cat([x[:, -2 * _HALO :], behind], 1)
         ctx.save_for_backward(around, weight, bias)
         ctx.activation, ctx.line, ctx.edge = activation, line, edge
-        return x.clone() if ahead is None else torch.cat([ahead, x], -1)
+        return x.clone() if ahead is None else torch.cat([ahead, x], 1)
 
     @staticmethod
     def backward(ctx, grad):
         around, weight, bias = ctx.saved_tensors
         line, output_grad = ctx.line, ctx.edge.pop("gradient")
-        dx = grad[..., line.halo :].clone()
+        dx = grad[:, line.halo :].clone()
         if line.peer(1) is not None:
             with torch.enable_grad():
                 around = around.detach().requires_grad_()
                 bias = None if bias is None else bias.detach()
                 y = _convolve(around, weight.detach(), bias, ctx.activation, line.edge_convolution)
-            cotangent = torch.cat([torch.zeros_like(output_grad[..., :_HALO]), output_grad], -1)
-            dx[..., -_HALO:] = torch.autograd.grad(y, around, cotangent)[0][..., _HALO : 2 * _HALO]
+            cotangent = torch.cat([torch.zeros_like(output_grad[:, :_HALO]), output_grad], 1)
+            dx[:, -_HALO:] = torch.autograd.grad(y, around, cotangent)[0][:, _HALO : 2 * _HALO]
         return dx, None, None, None, None, None
 
 
@@ -408,15 +449,13 @@ class _DropHalo(torch.autograd.Function):
     @staticmethod
     def forward(ctx, y, line: Slice, edge: dict):
         ctx.line, ctx.edge = line, edge
-        return y[..., line.halo :].clone()
+        return y[:, line.halo :].clone()
 
     @staticmethod
     def backward(ctx, dy):
         behind, _ahead = _swap_edges(ctx.line, dy, forward=False)
-        ctx.edge["gradient"] = (
-            dy[..., -_HALO:].clone() if behind is None else torch.cat([dy[..., -_HALO:], behind], -1)
-        )
-        return torch.cat([dy.new_zeros(*dy.shape[:2], ctx.line.halo), dy], -1), None, None
+        ctx.edge["gradient"] = dy[:, -_HALO:].clone() if behind is None else torch.cat([dy[:, -_HALO:], behind], 1)
+        return torch.cat([dy.new_zeros(dy.shape[0], ctx.line.halo, dy.shape[2]), dy], 1), None, None
 
 
 def chained_kda(self, hidden_states: torch.Tensor, line: Slice) -> torch.Tensor:
@@ -431,12 +470,12 @@ def chained_kda(self, hidden_states: torch.Tensor, line: Slice) -> torch.Tensor:
     # The default's order: autograd adds the projections' bf16 gradients to the layer's input in the reverse of it.
     projected = [project(hidden_states) for project in (self.q_proj, self.k_proj, self.v_proj)]
     decay, beta = self.forget_gate(hidden_states), _kda_beta(self, hidden_states)
-    mixed = torch.cat(projected, dim=-1).transpose(1, 2)
+    mixed = torch.cat(projected, dim=-1)
     weight, bias = self.conv1d.weight.squeeze(1), self.conv1d.bias
     edge: dict[str, torch.Tensor] = {}
     extended = _AddHalo.apply(mixed, weight, bias, self.activation, line, edge)
     mixed = _DropHalo.apply(_convolve(extended, weight, bias, self.activation, line.convolution), line, edge)
-    query, key, value = (t.reshape(shape) for t in mixed.transpose(1, 2).chunk(3, dim=-1))
+    query, key, value = (t.reshape(shape) for t in mixed.chunk(3, dim=-1))
     dtype = value.dtype
     if self._fp32_kda:
         query, key = (x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (query.float(), key.float()))
