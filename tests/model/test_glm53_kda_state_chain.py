@@ -366,6 +366,33 @@ def _compare(length, rows, *, fp32_kda=False, bias=False, checkpointed=False, se
     )
 
 
+def _two_forwards():
+    """Two checkpointed forwards with different rows, then their backwards: each recompute needs its own slice."""
+    rank, length, results = dist.get_rank(), 100, []
+    torch.manual_seed(3)
+    attention = _Attention(False, False)
+    attention._cp_group, attention._cp_world_size = dist.group.WORLD, WORLD
+    hidden = torch.randn(1, length, HIDDEN, dtype=torch.bfloat16) + rank
+    layouts = [_boundaries(length, rows) for rows in ((400,), (110, 20, 30, 240))]
+
+    def forward(boundaries):
+        setattr(attention, cp._GLOBAL_CU_SEQLENS, boundaries)
+        setattr(attention, cp._KDA_CHAIN_SLICE, chain.plan_slice(boundaries, length, dist.group.WORLD))
+        leaf = hidden.clone().requires_grad_()
+        return leaf, checkpoint(cp._linear_attention_forward, attention, leaf, use_reentrant=False)
+
+    alone = []
+    for boundaries in layouts:
+        leaf, output = forward(boundaries)
+        output.backward(torch.ones_like(output))
+        alone.append(leaf.grad)
+    together = [forward(boundaries) for boundaries in layouts]
+    for (leaf, output), expected in zip(together, alone, strict=True):
+        output.backward(torch.ones_like(output))
+        results.append(torch.equal(leaf.grad, expected))
+    return results
+
+
 def _mutants():
     """Each breaks one thing the exactness rests on."""
     receive, plan, add_halo = chain._Messages.receive, chain.plan_slice, chain._AddHalo.backward
@@ -422,6 +449,7 @@ def _worker(rank, store, results):
                 most = min(WORLD * length - sum(rows), 220)
                 rows.append(int(torch.randint(1, most + 1, (1,), generator=generator)))
             out["random", seed] = _compare(length, rows, seed=seed)
+        out["two forwards"] = _two_forwards()
         for name, mutant in _mutants().items():
             with mutant:
                 out["mutant", name] = _compare(100, (400,))
@@ -456,10 +484,14 @@ def test_recompute_does_not_repeat_the_chain(ranks):
             assert results[layout, True]["chained"] == [True, False, False]
 
 
+def test_a_recompute_uses_its_own_forwards_rows(ranks):
+    assert all(results["two forwards"] == [True, True] for results in ranks)
+
+
 def test_both_ends_of_a_pair_post_their_transfers_in_the_same_order(ranks):
     """NCCL runs a pair's transfers in posting order, so ends that both send first would wait for each other."""
     opposite, seen = {"send": "receive", "receive": "send"}, 0
-    for case in ranks[0]:
+    for case in ranks[0].keys() - {"two forwards"}:
         for rank in range(WORLD - 1):
             ours = [(kind, size) for kind, peer, size in ranks[rank][case]["posted"] if peer == rank + 1]
             theirs = [(opposite[kind], size) for kind, peer, size in ranks[rank + 1][case]["posted"] if peer == rank]
@@ -471,7 +503,7 @@ def test_both_ends_of_a_pair_post_their_transfers_in_the_same_order(ranks):
 def test_weight_gradients_differ_by_rounding_only(ranks):
     for results in ranks:
         for case, result in results.items():
-            if case[0] != "mutant":
+            if case[0] != "mutant" and case != "two forwards":
                 assert max(result["weights"].values()) < 2**-7, (case, result["weights"])
 
 

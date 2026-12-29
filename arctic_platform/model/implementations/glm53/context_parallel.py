@@ -1075,15 +1075,13 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
             sequence_length=global_sequence_length,
             device=input_tensor.device,
         )
-        chain_slice = (
-            kda_state_chain.plan_slice(cu_seqlens, int(input_tensor.shape[1]), self._cp_group)
-            if self._kda_state_chain
-            else None
-        )
         for module in parallel_modules:
-            setattr(module, _KDA_CHAIN_SLICE, chain_slice)
             setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
             setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)
+        if self._kda_state_chain:
+            chain_slice = kda_state_chain.plan_slice(cu_seqlens, int(input_tensor.shape[1]), self._cp_group)
+            for module in parallel_modules:
+                setattr(module, _KDA_CHAIN_SLICE, chain_slice)
         return original_forward(*args, **kwargs)
 
     backbone.forward = types.MethodType(forward, backbone)

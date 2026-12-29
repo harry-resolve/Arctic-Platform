@@ -423,6 +423,10 @@ def chained_kda(self, hidden_states: torch.Tensor, line: Slice) -> torch.Tensor:
     """The layer's recurrence over all heads for this GPU's slice, before the output gate and norm."""
     from .context_parallel import _kda_beta
 
+    states: list[torch.Tensor | None] = []
+    mode = self._kda_state_replay.mode()  # not inside the Function, which runs with gradients off
+    if mode == "replay":  # with its own forward's slice: another forward may have replaced ``line``
+        line, *states = self._kda_state_replay.take()
     shape = (*hidden_states.shape[:2], self.num_heads, self.head_dim)
     # The default's order: autograd adds the projections' bf16 gradients to the layer's input in the reverse of it.
     projected = [project(hidden_states) for project in (self.q_proj, self.k_proj, self.v_proj)]
@@ -437,9 +441,7 @@ def chained_kda(self, hidden_states: torch.Tensor, line: Slice) -> torch.Tensor:
     if self._fp32_kda:
         query, key = (x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (query.float(), key.float()))
         value = value.float()
-    mode = self._kda_state_replay.mode()  # not inside the Function, which runs with gradients off
-    states = [self._kda_state_replay.take()] if mode == "replay" else []
     output = _ChainedKDA.apply(query, key, value, decay, beta, line, states, not self._fp32_kda)
     if mode == "keep":
-        self._kda_state_replay.keep(states[0])
+        self._kda_state_replay.keep((line, states[0]))
     return output.to(dtype)
