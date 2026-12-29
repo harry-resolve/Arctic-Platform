@@ -35,6 +35,7 @@ from typing import Any
 ENV = "ARCTIC_EXPERT_REDUCE_TO_OWNER"
 # The deferred exchange (Arctic-Platform deferred_expert_reduce) wraps the all-reduce this module bypasses.
 _DEFERRED_ENV = "ARCTIC_EXPERT_REDUCE_INTERVAL"
+_BUDGET_ENV = "ARCTIC_EXPERT_REDUCE_DEFER_GIB"
 
 # The DeepSpeed methods wrapped or called, with the parameter names this module was written against.
 _SIGNATURES = dict(
@@ -85,6 +86,8 @@ def install(optimizer: Any) -> bool:
 
     if os.environ.get(_DEFERRED_ENV, "").strip() not in ("", "1"):
         raise refuse(f"{_DEFERRED_ENV} unset: the deferred exchange wraps the all-reduce this switch bypasses")
+    if os.environ.get(_BUDGET_ENV, "").strip():
+        raise refuse(f"{_BUDGET_ENV} unset: it sends expert slices to their owner itself")
     if "allreduce_and_scatter" in getattr(optimizer, "__dict__", {}):
         raise refuse("an optimizer whose allreduce_and_scatter nobody has replaced (install once, at engine build)")
     if not getattr(optimizer, "partition_gradients", False):
