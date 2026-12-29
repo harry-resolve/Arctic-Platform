@@ -258,6 +258,7 @@ def _causal_conv1d_fn(x, weight, bias, activation, seq_idx):
         assert tensor.stride(1) == 1 and tensor.stride(2) % 8 == 0, tensor.stride()
 
     check_layout(x)
+    assert seq_idx.dtype == torch.int32 and seq_idx.is_contiguous() and seq_idx.shape == (x.shape[0], x.shape[2])
     wide = x.float()
     out = wide * weight[None, :, -1:].float()
     for back in range(1, 4):

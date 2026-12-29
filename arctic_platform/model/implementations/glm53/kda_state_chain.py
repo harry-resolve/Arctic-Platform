@@ -157,12 +157,9 @@ def plan_slice(boundaries: torch.Tensor, local_length: int, group) -> Slice | No
     count = len(local) - 1
     chunks = torch.cat([torch.zeros(1, dtype=torch.long), (-(-local.diff() // CHUNK)).cumsum(0)])
 
-    def upload(tensor: torch.Tensor) -> torch.Tensor:
-        return tensor.to(device, torch.int32)
-
     def row_of_token(first: int, last: int) -> torch.Tensor:
         lengths = rows(first, last).diff()
-        return upload(torch.repeat_interleave(torch.arange(len(lengths)), lengths)[None])
+        return torch.repeat_interleave(torch.arange(len(lengths)), lengths)[None]
 
     cuts = [0, 1] if enters else [0]
     middle_end = count - 1 if leaves else count
@@ -171,28 +168,42 @@ def plan_slice(boundaries: torch.Tensor, local_length: int, group) -> Slice | No
         cuts.append(min(max(full, cuts[-1] + 1), middle_end))
     if cuts[-1] < count:
         cuts.append(count)
+    spans = list(zip(cuts, cuts[1:]))
+    halo = _HALO if rank else 0
+    host = [
+        local,
+        _chunk_indices(local),
+        row_of_token(begin - halo, end),
+        row_of_token(end - 2 * _HALO, min(end + _HALO, local_length * world)),
+    ]
+    for a, b in spans:
+        host += [local[a : b + 1] - local[a], _chunk_indices(local[a : b + 1] - local[a])]
+    # One upload, and views of it: a slice of padding has 64 parts.
+    uploaded = torch.cat([t.flatten() for t in host]).to(device, torch.int32).split([t.numel() for t in host])
+    whole, whole_indices, convolution, edge_convolution, *of_parts = (
+        flat.view(t.shape) for flat, t in zip(uploaded, host, strict=True)
+    )
     parts = tuple(
         _Part(
             tokens=slice(int(local[a]), int(local[b])),
-            boundaries=upload(local[a : b + 1] - local[a]),
-            chunk_indices=upload(_chunk_indices(local[a : b + 1] - local[a])),
+            boundaries=of_parts[2 * index],
+            chunk_indices=of_parts[2 * index + 1],
             enters=enters and a == 0,
             leaves=leaves and b == count,
         )
-        for a, b in zip(cuts, cuts[1:])
+        for index, (a, b) in enumerate(spans)
     )
-    halo = _HALO if rank else 0
     return Slice(
         group=group,
         rank=rank,
         world=world,
         lead=lead,
         borrowed=borrowed,
-        boundaries=upload(local),
-        chunk_indices=upload(_chunk_indices(local)),
+        boundaries=whole,
+        chunk_indices=whole_indices,
         parts=parts,
-        convolution=row_of_token(begin - halo, end),
-        edge_convolution=row_of_token(end - 2 * _HALO, min(end + _HALO, local_length * world)),
+        convolution=convolution,
+        edge_convolution=edge_convolution,
     )
 
 
@@ -254,6 +265,11 @@ def _from_chunk_grid(line: Slice, tensors: list[torch.Tensor]) -> list[torch.Ten
         kept = [torch.cat(pair, 1) for pair in zip(first, kept, strict=True)]
     messages.finish()
     return kept
+
+
+def _join(pieces) -> torch.Tensor:
+    """The parts' tensors as one, without a copy of a single part."""
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces, 1)
 
 
 def _run_states(messages: _Messages, part: _Part, k, w, u, gk, entry: torch.Tensor | None, *, chain: bool):
@@ -337,7 +353,7 @@ class _ChainedKDA(torch.autograd.Function):
         messages.finish()
         states[:] = [entry]
         ctx.save_for_backward(q, q_rstd, k, k_rstd, v, gk, beta, a_qk, a_kk, entry)
-        return _from_chunk_grid(line, [torch.cat(outputs[::-1], 1).type_as(q)])[0]
+        return _from_chunk_grid(line, [_join(outputs[::-1]).type_as(q)])[0]
 
     @staticmethod
     def backward(ctx, do):
@@ -372,10 +388,10 @@ class _ChainedKDA(torch.autograd.Function):
                 **here,
             )
             done.append((da_qk, *gradients))
-            del h, v_new, dh  # before the next part allocates its own
+            del h, v_new, dh, da_qk, dv, gradients  # before the next part allocates its own
         messages.finish()
         del w, u, qg, kg
-        da_qk, dq, dk, dv, db, dg, da_kk = (torch.cat(pieces, 1) for pieces in zip(*done))
+        da_qk, dq, dk, dv, db, dg, da_kk = (_join(pieces) for pieces in zip(*done))
         del done
         dq, dk, db, dg = fla.chunk_kda_bwd_intra(
             q=q, k=k, g=gk, beta=beta, dAqk=da_qk, dAkk=da_kk, dq=dq, dk=dk, db=db, dg=dg, **where
