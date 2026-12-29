@@ -39,6 +39,10 @@ import torch
 # exchange every k calls and at the last call of a request.
 INTERVAL_ENV = "ARCTIC_EXPERT_REDUCE_INTERVAL"
 _REQUEST = 0
+# Unset or "": off. A number N > 0: defer, to a request's last call, the expert chunks whose FP32 accumulators fit in
+# N GiB per rank; every other expert chunk goes to its owner by a reduce on every call; the flush is a reduce to the
+# owner too. Excludes INTERVAL_ENV and ARCTIC_EXPERT_REDUCE_TO_OWNER.
+BUDGET_ENV = "ARCTIC_EXPERT_REDUCE_DEFER_GIB"
 
 # The DeepSpeed methods wrapped or relied on, with the parameter names this module was written against.
 _SIGNATURES = dict(
@@ -58,6 +62,17 @@ _SIGNATURES = dict(
     _use_compact_grad_partition_buffer=("group_idx",),
     _get_compact_grad_partition_slice=("group_idx", "partition_id", "param_id", "num_elements"),
     get_param_comm_dtype=("param",),
+)
+# Budget mode also sends chunks to their owners through this one (its rank= path: a reduce to one root).
+_BUDGET_SIGNATURE = (
+    "bucket",
+    "communication_data_type",
+    "numel_per_bucket",
+    "rank",
+    "log",
+    "divide",
+    "process_group",
+    "output_bucket",
 )
 _ATTRIBUTES = (
     "expert_dp_process_group",
@@ -87,6 +102,23 @@ _WRAPPED = (
 logger = logging.getLogger(__name__)
 
 
+def budget_from_env() -> int | None:
+    """The accumulator budget :data:`BUDGET_ENV` asks for, in bytes: ``None`` when off."""
+    value = os.environ.get(BUDGET_ENV, "").strip()
+    if value == "":
+        return None
+    try:
+        gib = float(value)
+    except ValueError:
+        gib = 0.0
+    if not gib > 0 or gib != gib or gib == float("inf"):
+        raise ValueError(f"{BUDGET_ENV} must be unset or a number of GiB > 0; got {value!r}")
+    deferring = os.environ.get(INTERVAL_ENV, "").strip() not in ("", "1")
+    if deferring or os.environ.get("ARCTIC_EXPERT_REDUCE_TO_OWNER", "").strip() == "1":
+        raise ValueError(f"{BUDGET_ENV} replaces {INTERVAL_ENV} and ARCTIC_EXPERT_REDUCE_TO_OWNER; set only {BUDGET_ENV}")
+    return int(gib * (1 << 30))
+
+
 def interval_from_env() -> int | None:
     """The interval :data:`INTERVAL_ENV` asks for: ``None`` when off, 0 for ``request``, else k."""
     value = os.environ.get(INTERVAL_ENV, "").strip()
@@ -107,15 +139,19 @@ class _Chunk:
     layout: tuple[tuple[int, bool], ...]
     sums: list[torch.Tensor | None]
     outputs: list[torch.Tensor | None]  # the owned slices' views of the FP32 partition, as of the latest call
+    owners: tuple[int, ...] = ()  # each slice's owner within the copies (budget mode)
+    deferred: bool = True  # budget mode: False for a chunk reduced to its owners on every call
 
 
 class DeferredExpertReduce:
     """The deferred exchange of one optimizer: chunks are matched by their position in a model call."""
 
-    def __init__(self, optimizer: Any, interval: int, group: Any) -> None:
+    def __init__(self, optimizer: Any, interval: int, group: Any, budget: int | None = None) -> None:
         self.optimizer = optimizer
         self.interval = interval
         self.group = group  # the process group of the copies of this rank's experts
+        self.budget = budget  # bytes of FP32 accumulators a request may defer (None: every chunk)
+        self.planned = 0  # budget mode: bytes the deferred chunks of this request may hold
         # The chunks and the deferred parameters as (group, parameter id), in the order the first whole call since
         # a request's last exchange bucketed them. The chunks' slices differ between copies by what a rank owns; the
         # parameter sequence does not.
@@ -128,6 +164,7 @@ class DeferredExpertReduce:
         self.logged = False
         self.in_epilogue = False
         self._exchange = optimizer.allreduce_and_copy_with_multiple_ranks
+        self._reduce_to_owner = optimizer.allreduce_no_retain
         self._reduce = optimizer.reduce_ipg_grads
         self._epilogue = optimizer.independent_gradient_partition_epilogue
         self._step = optimizer.step
@@ -137,7 +174,8 @@ class DeferredExpertReduce:
         optimizer.step = self.step
 
     def _error(self, what: str) -> RuntimeError:
-        return RuntimeError(f"{what} ({INTERVAL_ENV} is on: expert gradients are exchanged at intervals)")
+        env = INTERVAL_ENV if self.budget is None else BUDGET_ENV
+        return RuntimeError(f"{what} ({env} is on: expert gradients are exchanged at intervals)")
 
     def allreduce_and_copy_with_multiple_ranks(
         self,
@@ -164,8 +202,14 @@ class DeferredExpertReduce:
             raise self._error("an expert gradient exchange asked to divide by the group size; deferral does not")
         slices = zip(small_bucket, output_bucket, strict=True)
         layout = tuple((buf.numel(), output is not None) for buf, output in slices)
+        owners = self._owners(bucket_ranks) if self.budget is not None else ()
         if self.position == len(self.chunks) and not self.sealed:
-            self.chunks.append(_Chunk(layout, [None] * len(layout), []))
+            # Decided on the chunk's total size, the same on every copy, so the copies defer the same chunks. A
+            # non-owner holds at most 4 bytes per element of it.
+            cost = 4 * sum(numel for numel, _ in layout)
+            deferred = self.budget is None or self.planned + cost <= self.budget
+            self.planned += cost if deferred and self.budget is not None else 0
+            self.chunks.append(_Chunk(layout, [None] * len(layout), [], owners, deferred))
         if self.position >= len(self.chunks) or layout != self.chunks[self.position].layout:
             known = self.chunks[self.position].layout if self.position < len(self.chunks) else None
             raise self._error(
@@ -173,7 +217,12 @@ class DeferredExpertReduce:
                 f"an earlier call had {known}: the bucket layout changed between calls, so their sums cannot be added"
             )
         chunk = self.chunks[self.position]
+        if owners != chunk.owners:
+            raise self._error(f"expert gradient chunk {self.position} has owners {owners}, an earlier call had {chunk.owners}")
         self.position += 1
+        if not chunk.deferred:
+            self._send_to_owners(small_bucket, communication_data_type, output_bucket, chunk.owners)
+            return
         chunk.outputs = list(output_bucket)
         # No stream event: overlap_comm is refused, so these reads are queued on the current stream where the
         # replaced all-reduce read the bucket, after its producers' events and before the bucket is reused.
@@ -184,6 +233,30 @@ class DeferredExpertReduce:
             if chunk.sums[index] is None:
                 chunk.sums[index] = torch.zeros(buf.numel(), dtype=torch.float32, device=buf.device)
             chunk.sums[index].add_(buf.to(torch.float32))
+
+    @staticmethod
+    def _owners(bucket_ranks) -> tuple[int, ...]:
+        owners = []
+        for ranks in bucket_ranks:
+            ranks = ranks if isinstance(ranks, frozenset) else frozenset((ranks,))
+            if len(ranks) != 1:
+                raise RuntimeError(f"an expert slice with {len(ranks)} consumers: {BUDGET_ENV} needs one owner each")
+            owners.append(next(iter(ranks)))
+        return tuple(owners)
+
+    def _send_to_owners(self, slices, communication_data_type, outputs, owners) -> None:
+        """One reduce per owner, in owner order: the same collectives on every copy whatever the bucket order."""
+        for owner in sorted(set(owners)):
+            picked = [index for index, slice_owner in enumerate(owners) if slice_owner == owner]
+            self._reduce_to_owner(
+                [slices[index] for index in picked],
+                communication_data_type,
+                numel_per_bucket=self.optimizer.reduce_bucket_size,
+                rank=owner,
+                divide=False,
+                process_group=self.group,
+                output_bucket=[outputs[index] for index in picked],
+            )
 
     def independent_gradient_partition_epilogue(self):
         self.in_epilogue = True
@@ -259,10 +332,15 @@ class DeferredExpertReduce:
                 elements,
             )
         for chunk in self.chunks:
-            self._exchange_chunk(chunk, release)  # its exchange tensor is freed before the next one is allocated
+            if not chunk.deferred:
+                continue
+            if self.budget is None:
+                self._exchange_chunk(chunk, release)  # its exchange tensor is freed before the next one is allocated
+            else:
+                self._flush_to_owners(chunk, release)
         self.calls = 0
         if release:
-            self.chunks, self.params, self.sealed = [], [], False
+            self.chunks, self.params, self.sealed, self.planned = [], [], False, 0
 
     def _check_copies_agree(self) -> None:
         """Raises on every copy of an expert, before any of them exchanges a gradient, unless all are about to
@@ -311,6 +389,34 @@ class DeferredExpertReduce:
             if output is not None:
                 output.add_(piece)
 
+    def _flush_to_owners(self, chunk: _Chunk, release: bool) -> None:
+        """Budget mode: each owner receives, by one reduce over the copies, the sum of the other copies' accumulators
+        for its slices, and adds it to its partition (it contributes zeros: its own terms are already there)."""
+        from deepspeed import comm as dist
+
+        me = dist.get_rank(group=self.group)
+        for owner in sorted(set(chunk.owners)):
+            picked = [index for index, slice_owner in enumerate(chunk.owners) if slice_owner == owner]
+            sizes = [chunk.layout[index][0] for index in picked]
+            exchanged = torch.zeros(sum(sizes), dtype=torch.float32, device=self.optimizer.device)
+            pieces = exchanged.split(sizes)
+            if owner != me:
+                for piece, index in zip(pieces, picked, strict=True):
+                    piece.copy_(chunk.sums[index])
+            dist.reduce(exchanged, dist.get_global_rank(self.group, owner), group=self.group)
+            if owner == me:
+                for piece, index in zip(pieces, picked, strict=True):
+                    chunk.outputs[index].add_(piece)
+        for index, total in enumerate(chunk.sums):
+            if total is None:
+                continue
+            if not release:
+                total.zero_()
+            elif total.is_cuda:
+                total.record_stream(torch.cuda.current_stream())
+        if release:
+            chunk.sums = [None] * len(chunk.sums)
+
     def step(self, closure=None):
         pending = len(self._bucketed_params())  # of a backward that raised before it reduced them
         if self.calls > 0 or self.bucketed > 0 or self.position > 0 or pending > 0:
@@ -322,16 +428,20 @@ class DeferredExpertReduce:
         return self._step(closure)
 
 
-def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
-    """Defers ``optimizer``'s expert exchanges to every ``interval`` calls (0: a request's last call only). Raises
-    when the optimizer is not the ZeRO-2 configuration this was written against; returns ``None`` when no expert has
-    more than one copy."""
+def install(optimizer: Any, interval: int | None, budget: int | None = None) -> DeferredExpertReduce | None:
+    """Defers ``optimizer``'s expert exchanges to every ``interval`` calls (0: a request's last call only), or with
+    ``budget`` (bytes) to a request's last call for the chunks that fit and to the owner on every call for the rest.
+    Raises when the optimizer is not the ZeRO-2 configuration this was written against; returns ``None`` when no
+    expert has more than one copy."""
     from deepspeed import comm as dist
 
     from arctic_platform.model.implementations.moe.dense_shard import is_dense_shard
 
+    env = INTERVAL_ENV if budget is None else BUDGET_ENV
+    interval = _REQUEST if budget is not None else interval
+
     def refuse(condition: str) -> ValueError:
-        return ValueError(f"{INTERVAL_ENV} is set, and deferring the expert gradient exchange needs {condition}")
+        return ValueError(f"{env} is set, and deferring the expert gradient exchange needs {condition}")
 
     # A per-call wrapper that restores what it found (a timer) would put back the method from before this install.
     replaced = [name for name in _WRAPPED if name in getattr(optimizer, "__dict__", {})]
@@ -349,7 +459,14 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
         found = tuple(inspect.signature(method).parameters)
         if found != expected:
             raise refuse(f"{type(optimizer).__name__}.{name}{expected}; this DeepSpeed has {found}")
+    if budget is not None:
+        expected = _BUDGET_SIGNATURE
+        found = tuple(inspect.signature(getattr(optimizer, "allreduce_no_retain", lambda: None)).parameters)
+        if found != expected:
+            raise refuse(f"{type(optimizer).__name__}.allreduce_no_retain{expected}; this DeepSpeed has {found}")
     missing = [attribute for attribute in _ATTRIBUTES if not hasattr(optimizer, attribute)]
+    if budget is not None and not hasattr(optimizer, "reduce_bucket_size"):
+        missing.append("reduce_bucket_size")
     if missing:
         raise refuse(f"{type(optimizer).__name__} attributes {missing}, which this DeepSpeed does not have")
     # ZenFlow orders its own reduction: the bucket would be read without the producers' events.
@@ -404,17 +521,28 @@ def install(optimizer: Any, interval: int) -> DeferredExpertReduce | None:
             f"{sorted(map(str, shard_groups.intersection(groups)))}, which is routed by group alone"
         )
     if len(groups) == 0:
-        logger.info("%s is set, but no expert has more than one copy: nothing to defer or install", INTERVAL_ENV)
+        logger.info("%s is set, but no expert has more than one copy: nothing to defer or install", env)
         return None
     # Chunks are exchanged in bucket order: two groups could wait on each other across ranks that bucket differently.
     if len(groups) > 1:
         raise refuse(f"this rank's experts to have one group of copies; they have {sorted(map(str, groups))}")
-    logger.info(
-        "deferred expert gradient exchange installed: %s=%s, experts with %d copies, "
-        "%d bytes of FP32 accumulators on this rank (allocated at the first deferred call)",
-        INTERVAL_ENV,
-        interval or "request",
-        dist.get_world_size(group=groups[0]),
-        accumulator_bytes,
-    )
-    return DeferredExpertReduce(optimizer, interval, groups[0])
+    if budget is None:
+        logger.info(
+            "deferred expert gradient exchange installed: %s=%s, experts with %d copies, "
+            "%d bytes of FP32 accumulators on this rank (allocated at the first deferred call)",
+            INTERVAL_ENV,
+            interval or "request",
+            dist.get_world_size(group=groups[0]),
+            accumulator_bytes,
+        )
+    else:
+        logger.info(
+            "deferred expert gradient exchange installed: %s=%s, experts with %d copies, at most %d bytes of FP32 "
+            "accumulators on this rank (%d if every chunk were deferred); other chunks go to their owner every call",
+            BUDGET_ENV,
+            os.environ.get(BUDGET_ENV, "").strip(),
+            dist.get_world_size(group=groups[0]),
+            budget,
+            accumulator_bytes,
+        )
+    return DeferredExpertReduce(optimizer, interval, groups[0], budget)
