@@ -17,7 +17,8 @@
 Triton times every config of these kernels at their first call, on each GPU by itself, and keeps the fastest. A GPU that
 measures badly keeps a slow config for the whole job, and the other GPUs then wait for it in every backward. With
 ``ARCTIC_GLM53_PIN_KDA_KERNELS=1`` every GPU takes the config below instead: the one that most GPUs chose for that
-kernel in a job where all of them ran at the same speed. A call that matches no entry is still timed.
+kernel in a job where all of them ran at the same speed. A call that matches no entry is still timed, and so is
+``chunk_kda_bwd_kernel_wy_dqkg_fused``, which runs only where TileLang, whose kernel has one config, is not installed.
 
 The configs of some kernels round differently, so setting the switch can change the last bits of a result.
 """

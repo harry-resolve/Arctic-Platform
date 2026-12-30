@@ -108,6 +108,7 @@ assert (after["BV"], after["num_warps"], after["num_stages"]) == (32, 4, 3), aft
 """,
     "the_entry_follows_the_call": """
 configs.pin_kda_kernels()
+assert used(HEADS, dict(BH=8, num_warps=4), HV=2)["BH"] == 2
 assert used(CUMSUM, slow, REVERSE=False)["BS"] == 64
 assert used(CUMSUM, slow, REVERSE=True)["BS"] == 32
 assert used(WU, slow, qg=None)["num_stages"] == 2
@@ -119,7 +120,7 @@ assert used(HEADS, dict(BH=8, num_warps=4), HV=1)["BH"] == 1
 assert used(HEADS, dict(BH=8, num_warps=4), HV=3) == dict(BH=8, num_warps=4, num_stages=3)
 """,
     "a_config_fla_does_not_have_stops_the_job_before_any_kernel_changes": """
-configs._CHOICES[HEADS] = (configs._Choice(dict(BH=3, num_warps=1, num_stages=3)),)
+configs._CHOICES[DHU] = (configs._Choice(dict(BV=3, num_warps=4, num_stages=3)),)
 try:
     configs.pin_kda_kernels()
 except ValueError as error:
