@@ -1137,7 +1137,7 @@ class RouterReplayGroup:
                 continue
             whole = op.shape[0]
             start, end = (0, whole) if op.token_range is None else asked.get(op.sample_id, (0, whole))
-            want = max(min(end, whole) - start, 0)
+            want = max(min(end, whole) - max(start, 0), 0)
             entry = cache_rx.peek(op.sample_id)
             held = 0 if entry is None else entry["shape"][0]
             if held != want:

@@ -322,8 +322,8 @@ def test_a_capture_that_arrives_shorter_than_asked_fails_the_exchange(monkeypatc
         ], missing
 
     groups, txs, rxs, calls = _four_ranks(_Net(), store_timeout_s=30)
-    # Position 4 is the row's last token, for which there is no capture: asking for it is not a short arrival.
-    ranges = {"rr1:c": (1, 5), "rr1:a": (0, 3)} if sliced else None
+    # A request past either end of the capture (position 4 is the row's last token, which has none) is not a short arrival.
+    ranges = {"rr1:c": (1, 5), "rr1:a": (-1, 3)} if sliced else None
     calls[0] = lambda: groups[0].recv(rxs[0], needed_sample_ids=["rr1:c", "rr1:a"], token_ranges=ranges)
 
     outcomes, _ = _run_all(calls, timeout_s=10)
