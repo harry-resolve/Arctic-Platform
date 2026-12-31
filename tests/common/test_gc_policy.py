@@ -26,6 +26,8 @@ import pytest
 import torch
 
 from arctic_platform.common import gc_policy
+from arctic_platform.common.deepspeed_engine import OptimizerSettings
+from arctic_platform.common.deepspeed_engine import initialize_training_engine
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 from arctic_platform.debug import phase_timer
 
@@ -215,3 +217,83 @@ def test_without_the_switch_the_line_has_no_collector_counts(monkeypatch, caplog
     _worker().forward_backward({})
     (line,) = _lines(caplog)
     assert "gc" not in line and "gc_idle" not in line and len(gc.callbacks) == callbacks
+
+
+class _Engine:
+    """Stands in for the DeepSpeed engine that a server gets from initialize_training_engine and steps itself."""
+
+    def __init__(self, fail=False, micro_batches=1):
+        self.steps, self.fail, self.micro_batches, self.micro_steps = [], fail, micro_batches, 0
+
+    def is_gradient_accumulation_boundary(self):
+        return (self.micro_steps + 1) % self.micro_batches == 0
+
+    def step(self, *args, **kwargs):
+        self.micro_steps += 1
+        if self.fail:
+            raise RuntimeError("step")
+        self.steps.append((args, kwargs))
+        return "stepped"
+
+
+def _initialize(monkeypatch, engine, optimizer=True):
+    # DeepSpeed returns an optimizer object for a job without one too
+    monkeypatch.setattr("deepspeed.initialize", lambda *, optimizer="dummy", **kwargs: (engine, optimizer, None, None))
+    return initialize_training_engine(
+        torch.nn.Linear(1, 1),
+        {"train_micro_batch_size_per_gpu": 1},
+        optimizer=OptimizerSettings(name="torch_adamw", fused=False) if optimizer else None,
+        ep_size=1,
+        mpu=None,
+        model_path="unused",
+        rank=0,
+    )[0]
+
+
+def test_an_engine_a_server_drives_itself_collects_after_each_step_and_not_in_calls(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv(phase_timer.PROFILE_ENV, "1")
+    monkeypatch.setenv(phase_timer.PROFILE_GC_ENV, "1")
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    frozen = gc.get_freeze_count()
+    engine = _initialize(monkeypatch, _Engine())
+    assert gc.get_freeze_count() > frozen
+    assert [r.name for r in caplog.records if "start-up objects" in r.getMessage()] == [gc_policy.__name__]
+    kept = []
+    for _ in range(3):  # requests of two calls and a step
+        for _ in range(2):
+            phase_timer.begin_call()
+            with phase_timer.phase("fwd"):
+                kept.append(_allocate())
+            phase_timer.end_call()
+        assert engine.step(1, closure=None) == "stepped"
+    assert engine.steps == [((1,), {"closure": None})] * 3
+    lines = _lines(caplog)
+    assert len(lines) == 6 and not any("2" in line.get("gc", {}) for line in lines)
+    assert [line.get("gc_idle", {}).get("2", [0])[0] for line in lines[1:]] == [0, 1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("value, optimizer", [(None, True), ("0", True), ("1", False)])
+def test_the_policy_off_or_no_optimizer_leaves_the_engine_and_the_collector_alone(monkeypatch, value, optimizer):
+    if value is not None:
+        monkeypatch.setenv(gc_policy.ENV, value)
+    threshold, frozen = gc.get_threshold(), gc.get_freeze_count()
+    engine = _initialize(monkeypatch, _Engine(), optimizer)
+    assert "step" not in vars(engine) and gc.get_threshold() == threshold and gc.get_freeze_count() == frozen
+
+
+def test_a_failed_step_raises_its_own_error_and_still_collects(monkeypatch):
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    engine = _initialize(monkeypatch, _Engine(fail=True))
+
+    def step():
+        with pytest.raises(RuntimeError, match="step"):
+            engine.step()
+
+    assert _full_collections(step) == 1
+
+
+def test_only_the_step_that_ends_the_accumulation_collects(monkeypatch):
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    engine = _initialize(monkeypatch, _Engine(micro_batches=3))
+    assert [_full_collections(engine.step) for _ in range(6)] == [0, 0, 1, 0, 0, 1]
