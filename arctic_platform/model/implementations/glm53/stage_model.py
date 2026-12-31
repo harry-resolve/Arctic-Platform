@@ -21,6 +21,10 @@ only: vision input is refused) stay on the first stage, the final norm and the L
 
 The hyper-connection streams cross a cut, ``[1, tokens, hc_mult, hidden]`` in BF16. A later stage
 takes them as ``stage_input``, and every stage but the last returns ``{"stage_output": streams}``.
+
+Limits: the router statistics' gate drift is taken on global rank 0, so it covers the first stage's layers only. With
+virtual hosts and FP32 expert weight gradients, the copies of an expert add the same terms as one owner would, but in
+another FP32 order.
 """
 
 from __future__ import annotations

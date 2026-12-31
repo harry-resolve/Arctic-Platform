@@ -18,6 +18,9 @@ DeepSpeed computes both over a stage's own groups. Left alone, every stage would
 could skip a step that the others take. ``install`` wraps the optimizer's ``scaled_global_norm`` and ``has_overflow``
 once each, so the number of parameter groups, which differs between stages, never decides how many collectives a rank
 runs. ZeRO's ``model_parallel_group`` stays unset: it reduces once per parameter group.
+
+Limit: the stages agree on whether to step, not on whether the step finished. An exception inside the optimizer's own
+step on one rank leaves other ranks updated, so the job must stay failed and restart from a checkpoint.
 """
 
 from __future__ import annotations
