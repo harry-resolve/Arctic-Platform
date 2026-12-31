@@ -30,6 +30,7 @@ from arctic_platform.inference.server.router_replay import (
     RouterReplayGroup,
     all2all,
 )
+from arctic_platform.inference.server.router_replay.cache import ChunkedCapture
 from arctic_platform.inference.server.scheduler import Scheduler
 from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
@@ -346,12 +347,11 @@ def test_a_capture_that_arrives_shorter_than_asked_fails_the_exchange(monkeypatc
 
 
 class _CorruptingComm(_Comm):
-    """Every message arrives with the right length and its first byte changed."""
+    """The last message arrives with the right length and its first byte changed."""
 
     def group_end(self):
         super().group_end()
-        for _, tensor in self._in:
-            tensor.view(-1)[0] += 1
+        self._in[-1][1].view(-1)[0] += 1
 
 
 @pytest.mark.parametrize("checked", [True, False])
@@ -368,8 +368,65 @@ def test_the_content_check_fails_the_exchange_when_the_right_length_arrives_with
         return
     for rank in (0, 2, 3):  # receiver 1's captures were whole, so it may have returned already
         kind, error = outcomes[rank]
-        assert kind == "error" and "arrived with other content" in str(error)
-    assert len(txs[2]) == len(txs[3]) == 2  # nothing discarded, though the receivers asked for it
+        assert kind == "error" and "1 capture(s) from rank 2 arrived with other content" in str(error)
+    # Nothing is discarded, though the receivers asked for it: not even by rank 3, whose captures all arrived whole.
+    assert len(txs[2]) == len(txs[3]) == 2
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_the_content_check_waits_for_the_copies_into_a_host_cache(monkeypatch, corrupt):
+    """Before the stream is synchronized the cache still shows other bytes than it will hold."""
+    pending = []
+
+    class LateCopies(RouterReplayCacheRX):
+        def put(self, sample_id, value):
+            landed = value.clone()
+            if corrupt:
+                landed.view(-1)[0] += 1
+            shown = value.clone() if corrupt else torch.zeros_like(value)
+            super().put(sample_id, shown)
+            pending.append((self.get(sample_id).chunks[0], landed))
+
+    def synchronize():
+        while pending:
+            held, landed = pending.pop()
+            held.copy_(landed)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: SimpleNamespace(synchronize=synchronize))
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=30)
+    for group in groups:
+        group.check_content = True
+    rx = LateCopies(device=torch.device("cpu"), max_bytes=1 << 20)
+
+    outcomes, _ = _run_all({
+        0: lambda: groups[0].recv(rx, needed_sample_ids=["rr1:a", "rr1:b"]),
+        1: lambda: groups[1].send(_tx(a=1, b=2)),
+    }, timeout_s=10)
+
+    assert [kind for kind, _ in outcomes.values()] == ["error" if corrupt else "ok"] * 2
+
+
+def test_the_content_check_stops_at_the_deadline(monkeypatch):
+    digest, hashed = all2all._digest, []
+
+    def slow(*args):
+        hashed.append(threading.current_thread())
+        time.sleep(0.5)
+        return digest(*args)
+
+    monkeypatch.setattr(all2all, "_digest", slow)
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=2)
+    for group in groups:
+        group.check_content = True
+    sids = [f"s{i}" for i in range(20)]  # 10 s of hashing against a 2 s deadline
+
+    outcomes, ended_at = _run_all({
+        0: lambda: groups[0].recv(_rx(), needed_sample_ids=[f"rr1:{sid}" for sid in sids]),
+        1: lambda: groups[1].send(_tx(**{sid: i for i, sid in enumerate(sids)})),
+    }, timeout_s=9)
+
+    assert all(isinstance(error, RouterReplayExchangeError) for _, error in outcomes.values())
+    assert max(ended_at.values()) < 6 and len(hashed) < 20
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.uint16])
@@ -393,6 +450,18 @@ def test_the_content_check_passes_slices_of_chunked_captures(caplog, dtype):
     assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(3), "ok")
     assert torch.equal(rxs[0].pop("rr1:a"), whole[1:5]) and rxs[1].pop("rr1:a").shape[0] == 0
     assert "content check passed for 2 op(s) to 2 receiver(s)" in caplog.text
+
+
+def test_a_digest_depends_on_the_bytes_and_not_on_chunks_or_strides():
+    whole = torch.arange(12).to(torch.uint16).reshape(6, 2, 1)
+    odd = whole.as_strided((6, 2, 1), (2, 1, 2))  # contiguous, though its last stride is not 1
+
+    digests = {
+        all2all._digest(ChunkedCapture(chunks), 1, 5) for chunks in ((whole,), (odd,), (whole[:2], whole[2:]))
+    }
+
+    assert len(digests) == 1
+    assert all2all._digest(ChunkedCapture((whole,)), 0, 4) not in digests
 
 
 def test_the_content_check_needs_every_rank(caplog):

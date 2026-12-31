@@ -454,7 +454,7 @@ def _digest(capture: ChunkedCapture, start: int, end: int) -> str:
     """SHA-256 of the dtype, shape and bytes of positions ``[start, end)``, however they are chunked."""
     digest = hashlib.sha256(f"{capture.dtype} {[end - start, *capture.shape[1:]]}".encode())
     for piece in capture.rows(start, end):
-        digest.update(piece.contiguous().view(torch.uint8).cpu().numpy())
+        digest.update(piece.reshape(-1).view(torch.uint8).cpu().numpy())
     return digest.hexdigest()
 
 
@@ -1188,30 +1188,36 @@ class RouterReplayGroup:
         if short:
             raise RuntimeError(f"router-replay: {len(short)} capture(s) arrived incomplete: " + "; ".join(short[:8]))
 
+    def _raise_if_aborted(self) -> None:
+        if self._abort_reason is not None:  # set by the watchdog: a peer failed, or the deadline passed
+            raise RouterReplayExchangeError(self._abort_reason)
+
     def _wait_for(self, happened: Callable[[], bool]) -> None:
         while not happened():
-            if self._abort_reason is not None:  # set by the watchdog: a peer failed, or the deadline passed
-                raise RouterReplayExchangeError(self._abort_reason)
+            self._raise_if_aborted()
             time.sleep(_DIGEST_POLL_S)
 
     def _check_sent(self, key: str, plan: list[_TransferOp], snapshot: dict[str, ChunkedCapture]) -> None:
         """Publish the digest of each op's bytes as this rank's cache holds them, and wait until every receiver agrees.
 
-        One store key per receiver, which deletes it once its captures match. A receiver that finds a
-        difference fails the exchange instead, so this rank raises before it discards anything.
+        Every sender waits for every receiver of the exchange, so none discards while another's captures can still
+        turn out wrong. A receiver that finds a difference fails the exchange, and this rank raises.
         """
         start = time.perf_counter()
         digests: dict[int, dict[str, str]] = {}
         nbytes = 0
         for op in plan:
             if op.sender_rank == self.rank:
+                self._raise_if_aborted()
                 token_range = op.token_range or (0, op.shape[0])
                 digests.setdefault(op.recv_rank, {})[op.sample_id] = _digest(snapshot[op.sample_id], *token_range)
                 nbytes += op.nbytes
         for rank, by_id in digests.items():
             self.pg.store.set(f"{key}/{self.rank}/{rank}", json.dumps(by_id))
+        receivers = len({op.recv_rank for op in plan})
+        self._wait_for(lambda: self.pg.store.add(f"{key}/passed", 0) == receivers)
         for rank in digests:
-            self._wait_for(lambda: not self.pg.store.check([f"{key}/{self.rank}/{rank}"]))
+            self.pg.store.delete_key(f"{key}/{self.rank}/{rank}")
         logger.info(
             "router-replay: content check passed for %d op(s) to %d receiver(s), bytes=%d seconds=%.3f",
             sum(map(len, digests.values())), len(digests), nbytes, time.perf_counter() - start,
@@ -1223,12 +1229,17 @@ class RouterReplayGroup:
         for op in plan:
             if op.recv_rank == self.rank:
                 by_sender.setdefault(op.sender_rank, []).append(op.sample_id)
+        if not by_sender:
+            return
+        # The cache's copies to host memory do not block: without this the hash can read what was there before.
+        torch.cuda.current_stream(self.device).synchronize()
         for sender, sample_ids in by_sender.items():
             pair = f"{key}/{sender}/{self.rank}"
             self._wait_for(lambda: self.pg.store.check([pair]))
             sent = json.loads(self.pg.store.get(pair))
             wrong = []
             for sid in sample_ids:
+                self._raise_if_aborted()
                 capture = cache_rx.get(sid)
                 if _digest(capture, 0, capture.shape[0]) != sent[sid]:
                     wrong.append(sid)
@@ -1236,7 +1247,8 @@ class RouterReplayGroup:
                 raise RuntimeError(
                     f"router-replay: {len(wrong)} capture(s) from rank {sender} arrived with other content: {wrong[:8]}"
                 )
-            self.pg.store.delete_key(pair)
+        self._raise_if_aborted()
+        self.pg.store.add(f"{key}/passed", 1)
 
     def _run_data_exchange_recv(
         self,
