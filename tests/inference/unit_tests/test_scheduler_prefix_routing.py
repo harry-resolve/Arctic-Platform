@@ -438,12 +438,10 @@ async def _one_long_key_on_0_two_short_keys_on_1(sch: Scheduler, workers: list[_
 
 class TestPlacementByContext:
     @pytest.mark.parametrize("by_context, expected", [(False, 0), (True, 1)])
-    def test_new_key_goes_to_worker_with_fewest_live_tokens(self, monkeypatch, by_context, expected):
-        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", by_context)
-
+    def test_new_key_goes_to_worker_with_fewest_live_tokens(self, by_context, expected):
         async def run() -> None:
             workers = [_Worker(), _Worker()]
-            sch = Scheduler(workers, capacity=8)
+            sch = Scheduler(workers, capacity=8, place_by_context=by_context)
             await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
             assert [(ws.live_keys(), ws.live_tokens) for ws in sch._workers] == [(1, 1000), (2, 20)]
             sch.submit([1, 2, 3], {}, routing_key="new")
@@ -453,13 +451,12 @@ class TestPlacementByContext:
         asyncio.run(run())
 
     def test_a_key_counts_its_latest_prompt_and_its_tokens_expire_with_it(self, monkeypatch):
-        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", True)
         clock = [1000.0]
         monkeypatch.setattr(scheduler_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
 
         async def run() -> None:
             workers = [_Worker(), _Worker()]
-            sch = Scheduler(workers, capacity=8)
+            sch = Scheduler(workers, capacity=8, place_by_context=True)
             await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
             sch.submit(list(range(30)), {}, routing_key="short-a")  # its next turn: the longer prompt replaces the shorter
             assert sch._workers[1].live_tokens == 40
@@ -471,12 +468,10 @@ class TestPlacementByContext:
 
         asyncio.run(run())
 
-    def test_text_prompts_keep_fewest_keys_before_fewest_active(self, monkeypatch):
-        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", True)
-
+    def test_text_prompts_keep_fewest_keys_before_fewest_active(self):
         async def run() -> None:
             workers = [_Worker(), _Worker()]
-            sch = Scheduler(workers, capacity=8)
+            sch = Scheduler(workers, capacity=8, place_by_context=True)
             await _three_keys_between_turns_on_0_one_mid_turn_on_1(sch, workers)
             # Worker 0: three keys, none active. Worker 1: one key, one active. Text prompts count no tokens.
             sch.submit("e turn 1", {}, routing_key="e")
@@ -486,12 +481,10 @@ class TestPlacementByContext:
         asyncio.run(run())
 
     @pytest.mark.parametrize("by_context", [False, True])
-    def test_a_prompt_the_worker_rejects_does_not_stall_the_queue(self, monkeypatch, by_context):
-        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", by_context)
-
+    def test_a_prompt_the_worker_rejects_does_not_stall_the_queue(self, by_context):
         async def run() -> None:
             workers = [_Worker()]
-            sch = Scheduler(workers, capacity=1)
+            sch = Scheduler(workers, capacity=1, place_by_context=by_context)
             sch.submit(None, {}, routing_key="bad")
             workers[0].calls[-1].set_exception(ValueError("invalid prompt"))
             await _settle()

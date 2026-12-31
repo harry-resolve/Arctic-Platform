@@ -533,7 +533,16 @@ class ReplicaPool:
                 self._stream_admission_blocked = False
 
     def _make_scheduler(self, workers: list[ray.actor.ActorHandle], capacity: int) -> Scheduler:
-        return Scheduler(workers, capacity, prefix_routing=self._prefix_routing)
+        # The scheduler runs in the zone's shared driver process, which never sees a model's extra_env: read the
+        # model's own switches from its config here.
+        env = (self._config.extra_env if self._config is not None else None) or {}
+        return Scheduler(
+            workers,
+            capacity,
+            prefix_routing=self._prefix_routing,
+            place_by_context=str(env.get("ARCTIC_STICKY_PLACE_BY_CONTEXT", "")) == "1",
+            log_affinity=str(env.get("ARCTIC_LOG_AFFINITY", "")) == "1",
+        )
 
     def _reset_lifecycle_state(self) -> None:
         self._workers.clear()
