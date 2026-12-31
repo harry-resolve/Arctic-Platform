@@ -28,6 +28,7 @@ from arctic_platform.model.implementations.moe.layers import moe
 from . import test_virtual_hosts as virtual
 from .test_expert_grad_fp32 import NAMES
 from .test_expert_grad_fp32 import _take
+from .test_expert_grad_fp32 import _watch
 
 
 def _by_logical_expert(model, tensors):
@@ -69,11 +70,13 @@ def _virtual_host_worker(rank, chunk_size, fold, checkpoint_chunks):
             moe.install_combine_replay(model)
         block.mlp.set_deepep_token_chunk_size(chunk_size)
         block.mlp.checkpoint_dispatch_chunks = checkpoint_chunks
-        experts, seen = block.mlp.experts, {}
+        experts, seen, nodes = block.mlp.experts, {}, []
         for name in NAMES:
             param = getattr(experts, name)
             if on:
-                param.register_hook(lambda g, name=name, p=param: seen.update({name: p._arctic_fp32_grad.clone()}))
+                nodes.append(
+                    _watch(param, lambda g, name=name, p=param: seen.update({name: p._arctic_fp32_grad.clone()}))
+                )
         scales.clear()
         sinks.clear()
         g = torch.Generator().manual_seed(10 + rank)

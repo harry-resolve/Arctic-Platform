@@ -15,6 +15,7 @@
 """``ARCTIC_EXPERT_WEIGHT_GRAD_FP32``: FP32 expert weight gradients beside autograd's unchanged BF16 ones."""
 
 import dataclasses
+import typing
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.model.implementations.moe import expert_grad_fp32
 from arctic_platform.model.implementations.moe import expert_replicas
+from arctic_platform.model.implementations.moe import routing_weights
 from arctic_platform.model.implementations.moe import ultraep_replicas
 from arctic_platform.model.implementations.moe.distributed import expert_parallel
 from arctic_platform.model.implementations.moe.distributed.token_permute import permute_tokens
@@ -63,6 +65,14 @@ def _batch(counts, dim=DIM, padding=0):
     scores = torch.rand(rows, generator=generator)
     grad = torch.randn(rows, dim, generator=generator).bfloat16()
     return x, torch.tensor(counts), scores, grad
+
+
+def _watch(param, look):
+    """Calls ``look`` with the gradient that reaches ``param``, before it is accumulated and without a tensor hook on
+    the parameter. Keep the returned node: the parameter does not."""
+    node = param.expand_as(param).grad_fn.next_functions[0][0]
+    node.register_prehook(lambda grads: look(grads[0]))
+    return node
 
 
 def _take(experts):
@@ -163,12 +173,12 @@ def test_autograd_results_are_bit_equal_on_and_off(switch, fold, limit):
         switch(on)
         experts = _experts(fold=fold, limit=limit)
         seen = []
-        for name in NAMES:
-            getattr(experts, name).register_hook(lambda g, name=name: seen.append((name, g.clone())))
+        nodes = [_watch(getattr(experts, name), lambda g, name=name: seen.append((name, g.clone()))) for name in NAMES]
         out = _run(experts, *batch)
         out = [result[: sum(counts)] for result in out]  # the grouped GEMM leaves padding rows uninitialized
         order = [name for name, _ in seen]
         results[on] = (*out, *(getattr(experts, name).grad for name in NAMES), *(g for _, g in seen)), order
+        assert len(nodes) == len(seen) == 3
         assert all(hasattr(getattr(experts, name), "_arctic_fp32_grad") == on for name in NAMES)
     assert results[True][1] == results[False][1]
     for off, on in zip(results[False][0], results[True][0], strict=True):
@@ -216,10 +226,10 @@ def test_calls_on_expert_slices_equal_one_full_call(switch):
     whole = _take(experts)
     whole_bf16 = {name: getattr(experts, name).grad for name in NAMES}
     experts.zero_grad(set_to_none=True)
-    seen = {}
+    seen, nodes = {}, []
     for name in NAMES:
         param = getattr(experts, name)
-        param.register_hook(lambda g, name=name, p=param: seen.update({name: p._arctic_fp32_grad.clone()}))
+        nodes.append(_watch(param, lambda g, name=name, p=param: seen.update({name: p._arctic_fp32_grad.clone()})))
     rows = [0, *torch.cumsum(count_tensor, 0).tolist()]
     outputs = []
     for first in range(0, 8, 2):
@@ -342,7 +352,7 @@ def test_dispatch_chunks_and_recompute(layer, switch, magnitudes, recompute, chu
 
 @pytest.mark.parametrize("chunk", [None, 8])
 def test_hooks_see_the_finished_gradient(layer, chunk):
-    """A hook on the parameter, one on its AccumulateGrad node (where ZeRO reduces) and a post-accumulate hook."""
+    """Hooks before and after the parameter's AccumulateGrad node, and a post-accumulate hook, where ZeRO reduces."""
     layer.set_deepep_token_chunk_size(chunk)
     seen = []
     nodes = []
@@ -352,9 +362,8 @@ def test_hooks_see_the_finished_gradient(layer, chunk):
         def look(*_, param=param, name=name):
             seen.append((name, param._arctic_fp32_grad.clone()))
 
-        param.register_hook(look)
         param.register_post_accumulate_grad_hook(look)
-        nodes.append(param.expand_as(param).grad_fn.next_functions[0][0])
+        nodes.append(_watch(param, look))
         nodes[-1].register_hook(look)
     final, _ = _layer_grads(layer, torch.randn(1, 32, DIM).bfloat16())
     assert sorted(name for name, _ in seen) == sorted(NAMES * 3)
@@ -586,3 +595,74 @@ def test_products_are_grad_out_transposed_times_input(switch, monkeypatch, devic
         scale = scales[id(param)]
         assert ((gradient.double() - exact[id(param)]).abs() <= max(counts) * 2.0**-24 * scale).all(), name
         assert ((gradient.double() - param.grad.double()).abs() <= (2.0**-8 + 2.0**-20) * scale).all(), name
+
+
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("fold", [True, False])
+def test_a_tensor_hook_on_an_expert_weight_is_refused(switch, fold, name):
+    """It could change the gradient, and the consumer takes the FP32 one instead. Hooks may come after the forward."""
+    experts = _experts(fold=fold)
+    x, counts, scores, grad = _batch([3] * 8)
+    param = getattr(experts, name)
+    out = experts(x, counts, scores)
+    hook = param.register_hook(torch.zeros_like)
+    with pytest.raises(RuntimeError, match="tensor hook"):
+        out.backward(grad)
+    assert not hasattr(param, expert_grad_fp32.GRAD_ATTR)
+    switch(False)
+    _run(experts, x, counts, scores, grad)  # allowed: the hook's result is what the optimizer gets
+    assert not param.grad.any()
+    switch(True)
+    hook.remove()
+    expert_grad_fp32.discard(experts.parameters())
+    _run(experts, x, counts, scores, grad)
+    assert _take(experts)[name].any()
+
+
+def test_a_tensor_hook_on_a_view_of_an_expert_weight_is_refused(switch):
+    experts = _experts()
+    x, counts, scores, grad = _batch([3] * 8)
+    views = {name: getattr(experts, name)[:] for name in NAMES}
+    for name, view in views.items():
+        view._arctic_expert_slice = (getattr(experts, name), 0)
+    out = torch.func.functional_call(experts, views, (x, counts, scores))
+    views["w2"].register_hook(torch.zeros_like)
+    with pytest.raises(RuntimeError, match="tensor hook"):
+        out.backward(grad)
+    assert not hasattr(experts.w2, expert_grad_fp32.GRAD_ATTR)
+
+
+def test_discard_inside_a_backward_is_refused(switch):
+    """The outer backward may already have added a contribution that a discard would drop."""
+    experts = _experts()
+    x, counts, scores, grad = _batch([3] * 8)
+    x.requires_grad_()
+    x.register_hook(lambda g: expert_grad_fp32.discard(experts.parameters()))
+    out = experts(x, counts, scores)
+    with pytest.raises(RuntimeError, match="outermost backward"):
+        out.backward(grad)
+
+
+def test_discard_after_a_failed_backward_lets_the_next_one_run(switch):
+    """Two calls in series: the second has added its gradients when the recompute of the first raises."""
+    experts = _experts(num_experts=2)
+    x, right, scores, grad = _batch([1, 1])
+    counts = iter([right, torch.tensor([0, 2])])
+    first = checkpoint(lambda x: experts(x, next(counts), scores), x.requires_grad_(), use_reentrant=False)
+    with pytest.raises(RuntimeError, match="a recompute gave the experts"):
+        experts(first, right, scores).backward(grad)
+    assert all(hasattr(param, expert_grad_fp32.GRAD_ATTR) for param in experts.parameters())
+    with pytest.raises(RuntimeError, match="left over from an earlier backward"):
+        _run(experts, x, right, scores, grad)
+    expert_grad_fp32.discard(experts.parameters())
+    assert not any(hasattr(param, expert_grad_fp32.GRAD_ATTR) for param in experts.parameters())
+    _run(experts, x, right, scores, grad)
+    retried, fresh = _take(experts), _experts(num_experts=2)
+    _run(fresh, x, right, scores, grad)
+    assert all(torch.equal(retried[name], gradient) for name, gradient in _take(fresh).items())
+    expert_grad_fp32.discard(experts.parameters())  # nothing left: does nothing
+
+
+def test_type_hints_resolve():
+    hints = typing.get_type_hints(routing_weights.weighted_down_projection)
+    assert hints["weight_grad_fp32"] == expert_grad_fp32.Fp32GradSink | None
