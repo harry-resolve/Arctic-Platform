@@ -665,7 +665,10 @@ def _launch_worker(rank, chunk_size, detached_host, receivers, only_weights):
     for grad in (x.grad, moe.router.gate.weight.grad):
         assert grad is None if only_weights else torch.isfinite(grad).all()
     grads = [weight.grad for weight in moe.experts.parameters()]
-    assert rank >= receivers or all(torch.isfinite(grad).all() and grad.any() for grad in grads)
+    if rank < receivers:
+        assert all(torch.isfinite(grad).all() and grad.any() for grad in grads)
+    else:  # no rows on any virtual host: zeros, so that the optimizer sees every weight; the other fold has no edge
+        assert all(grad is None if receivers > 1 else not grad.any() for grad in grads)
     assert not ucclep._handle_cache and not ucclep._pending_combine_events
     return trace, waited
 

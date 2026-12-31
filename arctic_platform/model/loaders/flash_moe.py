@@ -28,6 +28,7 @@ from pydantic import Field
 from pydantic import field_validator
 
 from arctic_platform.model.config import ModelSpec
+from arctic_platform.model.implementations.debug.determinism import full_determinism_enabled
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
 from arctic_platform.model.implementations.qwen38 import QWEN38_ATTN_BACKEND
@@ -256,6 +257,9 @@ def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
             "moe_use_sonicmoe": options.moe_use_sonicmoe,
             "expert_replicas": options.expert_replicas,
             "ultraep_spares": options.ultraep_spares,
+            # Its fold gives a rank that receives no rows zeros outside the graph: that rank's expert weights would
+            # get no gradient. The ordinary fold keeps the edge.
+            "debug.full_determinism": full_determinism_enabled(options.model_dump()),
         }
         if given := sorted(name for name, value in refused.items() if value):
             raise NotImplementedError(f"{STAGES_ENV} does not support the loader options {given}")
