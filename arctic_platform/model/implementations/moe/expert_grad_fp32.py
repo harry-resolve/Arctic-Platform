@@ -28,7 +28,8 @@ expert with FP32 output and adds it to ``param._arctic_fp32_grad`` (the paramete
   first. That is not enough to retry with the same ZeRO optimizer: a bucket that the failed
   backward queued stays queued. Build a new engine.
 - The consumer takes the tensor in place of the whole gradient, so a tensor hook on the weight or on a view of it
-  (``register_hook``), which could change that gradient, raises. Post-accumulate hooks may be there: ZeRO's are.
+  (``register_hook``), which could change that gradient, raises. One post-accumulate hook may
+  be there, ZeRO's; a second one raises.
 - A recompute that gives the experts other row counts than the forward did raises before anything is stored.
 - A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises.
 
@@ -180,6 +181,11 @@ class Fp32GradSink:
                 f"{ENV}=1: a {tuple(self.param.shape)} expert parameter, or a view of it, has a tensor hook, which can"
                 f" change its gradient, but {GRAD_ATTR} is used in place of that gradient: remove the hook or unset"
                 " the switch"
+            )
+        if len(self.param._post_accumulate_grad_hooks or ()) > 1:
+            raise RuntimeError(
+                f"{ENV}=1: a {tuple(self.param.shape)} expert parameter has more than one post-accumulate hook. ZeRO's"
+                " is one; another could change the gradient that is not used: remove it or unset the switch"
             )
         total = self._total(grad_out.device)
         start = 0

@@ -632,6 +632,19 @@ def test_a_tensor_hook_on_a_view_of_an_expert_weight_is_refused(switch):
     assert not hasattr(experts.w2, expert_grad_fp32.GRAD_ATTR)
 
 
+def test_a_second_post_accumulate_hook_is_refused(switch):
+    """ZeRO has one on every parameter; another could change ``param.grad``, which the consumer does not read."""
+    experts = _experts()
+    batch = _batch([3] * 8)
+    for param in experts.parameters():
+        param.register_post_accumulate_grad_hook(lambda param: None)
+    _run(experts, *batch)
+    _take(experts)
+    experts.w2.register_post_accumulate_grad_hook(lambda param: param.grad.zero_())
+    with pytest.raises(RuntimeError, match="more than one post-accumulate hook"):
+        _run(experts, *batch)
+
+
 def test_discard_inside_a_backward_is_refused(switch):
     """The outer backward may already have added a contribution that a discard would drop."""
     experts = _experts()
