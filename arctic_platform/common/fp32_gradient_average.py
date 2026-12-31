@@ -38,6 +38,7 @@ import torch
 
 ENV = "ARCTIC_FP32_GRADIENT_AVERAGE"
 _PENDING = "_arctic_fp32_average_divisor"
+INSTALLED = "_arctic_fp32_average_installed"  # set on an optimizer once this switch wraps it
 _SIGNATURES = dict(
     average_tensor=("tensor", "communication_data_type"),
     allreduce_bucket=("bucket", "communication_data_type", "rank", "log", "divide", "process_group"),
@@ -113,5 +114,6 @@ def install(optimizer: Any) -> None:
         )
 
     optimizer.average_tensor = fp32_average_tensor
+    setattr(optimizer, INSTALLED, True)
     optimizer.allreduce_bucket = fp32_allreduce_bucket
     logger.info("%s=1: gradients are divided by %s in FP32, after the conversion to FP32", ENV, divisor)
