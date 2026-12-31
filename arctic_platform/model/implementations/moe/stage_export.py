@@ -17,14 +17,21 @@
 The first rank of each stage of pipeline 0 is that stage's master. It gathers and converts the stage's layers as rank 0
 does for a whole model, then sends them to rank 0, which yields the whole model's stream: the tensors outside the layers
 in stage order, then the layers ascending. One export unit (those tensors of one stage, or one layer) is in flight at a
-time. Every rank of the job walks the same units, and reads each unit's header from its master before any payload moves,
-so a failure the masters can see raises on every rank instead of leaving some in a collective.
+time. Every rank of the job walks the same units, and reads each unit's header from its master before any payload moves.
+
+A failing rank, or rank 0 when its caller stops reading, says so in the process group's store. The headers go through the
+store too, and a rank looks for a failure while it waits for one or for a GPU transfer, so every rank raises within
+seconds. A rank blocked elsewhere (a CPU collective, or the setup of a connection) raises when the group's timeout ends
+that. An export that failed leaves transfers unmatched on the groups: the job cannot go on.
 """
 
 from __future__ import annotations
 
+import pickle
+import time
 from collections.abc import Callable
 from collections.abc import Iterator
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -32,7 +39,51 @@ import torch.nn as nn
 
 
 _PIECE_BYTES = 64 * 1024 * 1024
+_FAILURE_CHECK_SECONDS = 1.0
+_HEADER_CHECK_SECONDS = 0.02  # every rank asks the one store server this often between units
+_TRANSFER_CHECK_SECONDS = 0.0001
 Named = list[tuple[str, torch.Tensor]]
+
+_exports = 0  # staged exports this process started; the same on every rank
+_running: _Failures | None = None
+
+
+class _Failures:
+    """The first failure of one export, shared through the process group's store."""
+
+    def __init__(self, export: int):
+        self.store = dist.distributed_c10d._get_default_store()
+        self.key = f"stage_export/{export}/failure"
+
+    def publish(self, message: str) -> None:
+        self.store.compare_set(self.key, "", message)
+
+    def check(self) -> None:
+        from arctic_platform.model.weight_export import CollectiveWeightExportError
+
+        if self.store.check([self.key]):
+            raise CollectiveWeightExportError(self.store.get(self.key).decode())
+
+    def wait(self, done: Callable[[], bool], poll_seconds: float) -> None:
+        """Return once ``done``; raise when a rank has failed, or after the process group's timeout."""
+        from arctic_platform.model.weight_export import CollectiveWeightExportError
+
+        started = checked = time.monotonic()
+        while not done():
+            now = time.monotonic()
+            if now - checked >= _FAILURE_CHECK_SECONDS:
+                checked = now
+                self.check()
+                if now - started > self.store.timeout.total_seconds():
+                    raise CollectiveWeightExportError(f"staged weight export: no answer within {self.store.timeout}")
+            time.sleep(poll_seconds)
+
+
+def wait_for_stream(stream: Any) -> bool:
+    """Wait for ``stream``'s work while looking for failures. False, without waiting, when no staged export runs."""
+    if _running is not None:
+        _running.wait(stream.query, _TRANSFER_CHECK_SECONDS)
+    return _running is not None
 
 
 def stage_layout():
@@ -102,11 +153,14 @@ def _send(tensor: torch.Tensor) -> None:
 
 
 def _receive(shape: tuple[int, ...], dtype: torch.dtype, device_type: str, src: int) -> torch.Tensor:
+    from arctic_platform.model.weight_export import wait_for_export_collective
+
     wire = _wire_device()
     tensor = torch.empty(shape, dtype=dtype, device=device_type)
     for piece in _pieces(tensor):
         buffer = piece if piece.device == wire else torch.empty_like(piece, device=wire)
         dist.recv(buffer, src=src)
+        wait_for_export_collective(buffer)
         if buffer is not piece:
             piece.copy_(buffer)
     return tensor
@@ -118,37 +172,60 @@ def iter_staged_export(
     """The whole model's stream on rank 0, nothing elsewhere; every rank of the job drains it. ``export_layer`` yields
     one unit's converted tensors on ``export_master_rank()`` and joins its gathers on the other ranks."""
     from arctic_platform.model.weight_export import CollectiveWeightExportError
-    from arctic_platform.model.weight_export import materialized_parameters
 
-    rank = dist.get_rank()
-    seen: set[str] = set()
-    for index, stage in _agree_on_units(model, layout, by_layer):
-        master = stage * layout.sp_size
-        tensors = by_layer[index] if stage == layout.stage else []
-        with materialized_parameters(model, [tensor for _, tensor in tensors]):
-            state: dict[str, torch.Tensor] = {}
-            cause = None
-            try:
-                if stage == layout.stage:
-                    state.update(export_layer(index, tensors))
-            except Exception as exc:
-                if rank != master:
-                    raise
-                cause = exc
+    global _exports, _running
+    units = _agree_on_units(model, layout, by_layer)
+    _exports += 1
+    failures = _running = _Failures(_exports)
+    where = "start"
+    try:
+        seen: set[str] = set()
+        for index, stage in units:
+            where = f"stage {stage}, layer {index}"
+            yield from _export_unit(model, layout, by_layer, export_layer, failures, index, stage, seen)
+    except GeneratorExit:
+        failures.publish(f"staged weight export: {where}: rank 0's caller stopped reading")
+        raise
+    except CollectiveWeightExportError as exc:
+        failures.publish(str(exc))
+        raise
+    except Exception as exc:
+        message = f"staged weight export: {where}: {type(exc).__name__}: {exc}"
+        failures.publish(message)
+        raise CollectiveWeightExportError(message) from exc
+    finally:
+        _running = None
+
+
+def _export_unit(model, layout, by_layer, export_layer, failures: _Failures, index: int, stage: int, seen: set[str]):
+    from arctic_platform.model.weight_export import CollectiveWeightExportError
+    from arctic_platform.model.weight_export import materialized_parameters
+    from arctic_platform.model.weight_export import wait_for_export_collective
+
+    rank, master, store = dist.get_rank(), stage * layout.sp_size, failures.store
+    tensors = by_layer[index] if stage == layout.stage else []
+    with materialized_parameters(model, [tensor for _, tensor in tensors]):
+        state: dict[str, torch.Tensor] = {}
+        if stage == layout.stage:
+            state.update(export_layer(index, tensors))
+        header = f"stage_export/{_exports}/{index}/{stage}"
+        if rank == master:
+            for tensor in list(state.values())[-1:]:
+                wait_for_export_collective(tensor)  # the gathers are complete before the others go on
             entries = [(name, tuple(tensor.shape), tensor.dtype, tensor.device.type) for name, tensor in state.items()]
-            header = [(entries, cause and f"{type(cause).__name__}: {cause}")]
-            dist.broadcast_object_list(header, src=master)
-            entries, failure = header[0]
-            repeated = sorted(seen.intersection(name for name, *_ in entries))
-            if failure or repeated:
-                failure = failure or f"exported twice: {repeated}"
-                raise CollectiveWeightExportError(
-                    f"staged weight export: stage {stage}, layer {index}: {failure}"
-                ) from cause
-            seen.update(name for name, *_ in entries)
-            if rank == master != 0:
-                while state:
-                    _send(state.pop(next(iter(state))))
-            elif rank == 0:
-                for name, *spec in entries:
-                    yield name, state.pop(name) if master == 0 else _receive(*spec, src=master)
+            store.set(header, pickle.dumps(entries))
+            store.delete_key(f"stage_export/{_exports - 1}/{index}/{stage}")  # every rank has left that export
+        failures.wait(lambda: store.check([header]), _HEADER_CHECK_SECONDS)
+        failures.check()
+        entries = pickle.loads(store.get(header))
+        if repeated := sorted(seen.intersection(name for name, *_ in entries)):
+            raise CollectiveWeightExportError(
+                f"staged weight export: stage {stage}, layer {index}: exported twice: {repeated}"
+            )
+        seen.update(name for name, *_ in entries)
+        if rank == master != 0:
+            while state:
+                _send(state.pop(next(iter(state))))
+        elif rank == 0:
+            for name, *spec in entries:
+                yield name, state.pop(name) if master == 0 else _receive(*spec, src=master)
