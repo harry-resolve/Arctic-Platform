@@ -23,6 +23,7 @@ from arctic_platform.model.implementations.gpu.lm_head import safe_chunked_label
 from arctic_platform.model.implementations.gpu.lm_head import slice_temperature_for_logits_to_keep
 from arctic_platform.model.implementations.gpu.lm_head import validate_lm_head_targets
 from arctic_platform.model.implementations.gpu.packing import IGNORE_INDEX
+from arctic_platform.model.parallel.stages import current_layout
 
 from ..logging_utils import get_logger
 from .moe import arm_balance_stats
@@ -38,6 +39,7 @@ class PrimeLmOutput(TypedDict, total=False):
     loss: Tensor | None
     group_log_probs: Tensor | None
     moe_balance_stats: tuple[Tensor, Tensor, Tensor] | None
+    stage_output: Tensor  # alone, from a stage that is not the last
 
 
 def _zero_lm_head_loss(hidden_states: Tensor, weight: Tensor) -> Tensor:
@@ -531,11 +533,16 @@ def inject_prime_lm_head(
             - False: no fusion
             - True or "liger": Liger kernel fusion
             - "quack": quack-kernels fusion (chunked linear + CE with CuTe DSL kernels)
+
+    A stage that is not the last holds no LM head (``model.lm_head is None``) and gets only the forward.
     """
     # Guards so we have nicer error messages when a non-standard model is used
     assert hasattr(model, "model"), f"model doesnt have backbone in model.model:\n{model}"
     assert isinstance(model.model, nn.Module), f"model.model is not a nn.Module: {type(model.model)}\n{model}"
     assert hasattr(model, "lm_head"), f"model doesnt have lm_head in model.lm_head:\n{model}"
+    if model.lm_head is None and current_layout() is not None:
+        _patch_model_forward(model)
+        return
     assert isinstance(model.lm_head, nn.Linear), f"model.lm_head is not a nn.Linear: {type(model.lm_head)}\n{model}"
     assert (
         not hasattr(model.lm_head, "bias") or model.lm_head.bias is None
@@ -633,10 +640,14 @@ def _patch_model_forward(model: nn.Module) -> None:
     ) -> PrimeLmOutput:
         if use_cache not in (None, False):
             raise ValueError("use_cache=True is not supported by the custom MoE LM head")
+        if moe_balance_rows is not None and current_layout() is not None:
+            raise NotImplementedError("the router balance loss is not supported with stages")
         # For VLM with images, don't create position_ids - let model compute MRoPE internally
         is_multimodal = kwargs.get("pixel_values") is not None
         if position_ids is None and not is_multimodal:
             reference_tensor = input_ids if input_ids is not None else inputs_embeds
+            if reference_tensor is None and kwargs.get("stage_input") is not None:
+                raise ValueError("a later stage needs input_ids or position_ids beside stage_input")
             if reference_tensor is None:
                 raise ValueError("input_ids or inputs_embeds is required")
             position_ids = torch.arange(1, reference_tensor.shape[1] + 1, device=reference_tensor.device).unsqueeze(0)
@@ -664,6 +675,8 @@ def _patch_model_forward(model: nn.Module) -> None:
                 router.balance_rows = None
                 router.balance_stats.clear()
         hidden_states = outputs.last_hidden_state
+        if self.lm_head is None:
+            return PrimeLmOutput(stage_output=hidden_states)  # not the last stage
 
         # Slice hidden states for logits_to_keep, which is either a count of trailing columns or a 1D integer
         # tensor naming the kept columns. Action-mask positions index the full sequence, so they have to move
