@@ -619,6 +619,30 @@ def test_a_tensor_hook_on_an_expert_weight_is_refused(switch, fold, name):
     assert _take(experts)[name].any()
 
 
+def test_a_tensor_hook_on_a_view_of_an_expert_weight_is_refused(switch):
+    experts = _experts()
+    x, counts, scores, grad = _batch([3] * 8)
+    views = {name: getattr(experts, name)[:] for name in NAMES}
+    for name, view in views.items():
+        view._arctic_expert_slice = (getattr(experts, name), 0)
+    out = torch.func.functional_call(experts, views, (x, counts, scores))
+    views["w2"].register_hook(torch.zeros_like)
+    with pytest.raises(RuntimeError, match="tensor hook"):
+        out.backward(grad)
+    assert not hasattr(experts.w2, expert_grad_fp32.GRAD_ATTR)
+
+
+def test_discard_inside_a_backward_is_refused(switch):
+    """The outer backward may already have added a contribution that a discard would drop."""
+    experts = _experts()
+    x, counts, scores, grad = _batch([3] * 8)
+    x.requires_grad_()
+    x.register_hook(lambda g: expert_grad_fp32.discard(experts.parameters()))
+    out = experts(x, counts, scores)
+    with pytest.raises(RuntimeError, match="outermost backward"):
+        out.backward(grad)
+
+
 def test_discard_after_a_failed_backward_lets_the_next_one_run(switch):
     """Two calls in series: the second has added its gradients when the recompute of the first raises."""
     experts = _experts(num_experts=2)
