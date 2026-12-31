@@ -309,6 +309,8 @@ class Glm5NextForConditionalGenerationPrimeRL(
         return convert_glm5_next_layer_to_vllm(state_dict, layer_idx)
 
     def init_buffers_post_meta(self) -> None:
+        if self.model.visual is None:  # a stage without the vision tower (stage_model.py)
+            return
         rotary = self.model.visual.rotary_pos_emb
         if hasattr(rotary, "compute_axial_rope_parameters"):
             inv_freq, rotary.attention_scaling = rotary.compute_axial_rope_parameters(

@@ -50,6 +50,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from arctic_platform.model.parallel.stages import current_layout
+
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 # Set on every placed expert tensor (and expert LoRA factor): logical expert id -> slot, on the CPU, for the exports.
 _SLOT_ATTR = "_arl_expert_slot"
@@ -163,6 +165,9 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
     spec = read_placement(value)
     rows = {int(layer): row for layer, row in spec["layers"].items()}
     layers = _moe_layers(model)
+    layout = current_layout()
+    if layout is not None:
+        rows = {layer: row for layer, row in rows.items() if layer in layout.layers}
     unknown = sorted(set(rows) - {layer for layer, _ in layers})
     if unknown:
         raise ValueError(f"the expert placement places layers {unknown}, which are not MoE layers of this model")

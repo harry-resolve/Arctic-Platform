@@ -20,6 +20,9 @@ from torch.distributed.tensor.parallel import parallelize_module
 from arctic_platform.model.implementations.debug.token_combine import maybe_use_fixed_order_row_sum
 from arctic_platform.model.implementations.fp8 import carry_keep_fp32
 from arctic_platform.model.implementations.gpu.tiled_mlp import enable_tiled_mlp
+from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import StageLayout
+from arctic_platform.model.parallel.stages import current_layout
 
 from .config import DISPATCH_EP_BACKENDS
 from .distributed.ep_backend import uses_dispatch_ep
@@ -78,6 +81,7 @@ class MoEDeepSpeedAdapter:
     build_model_config: Callable[[str, int, int, str, str, Any], Any]
     vllm_weight_export: Callable[[nn.Module], Callable] | None = None
     hf_weight_export: Callable[[nn.Module], Callable] | None = None
+    keep_stage: Callable[[nn.Module, StageLayout], None] | None = None  # None: the family cannot be cut into stages
 
 
 # Largest EP-group gather assembled on the master GPU in one piece during weight export.
@@ -396,6 +400,11 @@ def setup_model_local_no_train(
         device=torch.device("meta"),
         dtype=adapter.dtype_map[config.optimization_dtype],
     )
+    layout = current_layout()
+    if layout is not None:
+        if adapter.keep_stage is None:
+            raise NotImplementedError(f"{STAGES_ENV} does not support {type(model).__name__}")
+        adapter.keep_stage(model, layout)  # on the meta device: the other stages' parameters are never allocated
     adapter.configure_moe_ep_backend(model, config)
     adapter.configure_family_backend(config)
 

@@ -37,6 +37,8 @@ from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import register_loader
 from arctic_platform.model.loaders.generic_moe import GenericMoeOptions
 from arctic_platform.model.loaders.qwen3_5_moe import Qwen3_5MoeOptions
+from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import requested_stages
 
 VLLM_ALIGNED_ENV_PREFIX = "ARCTIC_VLLM_ALIGNED_"
 
@@ -247,8 +249,17 @@ def _load(ctx: LoaderContext, load_model) -> LoadedModel:
 def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
     from arctic_platform.model.implementations.glm53.deepspeed_integration import load_glm5_next_model
 
-    loaded = _load(ctx, load_glm5_next_model)
     options = _FlashLoadOptions.model_validate(ctx.spec.loader_options)
+    if requested_stages() > 1:
+        refused = {
+            "vllm_aligned": options.vllm_aligned,
+            "moe_use_sonicmoe": options.moe_use_sonicmoe,
+            "expert_replicas": options.expert_replicas,
+            "ultraep_spares": options.ultraep_spares,
+        }
+        if given := sorted(name for name, value in refused.items() if value):
+            raise NotImplementedError(f"{STAGES_ENV} does not support the loader options {given}")
+    loaded = _load(ctx, load_glm5_next_model)
     if options.vllm_aligned:
         from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
 
