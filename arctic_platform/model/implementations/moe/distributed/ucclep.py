@@ -432,6 +432,32 @@ def combine_tokens(
     )
 
 
+class _ReplayedFold(torch.autograd.Function):
+    """``_UcclEPReplayedCombine`` for a fold of several combines, whose handles ``release_tokens`` dropped."""
+
+    @staticmethod
+    def forward(ctx, combined: torch.Tensor, *rows: torch.Tensor) -> torch.Tensor:
+        return combined.clone()
+
+    @staticmethod
+    def backward(ctx, grad_combined: torch.Tensor):
+        raise RuntimeError("a replayed fold is only part of a recompute and has no backward")
+
+
+def release_tokens(hidden_states: torch.Tensor, state: _DispatchState) -> torch.Tensor:
+    """``combine_tokens`` on a recompute that replays a fold of several combines (``replayed_fold``): the rank's sums
+    per token, for the tensors saved on the way, without the combine; drops the dispatch handle."""
+    if state.permuted_scores is not None:
+        hidden_states = apply_routing_weights(hidden_states, state.permuted_scores)
+    hidden_states = _unpermute_tokens(hidden_states, state.permuted_indices, state.num_recv_tokens)
+    _handle_cache.pop(state.handle_id.item(), None)
+    return hidden_states
+
+
+def replayed_fold(combined: torch.Tensor, rows: list[torch.Tensor]) -> torch.Tensor:
+    return _ReplayedFold.apply(combined, *rows)
+
+
 register_ucclep_cuda_ops()
 
 __all__ = [
@@ -441,5 +467,7 @@ __all__ = [
     "dispatch_tokens_async",
     "finalize_dispatch_rows",
     "finalize_dispatch_tokens",
+    "release_tokens",
+    "replayed_fold",
     "sync_combine",
 ]
