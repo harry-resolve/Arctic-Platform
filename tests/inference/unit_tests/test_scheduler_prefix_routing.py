@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -493,3 +494,38 @@ class TestPlacementByContext:
             await sch.shutdown()
 
         asyncio.run(run())
+
+    @pytest.mark.parametrize(
+        "model_env, process_place, process_log, expected, logs",
+        [
+            ({}, False, False, 0, False),
+            ({"ARCTIC_STICKY_PLACE_BY_CONTEXT": "1"}, False, False, 1, False),
+            ({"ARCTIC_LOG_AFFINITY": "1"}, False, False, 0, True),
+            ({}, True, False, 1, False),
+            ({"ARCTIC_STICKY_PLACE_BY_CONTEXT": "0"}, True, False, 0, False),
+            ({}, False, True, 0, True),
+            ({"ARCTIC_LOG_AFFINITY": "0"}, False, True, 0, False),
+        ],
+    )
+    def test_the_pool_scheduler_takes_each_switch_from_the_model_extra_env_over_the_process(
+        self, monkeypatch, caplog, model_env, process_place, process_log, expected, logs
+    ):
+        # The pool's scheduler runs in the zone's shared driver process, whose os.environ never holds a model's extra_env.
+        from arctic_platform.inference.server.replica_pool import ReplicaPool
+
+        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", process_place)
+        monkeypatch.setattr(scheduler_module, "_LOG_AFFINITY", process_log)
+        pool = ReplicaPool()
+        pool._config = SimpleNamespace(extra_env=model_env)
+
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = pool._make_scheduler(workers, 8)
+            await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
+            sch.submit([1, 2, 3], {}, routing_key="new")
+            assert sch._keys["new"] == expected
+            await sch.shutdown()
+
+        with caplog.at_level(logging.WARNING, logger="arctic_platform.inference.server"):
+            asyncio.run(run())
+        assert any(r.getMessage().startswith("AFFINITY ") for r in caplog.records) == logs

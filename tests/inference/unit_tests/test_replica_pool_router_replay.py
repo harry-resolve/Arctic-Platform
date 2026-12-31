@@ -619,19 +619,3 @@ def test_router_replay_cancellation_during_freeze_resumes_after_it_settles():
             await asyncio.gather(replay, return_exceptions=True)
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    "extra_env, by_context, affinity",
-    [
-        (None, False, False),
-        ({"GLM53_PERF_OPT": "mtp_bf16_dcp8"}, False, False),
-        ({"ARCTIC_STICKY_PLACE_BY_CONTEXT": "1", "ARCTIC_LOG_AFFINITY": "1"}, True, True),
-    ],
-)
-def test_the_pool_scheduler_takes_placement_switches_from_the_model_extra_env(extra_env, by_context, affinity):
-    # The scheduler lives in the zone's shared driver process, whose os.environ never holds a model's extra_env.
-    pool = ReplicaPool()
-    pool._config = SimpleNamespace(extra_env=extra_env)
-    sch = pool._make_scheduler([MagicMock()], 4)
-    assert (sch._place_by_context, sch._log_affinity) == (by_context, affinity)

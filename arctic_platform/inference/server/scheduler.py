@@ -21,6 +21,8 @@ from arctic_platform.inference.server.metrics import RequestRecord, _BoundedDequ
 logger = logging.getLogger("arctic_platform.inference.server")
 
 _LOG_AFFINITY = os.environ.get("ARCTIC_LOG_AFFINITY", "") == "1"
+# Place a new sticky key on the worker whose live keys hold the fewest prompt tokens, instead of the fewest keys.
+_PLACE_BY_CONTEXT = os.environ.get("ARCTIC_STICKY_PLACE_BY_CONTEXT", "") == "1"
 _MAX_KEYS = 500_000
 # Requests a worker may hold, as a multiple of capacity, before the rest wait here for whichever worker frees first.
 _BACKLOG = 2
@@ -158,8 +160,8 @@ class Scheduler:
         capacity: int,
         prefix_routing: bool = False,
         max_request_records: int = 100_000,
-        place_by_context: bool = False,
-        log_affinity: bool = False,
+        place_by_context: bool | None = None,
+        log_affinity: bool | None = None,
     ) -> None:
         if not workers:
             raise ValueError("Scheduler requires at least one worker")
@@ -168,9 +170,9 @@ class Scheduler:
         self._capacity = capacity
         self._backlog = max(capacity, min(_BACKLOG * capacity, WORKER_MAX_CONCURRENCY - _CONTROL_SLOTS))
         self._prefix_routing = prefix_routing
-        # Place a new sticky key on the worker whose live keys hold the fewest prompt tokens, instead of the fewest keys.
-        self._place_by_context = place_by_context
-        self._log_affinity = log_affinity or _LOG_AFFINITY
+        # None: the process-wide setting.
+        self._place_by_context = _PLACE_BY_CONTEXT if place_by_context is None else place_by_context
+        self._log_affinity = _LOG_AFFINITY if log_affinity is None else log_affinity
         self._keys: OrderedDict[Hashable, int] = OrderedDict()
         # Requests no worker could take yet, dispatched in order by `_drain`.
         self._waiting: deque[_Request] = deque()
