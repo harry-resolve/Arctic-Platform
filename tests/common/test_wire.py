@@ -58,3 +58,26 @@ def test_force_chunk_empty_frame_emits_one_chunk():
 
     assert len(chunks) == 1
     assert wire.decode_byte_chunks(chunks, kind="request") == b""
+
+
+def test_byte_chunks_join_whatever_order_they_come_in():
+    original = wire.dumps({"x": torch.arange(5000)})
+    chunks = wire.encode_byte_chunks(original, kind="request", max_bytes=8192 + 1000)
+    assert len(chunks) > 11  # two-digit indices
+    joined = wire.decode_byte_chunks(chunks[::-1], kind="request")
+    assert type(joined) is bytes and joined == original
+
+
+def test_a_changed_or_malformed_byte_chunk_is_refused():
+    chunks = wire.encode_byte_chunks(wire.dumps({"x": torch.arange(5000)}), kind="request", max_bytes=8192 + 1000)
+    metadata = {"request_chunk": {k: v for k, v in wire.read_byte_chunk_metadata(chunks[1]).items() if k != "kind"}}
+    flipped = chunks[1][:-1] + bytes([chunks[1][-1] ^ 1])
+    refused = {
+        "sha256 mismatch": flipped,
+        "frame size mismatch": wire.dumps({"payload": torch.zeros(3, dtype=torch.uint8)}, metadata=metadata),
+        "1-D uint8": wire.dumps({"payload": torch.zeros(3, dtype=torch.int32)}, metadata=metadata),
+        "does not match its header": chunks[1][:-1],
+    }
+    for message, chunk in refused.items():
+        with pytest.raises(wire.WireError, match=message):
+            wire.decode_byte_chunks([chunks[0], chunk, *chunks[2:]], kind="request")
