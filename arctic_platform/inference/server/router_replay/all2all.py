@@ -159,6 +159,12 @@ class _TransferOp:
         return (*self.transfer_shape[:-1], self.transfer_shape[-1] * self.dtype.itemsize)
 
 
+def _clipped(token_range: tuple[int, int], length: int) -> tuple[int, int]:
+    """The part of a requested ``[start, end)`` that a capture of ``length`` positions has."""
+    start = min(max(int(token_range[0]), 0), length)
+    return start, min(max(int(token_range[1]), start), length)
+
+
 def _compute_plan(
     manifests: Sequence[_PerRankManifest],
 ) -> tuple[list[_TransferOp], set[str]]:
@@ -222,8 +228,7 @@ def _compute_plan(
             shape = shape_by_sid[sid]
             token_range = None
             if slicing and m.token_ranges is not None and sid in m.token_ranges:
-                start = min(max(int(m.token_ranges[sid][0]), 0), shape[0])
-                token_range = (start, min(max(int(m.token_ranges[sid][1]), start), shape[0]))
+                token_range = _clipped(m.token_ranges[sid], shape[0])
             plan.append(
                 _TransferOp(
                     sender_rank=sender_rank,
@@ -559,7 +564,13 @@ class RouterReplayGroup:
                 "sender (allow_missing) ids_head=%s",
                 len(dropped), len(needed_sample_ids), dropped[:8],
             )
-        n_recv = self._bounded(abort_key, plan, lambda: self._run_data_exchange_recv(rounds, cache_rx))
+
+        def run() -> int:
+            n = self._run_data_exchange_recv(rounds, cache_rx)
+            self._require_whole_arrivals(plan, cache_rx, manifest.token_ranges or {})
+            return n
+
+        n_recv = self._bounded(abort_key, plan, run)
         self._n_exchanges += 1
         self._n_tensors_recv += n_recv
         result = {"tensors_recv": n_recv, "dropped_sample_ids": dropped}
@@ -660,7 +671,9 @@ class RouterReplayGroup:
             staging_bytes=self._round_budget() if stages else None,
             supports_staged_rounds=True,
             supports_receiver_staging=True,
-            token_ranges=None if token_ranges is None else dict(token_ranges),
+            token_ranges=None if token_ranges is None else {
+                sid: (int(start), int(end)) for sid, (start, end) in token_ranges.items()
+            },
             supports_token_ranges=True,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
@@ -967,6 +980,28 @@ class RouterReplayGroup:
         capture = snapshot[op.sample_id]
         start, end = op.token_range or (0, capture.shape[0])
         return [piece.view(torch.uint8) for piece in capture.rows(start, end)]
+
+    def _require_whole_arrivals(
+        self, plan: list[_TransferOp], cache_rx: RouterReplayCacheRX, asked: Mapping[str, tuple[int, int]],
+    ) -> None:
+        """Raise unless each capture holds every position this rank asked for that the sender's capture has.
+
+        Compares the cache with this rank's own request, not with the plan the transfer was sized by. The
+        consumer reads a position it finds no entry for as expert 0.
+        """
+        short = []
+        for op in plan:
+            if op.recv_rank != self.rank:
+                continue
+            whole = op.shape[0]
+            start, end = (0, whole) if op.token_range is None else _clipped(asked.get(op.sample_id, (0, whole)), whole)
+            want = end - start
+            entry = cache_rx.peek(op.sample_id)
+            held = 0 if entry is None else entry["shape"][0]
+            if held != want:
+                short.append(f"{op.sample_id} holds {held} of {want} positions")
+        if short:
+            raise RuntimeError(f"router-replay: {len(short)} capture(s) arrived incomplete: " + "; ".join(short[:8]))
 
     def _run_data_exchange_recv(
         self,

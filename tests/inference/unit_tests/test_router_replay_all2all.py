@@ -769,3 +769,11 @@ def test_staged_rounds_leave_exact_and_never_hold_more_than_per_round_buffers_di
 
     assert wire == captures
     assert host_staging.peak <= _per_round_peak(sender, budget)
+
+
+def test_a_receivers_manifest_keeps_the_ranges_as_they_were_asked():
+    bounds = torch.tensor([0, 3])
+    manifest = _group("receiver", 0, [])._build_recv_manifest(["rr1:a"], token_ranges={"rr1:a": tuple(bounds)})
+    bounds[1] = 2
+
+    assert manifest.token_ranges == {"rr1:a": (0, 3)}

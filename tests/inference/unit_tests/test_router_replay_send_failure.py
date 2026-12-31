@@ -9,12 +9,14 @@ filled, in posted order, or until the communicator is aborted.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import socket
 import threading
 import time
 from collections import defaultdict, deque
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from vllm.distributed.utils import StatelessProcessGroup
@@ -244,6 +246,36 @@ def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_n
     assert all(group.nccl is rebuilt.built[rank] for rank, group in enumerate(groups))
     assert torch.equal(rxs[0].pop("rr1:c"), torch.full(CAPTURE_SHAPE, 3, dtype=torch.uint8))
     assert [group.stats()["n_comm_rebuilds"] for group in groups] == [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("sliced", [True, False], ids=["slice", "whole capture"])
+def test_a_capture_that_arrives_shorter_than_asked_fails_the_exchange(monkeypatch, sliced):
+    """Its missing positions would otherwise read as expert 0."""
+    compute = all2all._compute_plan
+
+    def one_position_short(manifests):
+        plan, missing = compute(manifests)
+        return [
+            dataclasses.replace(op, token_range=(0, op.transfer_shape[0] - 1)) if op.sample_id == "rr1:a" else op
+            for op in plan
+        ], missing
+
+    groups, txs, rxs, calls = _four_ranks(_Net(), store_timeout_s=30)
+    # A request past either end of the capture (position 4 is the row's last token, which has none) is not a short arrival.
+    ranges = {"rr1:c": tuple(np.array([5, 8], dtype=np.uint32)), "rr1:a": (-1, 3)} if sliced else None
+    calls[0] = lambda: groups[0].recv(rxs[0], needed_sample_ids=["rr1:c", "rr1:a"], token_ranges=ranges)
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+
+    for sid, value in dict(a=1, b=2, c=3, d=4).items():
+        txs[2 if sid in "ab" else 3].put(f"rr1:{sid}", torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
+    monkeypatch.setattr(all2all, "_compute_plan", one_position_short)
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    kind, error = outcomes[0]
+    assert kind == "error" and isinstance(error, RouterReplayExchangeError)
+    assert f"rr1:a holds {2 if sliced else 3} of {3 if sliced else 4} positions" in str(error)
 
 
 def test_a_rank_stuck_inside_group_end_cannot_hold_its_peers_past_the_deadline():
