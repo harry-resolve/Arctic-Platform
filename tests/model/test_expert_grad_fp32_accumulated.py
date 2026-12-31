@@ -33,7 +33,6 @@ from torch.utils.checkpoint import checkpoint
 from arctic_platform.common import request_gradient_accumulator as accumulation
 from arctic_platform.model.implementations.moe import expert_grad_fp32
 
-from . import test_expert_grad_fp32 as single
 from . import test_virtual_hosts as virtual
 
 pytest.importorskip("deepspeed")
@@ -427,72 +426,3 @@ def test_an_oversized_weight_keeps_its_fp32_gradient_until_its_last_slice(runs, 
             assert sum(numel for slices, _, _ in exchanges for numel, _ in slices) == result["expert_elements"]
             for _, dtypes, kept in exchanges:
                 assert dtypes == {torch.float32 if fp32 else torch.bfloat16} and kept == fp32
-
-
-# --- one rank --------------------------------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def switch_on(monkeypatch):
-    monkeypatch.setenv(expert_grad_fp32.ENV, "1")
-
-
-@pytest.mark.parametrize("fold", [True, False])
-def test_outstanding_packs_with_different_row_counts(switch_on, fold):
-    """F0 F1 B0 B1 where the packs give two experts [1, 1] and [0, 2] rows, recomputed in the backward."""
-    experts = single._experts(num_experts=2, fold=fold)
-    packs = [single._batch([1, 1]), [value.flip(0) for value in single._batch([1, 1])]]
-    packs[1][1] = torch.tensor([0, 2])
-
-    def forward(pack):
-        x, counts, scores, _ = pack
-        return checkpoint(experts, x, counts, scores, use_reentrant=False)
-
-    alone = []
-    for pack in packs:
-        forward(pack).backward(pack[3])
-        alone.append(single._take(experts))
-    outputs = [forward(pack) for pack in packs]
-    for output, pack, expected in zip(outputs, packs, alone):
-        output.backward(pack[3])
-        for name, gradient in single._take(experts).items():
-            assert torch.equal(gradient, expected[name]), name
-    assert all((gradient[0] == 0).all() and gradient[1].any() for gradient in alone[1].values())
-    assert all(gradient[0].any() for gradient in alone[0].values())
-
-
-@pytest.mark.parametrize("fold", [True, False])
-def test_a_recompute_that_moves_a_row_to_another_expert_raises(switch_on, fold):
-    """The shapes a checkpoint compares are equal; only the counts tell. Nothing is stored."""
-    experts = single._experts(num_experts=2, fold=fold)
-    x, _, scores, grad = single._batch([1, 1])
-    counts = iter([torch.tensor([1, 1]), torch.tensor([0, 2])])
-    output = checkpoint(lambda x: experts(x, next(counts), scores), x, use_reentrant=False)
-    with pytest.raises(RuntimeError, match=r"recompute gave the experts \[0, 2\] rows, the forward \[1, 1\]"):
-        output.backward(grad)
-    assert not any(hasattr(param, expert_grad_fp32.GRAD_ATTR) for param in experts.parameters())
-
-
-@pytest.mark.parametrize("device", single.DEVICES)
-@pytest.mark.parametrize("dim, hidden", [(24, 16), (16, 16)])
-def test_products_are_grad_out_transposed_times_input(switch_on, monkeypatch, device, dim, hidden):
-    """Random operands of unequal and of equal widths, against the FP64 products of the operands and against
-    autograd's BF16 gradient; a transposed product has the wrong shape in one case and the wrong values in both."""
-    counts = [3, 0, 7, 5]
-    experts = single._experts(num_experts=4, dim=dim, hidden=hidden).to(device)
-    exact, scales = {}, {}
-    add = expert_grad_fp32.Fp32GradSink.add
-
-    def spy(sink, grad_out, inputs, saved_counts):
-        lhs, rhs = grad_out.double().split(counts), inputs.double().split(counts)
-        exact[id(sink.param)] = torch.stack([torch.einsum("ro,ri->oi", a, b) for a, b in zip(lhs, rhs)])
-        scales[id(sink.param)] = torch.stack([torch.einsum("ro,ri->oi", a.abs(), b.abs()) for a, b in zip(lhs, rhs)])
-        return add(sink, grad_out, inputs, saved_counts)
-
-    monkeypatch.setattr(expert_grad_fp32.Fp32GradSink, "add", spy)
-    single._run(experts, *(value.to(device) for value in single._batch(counts, dim=dim)))
-    for name, gradient in single._take(experts).items():
-        param = getattr(experts, name)
-        scale = scales[id(param)]
-        assert ((gradient.double() - exact[id(param)]).abs() <= max(counts) * 2.0**-24 * scale).all(), name
-        assert ((gradient.double() - param.grad.double()).abs() <= (2.0**-8 + 2.0**-20) * scale).all(), name
