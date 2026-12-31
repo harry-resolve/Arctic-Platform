@@ -49,8 +49,16 @@ def _scenario(env, kind="net", requests=(5,), boundary=True, **more):
     reduce-to-owner or overlap_comm."""
     scenario = dict(env=env, kind=kind, requests=requests, boundary=boundary)
     defaults = dict(
-        shard=None, explicit=False, restore=False, interrupt=None, owner=False, overlap=False, window=None, host=_HOST,
+        shard=None,
+        explicit=False,
+        restore=False,
+        interrupt=None,
+        owner=False,
+        overlap=False,
+        window=None,
+        host=_HOST,
         bucket=_BUCKET,
+        unused=False,
     )
     return scenario | defaults | more
 
@@ -71,6 +79,9 @@ _SCENARIOS = dict(
     # per host, exchanged slice by slice.
     host2=_scenario("host", host=2),
     dyadic_host2=_scenario("host", kind="dyadic", host=2),
+    # A trainable weight that never gets a gradient (as weights used under no_grad): not refused, stepped as today.
+    unused_base=_scenario(None, kind="dyadic", unused=True),
+    unused_host=_scenario("host", kind="dyadic", unused=True),
     # A bucket of 50 elements: every expert and dense weight is larger and bypasses the bucket, over two requests.
     oversized_base=_scenario(None, requests=(4, 3), bucket=50),
     oversized_host=_scenario("host", requests=(4, 3), bucket=50),
@@ -92,6 +103,21 @@ _SCENARIOS = dict(
     # Last: the refused backward leaves its engine unusable.
     interrupt_host=_scenario("host", kind="dyadic", requests=(3, 2), interrupt=3),
 )
+
+
+class _NetWithUnused(_Net):
+    """``_Net`` with one more trainable weight that no loss uses."""
+
+    def __init__(self, ep_rank: int, checkpoint: bool):
+        super().__init__(ep_rank, checkpoint)
+        self.unused = torch.nn.Parameter(torch.full((_DIM, _DIM), 0.5))
+
+    def forward(self, x, coefficients=None, swap=False):
+        if coefficients is None:
+            return super().forward(x)
+        params = {name: param for name, param in self.named_parameters() if name != "unused"}
+        loss = sum((param.float() * coefficients[name]).sum() for name, param in params.items())
+        return loss, loss.detach()
 
 
 def _inputs(scenario: dict, engine, call: int, rank: int) -> tuple:
@@ -116,7 +142,7 @@ def _build(scenario: dict, rank: int):
     from arctic_platform.common.optimizer import OptimizerSettings
     from arctic_platform.model.implementations.moe.deepspeed_integration import patch_deepspeed_moe_detection
 
-    model = _Net(_ep_ranks(_GROUP)[0], checkpoint=False)
+    model = (_NetWithUnused if scenario["unused"] else _Net)(_ep_ranks(_GROUP)[0], checkpoint=False)
     for block in model.layers:
         for param in block.mlp.experts.parameters():
             param.allreduce = False
@@ -135,7 +161,13 @@ def _build(scenario: dict, rank: int):
         TrainingEngineSpec(dtype="bfloat16", world_size=_WORLD, ds_overrides={"zero_optimization": zero})
     )
     engine, _, _ = initialize_training_engine(
-        model, ds_config, optimizer=OptimizerSettings(name="torch_adamw", lr=1e-3), ep_size=_EP, mpu=None, model_path="", rank=rank
+        model,
+        ds_config,
+        optimizer=OptimizerSettings(name="torch_adamw", lr=1e-3),
+        ep_size=_EP,
+        mpu=None,
+        model_path="",
+        rank=rank,
     )
     return engine
 
@@ -175,6 +207,15 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             installed = isinstance(accumulator, request_gradient_accumulator.RequestGradientAccumulator)
             if installed and scenario["explicit"]:
                 accumulator.auto_drain = False
+            if installed:
+                result["stepped"] = 0
+                underlying = accumulator._step
+
+                def counting(closure=None):
+                    result["stepped"] += 1
+                    return underlying(closure)
+
+                accumulator._step = counting
             if installed and scenario["window"] is not None:
                 accumulator.window = scenario["window"]
             if installed:
@@ -239,7 +280,8 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
                 return result
             phase[:] = ["read"]
             if scenario["boundary"]:
-                result["grads"] = {n: safe_get_full_grad(p).clone() for n, p in engine.module.named_parameters()}
+                grads = {n: safe_get_full_grad(p) for n, p in engine.module.named_parameters()}
+                result["grads"] = {n: g.clone() for n, g in grads.items() if g is not None}
             result["before"] = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
             phase[:] = ["step"]
             engine.set_gradient_accumulation_boundary(True)
@@ -274,7 +316,14 @@ def _rank_main(rank: int, world: int, port: int, root: str) -> None:
             reduces.append((*phase, members, str(tensor.dtype), tensor.numel()))
             return all_reduce(tensor, op=op, group=group, async_op=async_op)
 
-        with mock.patch.object(dist, "all_reduce", spy):
+        all_gather = dist.all_gather
+
+        def gather_spy(tensor_list, tensor, group=None, async_op=False):
+            members = tuple(range(world)) if group is None else tuple(dist.get_process_group_ranks(group))
+            reduces.append((*phase, members, "gather:" + str(tensor.dtype), tensor.numel()))
+            return all_gather(tensor_list, tensor, group=group, async_op=async_op)
+
+        with mock.patch.object(dist, "all_reduce", spy), mock.patch.object(dist, "all_gather", gather_spy):
             for name, scenario in _SCENARIOS.items():
                 phase[:] = ["build"]
                 reduces = []
@@ -343,7 +392,9 @@ def test_every_rank_logs_the_arrival_line_on_and_off(ranks):
         on = [line for line in record["results"]["host"]["log"] if line.startswith("request gradient accumulator:")]
         off = [line for line in record["results"]["base"]["log"] if line.startswith("request gradient accumulator:")]
         assert len(on) == 1 and "mode=host auto_drain=True dense_ranks=8 expert_copies=4 host_bytes=" in on[0], on
-        assert off == ["request gradient accumulator: mode=off auto_drain=False dense_ranks=8 expert_copies=4 host_bytes=0"]
+        assert off == [
+            "request gradient accumulator: mode=off auto_drain=False dense_ranks=8 expert_copies=4 host_bytes=0"
+        ]
 
 
 def test_groups_are_summed_on_the_host_where_members_share_one(ranks):
@@ -399,7 +450,9 @@ def test_two_requests_then_one_step_keep_both_requests(ranks):
     _assert_within_order_bound(ranks, "two_host", "two_base")
     for record in ranks:
         two, one = record["results"]["two_host"], record["results"]["host"]
-        assert any(not torch.equal(two["grads"][p], one["grads"][p]) for p in two["grads"]), "the second request added nothing"
+        assert any(
+            not torch.equal(two["grads"][p], one["grads"][p]) for p in two["grads"]
+        ), "the second request added nothing"
 
 
 def test_explicit_drain_gives_the_same_bits_as_the_automatic_one(ranks):
@@ -418,6 +471,7 @@ def test_explicit_drain_gives_the_same_bits_as_the_automatic_one(ranks):
         ("single_host", "single_base"),
         ("dyadic_window_host", "dyadic_shard_base"),
         ("dyadic_host2", "dyadic_base"),
+        ("unused_host", "unused_base"),
     ],
 )
 def test_exactly_summable_gradients_give_identical_partitions_and_weights(ranks, name, baseline):
@@ -478,7 +532,7 @@ def test_no_call_but_a_request_s_last_all_reduces_beyond_a_host(ranks, name):
         entries = [e for e in record["results"][name]["reduces"] if e[0] in ("call", "drain")]
         inside = [e for e in entries if e[0] == "call" and (scenario["explicit"] or e[1] not in lasts)]
         assert inside and all(one_host(e[2]) for e in inside), sorted({e[2] for e in inside if not one_host(e[2])})
-        assert {e[3] for e in inside} == {"torch.float32", "torch.int64"}
+        assert {e[3] for e in inside} == {"torch.float32", "torch.int64"}, "a gather or another dtype in a call"
         drained = [e for e in entries if (e[0] == "drain" or e[1] in lasts) and not one_host(e[2])]
         assert drained and {e[3] for e in drained} >= {"torch.float32"}, "the drain exchanged nothing across hosts"
 
@@ -501,6 +555,7 @@ def test_step_after_an_interrupted_backward_raises_and_leaves_the_weights(ranks)
         result = record["results"]["interrupt_host"]
         assert "interrupted" in (result["error"] or ""), result["error"]
         assert "not drained" in (result["step_error"] or ""), result["step_error"]
+        assert result["stepped"] == 0, "the underlying optimizer step ran over the failed request"
         for param, weight in result["after"].items():
             torch_assert_equal(weight, result["before"][param], msg=param)
 
@@ -524,3 +579,12 @@ def test_an_export_inside_a_request_neither_drains_nor_runs_a_collective(ranks):
         result = record["results"]["restore_host"]
         assert result["export"] == (1, 1), result["export"]
         assert not [entry for entry in result["reduces"] if entry[0] == "export"]
+
+
+def test_a_weight_that_never_gets_a_gradient_is_stepped_as_on_the_per_call_path(ranks):
+    for record in ranks:
+        new, old = record["results"]["unused_host"], record["results"]["unused_base"]
+        assert new["error"] is None and new["step_error"] is None, (new["error"], new["step_error"])
+        # Weight decay alone moves it below bf16's resolution here: the check is equality with the per-call path.
+        torch_assert_equal(new["after"]["unused"], old["after"]["unused"], msg="unused")
+        assert "unused" not in new["grads"] or not new["grads"]["unused"].any()

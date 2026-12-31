@@ -33,6 +33,13 @@ asks (``auto_drain=False``). ``step()`` refuses while anything is not drained. E
 FP32, scaled by the reciprocal of the averaging divisor and summed in FP32 (the in-place division of the bf16 staging
 tensor is skipped through :mod:`fp32_gradient_average`), so the partition at ``step()`` equals the per-call path's up
 to FP32 summation order, bit for bit when the divisor is a power of two and the terms sum exactly.
+
+Assumptions, as for the per-call path: every member of a process group holds the same optimizer groups in the same
+order and reduces the same parameters in the same order on every call (a parameter that never gets a gradient is
+fine; one that gets it in some calls only is refused); a rank's calls run on one stream; the averaging divisor is a
+power of two for bit equality with the per-call path (another divisor scales by its FP32 reciprocal, which can differ
+from a division by one unit in the last place per term). Any refusal latches: ``drain()`` and ``step()`` then raise
+until a restore (``load_state_dict``).
 """
 
 from __future__ import annotations
@@ -151,9 +158,8 @@ class _HostAdder:
         begin = time.perf_counter()
         self._queue.join()
         self.waited += time.perf_counter() - begin
-        if self._error is not None:
-            error, self._error = self._error, None
-            raise RuntimeError(f"{ENV}: a host gradient add failed") from error
+        if self._error is not None:  # kept: sums after a failed add are incomplete until a restore
+            raise RuntimeError(f"{ENV}: a host gradient add failed") from self._error
 
     def close(self) -> None:
         self._queue.put(None)
@@ -215,7 +221,9 @@ class _Stager:
         self.slot_bytes = slot_bytes
         self.host = [torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=self.cuda) for _ in range(_STAGING_SLOTS)]
         self.gpu = (
-            [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(_STAGING_SLOTS)] if self.cuda else []
+            [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(_STAGING_SLOTS)]
+            if self.cuda
+            else []
         )
         self.copy_stream = torch.cuda.Stream(device=device) if self.cuda else None
         self.free: queue.Queue = queue.Queue()
@@ -260,6 +268,7 @@ class _Chunk:
     sums: list[torch.Tensor | None]  # per slice (per window in a host-summed group)
     outputs: list[torch.Tensor | None] = field(default_factory=list)  # owned slices' FP32 partition views, latest call
     fresh: bool = True  # the next call writes the sums instead of adding
+    window: int = 0  # elements per window, fixed when the chunk is first seen
 
 
 @dataclass
@@ -293,6 +302,7 @@ class RequestGradientAccumulator:
         self.adder = _HostAdder()
         weakref.finalize(self, self.adder.close)
         self.calls = 0
+        self.failed: str | None = None  # a refusal: latched until a restore
         self.in_epilogue = False
         self.drains = 0
         self.host_bytes = 0
@@ -309,6 +319,8 @@ class RequestGradientAccumulator:
         optimizer.load_state_dict = self.load_state_dict
 
     def _error(self, what: str) -> RuntimeError:
+        """Latches: a later drain or step raises too, until a restore."""
+        self.failed = self.failed or what
         return RuntimeError(f"{what} ({ENV} is on: gradients are exchanged once per request)")
 
     def _scale(self) -> float:
@@ -332,12 +344,17 @@ class RequestGradientAccumulator:
             raise self._error(f"a gradient exchange over a process group this rank did not register: {process_group}")
         if divide:  # average_tensor passes divide=False; a dividing caller is unknown
             raise self._error("a gradient exchange asked to divide by the group size")
+        if self.optimizer.gradient_average and self.optimizer.dtype != torch.float32:
+            # The FP32 average turns this off while average_tensor runs: on here, the bucket was divided in bf16.
+            raise self._error("a gradient bucket divided in place below FP32 reached the exchange")
         output_bucket = list(output_bucket) if output_bucket is not None else [None] * len(small_bucket)
-        layout = tuple((buf.numel(), output is not None) for buf, output in zip(small_bucket, output_bucket, strict=True))
+        layout = tuple(
+            (buf.numel(), output is not None) for buf, output in zip(small_bucket, output_bucket, strict=True)
+        )
         total = sum(numel for numel, _ in layout)
         if not group.sealed and group.position == len(group.chunks):
-            count = len(layout) if group.host is None else len(self._windows(total, group.host_size))
-            group.chunks.append(_Chunk(layout, total, [None] * count))
+            count = len(layout) if group.host is None else len(self._windows(total, group.host_size, self.window))
+            group.chunks.append(_Chunk(layout, total, [None] * count, window=self.window))
         if group.position >= len(group.chunks) or group.chunks[group.position].layout != layout:
             known = group.chunks[group.position].layout if group.position < len(group.chunks) else None
             raise self._error(
@@ -359,8 +376,8 @@ class RequestGradientAccumulator:
             flat = buf.reshape(-1)
             if output is not None:
                 target = output.view(-1)
-                for start in range(0, flat.numel(), self.window):  # bounded GPU temporaries for oversized slices
-                    stop = min(start + self.window, flat.numel())
+                for start in range(0, flat.numel(), chunk.window):  # bounded GPU temporaries for oversized slices
+                    stop = min(start + chunk.window, flat.numel())
                     target[start:stop].add_(_to_fp32(flat[start:stop], scale))
                 continue
             if chunk.sums[index] is None:
@@ -373,14 +390,15 @@ class RequestGradientAccumulator:
         disagree raise together instead of waiting for each other."""
         import torch.distributed as dist
 
-        mine = [group.role, group.position - 1, chunk.total, self.window]
-        self._agree(mine, self.host_world, ("group role", "chunk position", "chunk elements", "window"), "this host's ranks")
+        mine = [group.role, group.position - 1, chunk.window]
+        self._agree(mine, self.host_world, ("group role", "chunk position", "window"), "this host's ranks")
+        self._agree([chunk.total], group.host, ("chunk elements",), "this group's members on the host")
         flats = [buf.reshape(-1) for buf in small_bucket]
         offsets = [0]
         for flat in flats:
             offsets.append(offsets[-1] + flat.numel())
         scale = self._scale()
-        for window, (start, length, segment) in enumerate(self._windows(chunk.total, group.host_size)):
+        for window, (start, length, segment) in enumerate(self._windows(chunk.total, group.host_size, chunk.window)):
             padded = torch.zeros(segment * group.host_size, dtype=torch.float32, device=self.device)
             for flat, offset in zip(flats, offsets, strict=False):
                 low, high = max(offset, start), min(offset + flat.numel(), start + length)
@@ -400,12 +418,13 @@ class RequestGradientAccumulator:
         for host, start, event, release in self.stager.pieces(source):
             self.adder.submit(target[start : start + host.numel()], host, scale, write, event, release)
 
-    def _windows(self, total: int, members: int):
-        """(start, length, segment) of the windows a chunk is reduced in: lengths at most one bucket, segments a padded
+    @staticmethod
+    def _windows(total: int, members: int, window: int):
+        """(start, length, segment) of the windows a chunk is reduced in: lengths at most ``window``, segments a padded
         1/``members`` of each."""
         return [
-            (start, min(self.window, total - start), -(-min(self.window, total - start) // members))
-            for start in range(0, total, self.window)
+            (start, min(window, total - start), -(-min(window, total - start) // members))
+            for start in range(0, total, window)
         ]
 
     def _agree(self, mine: list[int], process_group, names: tuple[str, ...], who: str) -> None:
@@ -421,7 +440,9 @@ class RequestGradientAccumulator:
             if low != high
         ]
         if differing:
-            raise self._error(f"{who} are about to exchange different gradients, they differ in " + "; ".join(differing))
+            raise self._error(
+                f"{who} are about to exchange different gradients, they differ in " + "; ".join(differing)
+            )
 
     def independent_gradient_partition_epilogue(self):
         self.in_epilogue = True
@@ -464,12 +485,13 @@ class RequestGradientAccumulator:
 
     def _end_call(self) -> None:
         self.in_epilogue = False
-        for group in self.groups:
+        for group in self.groups:  # every group checked before any is reset
             if group.sealed and (group.bucketed, group.position) != (len(group.params), len(group.chunks)):
                 raise self._error(
-                    f"this model call reduced {group.bucketed} parameters in {group.position} chunks for process group "
-                    f"{group.ranks[:4]}..., earlier calls {len(group.params)} in {len(group.chunks)}"
+                    f"this model call reduced {group.bucketed} parameters in {group.position} chunks for process group"
+                    f" {group.ranks[:4]}..., earlier calls {len(group.params)} in {len(group.chunks)}"
                 )
+        for group in self.groups:
             group.sealed = group.sealed or group.bucketed > 0
             group.bucketed = group.position = 0
         self.calls += 1
@@ -484,6 +506,8 @@ class RequestGradientAccumulator:
     def drain(self) -> None:
         """Exchanges the accumulated sums and adds them to the owners' FP32 partitions; every member of every group
         this rank holds must call it at the same point. A no-op with no call since the last drain."""
+        if self.failed is not None:
+            raise self._error(f"drain() after a refusal: {self.failed}")
         if any(group.position or group.bucketed for group in self.groups):
             raise self._error("drain() inside a model call: some gradient buckets of this call are not reduced yet")
         if self.calls == 0:
@@ -493,6 +517,7 @@ class RequestGradientAccumulator:
         if self.last_call is not None:
             torch.cuda.current_stream(self.device).wait_event(self.last_call)
         exchanged = [group for group in self.groups if len(group.ranks) > 1]  # a group of one holds all its slices
+        refusal = None
         for group in exchanged:
             mine = [
                 group.role,
@@ -503,7 +528,11 @@ class RequestGradientAccumulator:
                 _digest(group.params),
             ]
             names = ("group role", "calls", "chunks", "window", "chunk sizes", "parameters")
-            self._agree(mine, group.process_group, names, "the group's members")
+            try:
+                self._agree(mine, group.process_group, names, "the group's members")
+            except RuntimeError as error:  # every member of this group raised; the other groups must hear of it
+                refusal = refusal or error
+        self._agree_world(refusal)
         host_bytes = 0
         for group in self.groups:
             for chunk in group.chunks:
@@ -537,6 +566,17 @@ class RequestGradientAccumulator:
         self.calls = 0
         self.stager.waited = self.adder.waited = 0.0
 
+    def _agree_world(self, refusal: RuntimeError | None) -> None:
+        """One flag over every rank before any sum is exchanged: a refusal in one group stops every group."""
+        import torch.distributed as dist
+
+        flag = torch.tensor([int(refusal is not None)], dtype=torch.int64, device=self.device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        if refusal is not None:
+            raise refusal
+        if int(flag) != 0:
+            raise self._error("another rank refused this drain: its group's members disagree on what to exchange")
+
     def _device_copy(self, host: torch.Tensor) -> torch.Tensor:
         return host.to(self.device, non_blocking=True)
 
@@ -554,13 +594,15 @@ class RequestGradientAccumulator:
         import torch.distributed as dist
 
         offsets = self._offsets(chunk)
-        for begin, length, _ in self._windows(chunk.total, 1):
+        for begin, length, _ in self._windows(chunk.total, 1, chunk.window):
             exchanged = torch.zeros(length, dtype=torch.float32, device=self.device)
             for index, ((numel, owned), offset) in enumerate(zip(chunk.layout, offsets, strict=True)):
                 low, high = max(offset, begin), min(offset + numel, begin + length)
                 if owned or low >= high:
                     continue
-                exchanged[low - begin : high - begin].copy_(self._device_copy(chunk.sums[index][low - offset : high - offset]))
+                exchanged[low - begin : high - begin].copy_(
+                    self._device_copy(chunk.sums[index][low - offset : high - offset])
+                )
             dist.all_reduce(exchanged, group=group.process_group)
             self._add_owned(chunk, offsets, begin, exchanged)
 
@@ -570,7 +612,7 @@ class RequestGradientAccumulator:
         import torch.distributed as dist
 
         offsets = self._offsets(chunk)
-        for window, (begin, length, _) in enumerate(self._windows(chunk.total, group.host_size)):
+        for window, (begin, length, _) in enumerate(self._windows(chunk.total, group.host_size, chunk.window)):
             summed = self._device_copy(chunk.sums[window])
             if group.column is not None:
                 dist.all_reduce(summed, group=group.column)
@@ -586,6 +628,8 @@ class RequestGradientAccumulator:
                 output.view(-1)[low - offset : high - offset].add_(totals[low - begin : high - begin])
 
     def step(self, closure=None):
+        if self.failed is not None:
+            raise self._error(f"step() after a refusal, before a restore: {self.failed}")
         pending = sum(len(params) for params in self._bucketed().values())
         if self.calls > 0 or pending > 0 or any(group.position for group in self.groups):
             raise self._error(
@@ -602,7 +646,11 @@ class RequestGradientAccumulator:
         them: DeepSpeed's ``zero_grad`` clears neither."""
         try:
             self.adder.wait()
+        except RuntimeError:
+            pass  # the restore drops what the failed add left
         finally:
+            self.adder._error = None
+            self.failed = None
             self.calls = 0
             for group in self.groups:
                 group.position = group.bucketed = 0
@@ -637,7 +685,11 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
     def refuse(condition: str) -> ValueError:
         return ValueError(f"{ENV} is set, and exchanging gradients once per request needs {condition}")
 
-    others = [name for name in _EXCLUSIVE if os.environ.get(name, "").strip() not in ("", "0", "1" if "INTERVAL" in name else "")]
+    others = [
+        name
+        for name in _EXCLUSIVE
+        if os.environ.get(name, "").strip() not in ("", "0", "1" if "INTERVAL" in name else "")
+    ]
     if others:
         raise refuse(f"none of {_EXCLUSIVE} (it replaces them); set: {others}")
     replaced = [name for name in _WRAPPED if name in getattr(optimizer, "__dict__", {})]
@@ -677,7 +729,9 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
     divides_below_fp32 = optimizer.gradient_average and optimizer.dtype != torch.float32
     if divides_below_fp32 and not getattr(optimizer, fp32_gradient_average.INSTALLED, False):
         if "average_tensor" in getattr(optimizer, "__dict__", {}):
-            raise refuse("average_tensor unwrapped or wrapped by ARCTIC_FP32_GRADIENT_AVERAGE; something else wraps it")
+            raise refuse(
+                "average_tensor unwrapped or wrapped by ARCTIC_FP32_GRADIENT_AVERAGE; something else wraps it"
+            )
         fp32_gradient_average.install(optimizer)
 
     world = dist.get_world_size()
@@ -695,7 +749,9 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
     # Every member of every group must hold it, or a drain would wait for a rank that never comes.
     absent = [(key, rank) for key in all_groups for rank in key[0] if key not in every[rank]]
     if absent:
-        raise refuse(f"every member of a process group to reduce over it; missing (group ranks, role, rank): {absent[:3]}")
+        raise refuse(
+            f"every member of a process group to reduce over it; missing (group ranks, role, rank): {absent[:3]}"
+        )
     # Per group: summed on the host when every host holds the same number (>1) of its members. Its host and column
     # subgroups are its own; every rank creates every subgroup, in the same order.
     plans: dict[tuple, tuple[dict[int, tuple[int, ...]], dict[int, tuple[int, ...]]]] = {}
@@ -720,7 +776,7 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
         for ranks in sorted(set(host_of.values())) + sorted(set(column_of.values())):
             handle = dist.new_group(list(ranks))
             if me in ranks:
-                created[(key, ranks)] = handle
+                created[key, ranks] = handle
     # One communicator over every rank of each host, for the per-call checks; the host-summed roles must match on it.
     host_sets = sorted({tuple(rank for rank in range(world) if hosts[rank] == name) for name in set(hosts)})
     host_world = None
@@ -729,7 +785,9 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
         if me in ranks:
             host_world = handle
     summed_roles = [sorted(key[1] for key in every[rank] if key in plans) for rank in range(world)]
-    uneven = [name for name in set(hosts) if len({tuple(summed_roles[r]) for r in range(world) if hosts[r] == name}) > 1]
+    uneven = [
+        name for name in set(hosts) if len({tuple(summed_roles[r]) for r in range(world) if hosts[r] == name}) > 1
+    ]
     if uneven:
         raise refuse(f"every rank of a host to sum the same groups on it; hosts {sorted(uneven)[:3]} differ")
     groups = []
@@ -737,10 +795,10 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
         ranks, role = my_keys[key]
         group = _Group(process_group=pg, ranks=ranks, role=role)
         if (ranks, role) in plans:
-            host_of, column_of = plans[(ranks, role)]
-            group.host = created[((ranks, role), host_of[me])]
+            host_of, column_of = plans[ranks, role]
+            group.host = created[(ranks, role), host_of[me]]
             group.host_size, group.host_rank = len(host_of[me]), host_of[me].index(me)
-            group.column = created[((ranks, role), column_of[me])] if me in column_of else None
+            group.column = created[(ranks, role), column_of[me]] if me in column_of else None
         groups.append(group)
     host_bytes = 0
     for index, params in enumerate(optimizer.bit16_groups):
