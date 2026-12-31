@@ -72,6 +72,33 @@ def placement_value() -> str | dict | None:
     return _configured
 
 
+# V > 1: this process's one-host expert group stands for the group of V hosts (``configure_virtual_hosts``).
+_virtual_hosts = 1
+
+
+def configure_virtual_hosts(virtual_hosts: int) -> None:
+    """Make every MoE layer that ``apply_expert_placement`` sees next reproduce an expert group of ``virtual_hosts``
+    times its ranks: the slot order here and the exchange's fold (``MoE.set_virtual_hosts``). 1 turns it off."""
+    global _virtual_hosts
+    if virtual_hosts < 1:
+        raise ValueError(f"virtual_hosts must be at least 1, got {virtual_hosts}")
+    _virtual_hosts = virtual_hosts
+
+
+def virtual_host_slots(num_experts: int, ep_size: int, virtual_hosts: int) -> list[int]:
+    """``out[slot]`` = the slot in the group of ``ep_size * virtual_hosts`` ranks: rank ``g`` holds, in order, the
+    slots of that group's ranks ``g, g + ep_size, g + 2 * ep_size, ...``"""
+    per_rank, rest = divmod(num_experts, ep_size * virtual_hosts)
+    if rest:
+        raise ValueError(f"{num_experts} experts do not split over {virtual_hosts} x {ep_size} ranks")
+    return [
+        (host * ep_size + rank) * per_rank + expert
+        for rank in range(ep_size)
+        for host in range(virtual_hosts)
+        for expert in range(per_rank)
+    ]
+
+
 def read_placement(value: str | dict) -> dict:
     """The placement object of ``value``: a JSON file path, the JSON text, or the object itself."""
     if isinstance(value, dict):
@@ -156,13 +183,13 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
 
     Runs after the expert weights are loaded (contiguous, local tensors) and before PEFT adapters or the optimizer
     exist, on every rank in lockstep (the weight moves are EP-group collectives)."""
-    value = placement_value()
-    if not value:
+    value, virtual_hosts = placement_value(), _virtual_hosts
+    if not value and virtual_hosts == 1:
         return 0
     from .distributed.expert_parallel import get_ep_group
     from .layers.moe import _unwrap_experts
 
-    spec = read_placement(value)
+    spec = read_placement(value) if value else {"layers": {}}
     rows = {int(layer): row for layer, row in spec["layers"].items()}
     layers = _moe_layers(model)
     layout = current_layout()
@@ -171,9 +198,13 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
     unknown = sorted(set(rows) - {layer for layer, _ in layers})
     if unknown:
         raise ValueError(f"the expert placement places layers {unknown}, which are not MoE layers of this model")
+    if virtual_hosts > 1 and not layers:
+        raise NotImplementedError("virtual hosts need MoE layers of the shared MoE class; this model has none")
     placed, group, device = 0, None, None
     for layer, block in layers:
         row = rows.get(layer)
+        if row is None and virtual_hosts > 1:
+            row = list(range(_unwrap_experts(block.experts).num_experts))
         if row is None:
             continue
         if block.expert_slot is not None:
@@ -186,8 +217,14 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
         if group is None:
             raise ValueError(f"an expert placement needs expert parallelism; layer {layer} has no EP group")
         ep = dist.get_world_size(group)
-        if int(spec.get("ep_size", ep)) != ep:
-            raise ValueError(f"the expert placement was fitted for EP {spec['ep_size']}, the job runs EP {ep}")
+        if int(spec.get("ep_size", ep * virtual_hosts)) != ep * virtual_hosts:
+            raise ValueError(
+                f"the expert placement was fitted for EP {spec['ep_size']}, the job runs EP {ep * virtual_hosts}"
+            )
+        if virtual_hosts > 1:
+            # ``row`` is the reproduced group's placement; each rank here holds that of several of its ranks.
+            row = [row[slot] for slot in virtual_host_slots(num_experts, ep, virtual_hosts)]
+            block.set_virtual_hosts(virtual_hosts)
         slot_expert = torch.tensor(row, dtype=torch.long)
         expert_slot = inverse(slot_expert)
         tensors = _expert_tensors(experts, num_experts // ep)

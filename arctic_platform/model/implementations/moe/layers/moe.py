@@ -30,6 +30,8 @@ from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
 from ..routing_weights import apply_routing_weights
 from ..routing_weights import weighted_down_projection
+from ..token_combine import fan_out_hosts
+from ..token_combine import fold_hosts
 from ..ultraep_replicas import frozen_quantized
 
 if TYPE_CHECKING:
@@ -91,22 +93,56 @@ class _AddChunkGrad(torch.autograd.Function):
         return None, None
 
 
-def _experts_per_chunk(experts: nn.Module, num_chunks: int):
+class _SplitHosts(torch.autograd.Function):
+    """A rank's expert weights as one view per virtual host. The hosts' gradients are of different experts: they are
+    laid side by side in the weight's dtype, where slicing would add a full-size gradient per host."""
+
+    @staticmethod
+    def forward(ctx, param, hosts):
+        return tuple(param.view(hosts, -1, *param.shape[1:]).unbind(0))
+
+    @staticmethod
+    def backward(ctx, *grads):
+        return torch.cat(grads), None
+
+
+# On every weight a virtual host's experts are called with: ``(the rank's Parameter, its first expert here)``. The
+# tensor is ``parameter[first : first + len(tensor)]``.
+_EXPERT_SLICE_ATTR = "_arctic_expert_slice"
+
+
+def _split_hosts(param: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
+    views = _SplitHosts.apply(param, hosts)
+    for host, view in enumerate(views):
+        setattr(view, _EXPERT_SLICE_ATTR, (param, host * view.shape[0]))
+    return views
+
+
+def _experts_per_chunk(experts: nn.Module, num_chunks: int, weights: dict[str, torch.Tensor] | None = None):
     """``experts`` for each of ``num_chunks`` chunks of one call, summing their weight gradients in fp32.
 
     Autograd adds the gradients of a tensor used several times in that tensor's dtype, so experts run once per chunk
     would sum their weight gradients in bf16 before ZeRO's fp32 accumulation sees them. Each chunk reads views whose
     backward adds into an fp32 total; a root view per weight, which backward reaches after every chunk that
     contributed, hands the weight the total once.
+
+    ``weights`` stand in for the parameters of the same names (one virtual host's experts).
     """
-    trainable = {name: p for name, p in experts.named_parameters() if p.requires_grad}
+    named = experts.named_parameters() if weights is None else weights.items()
+    trainable = {name: p for name, p in named if p.requires_grad}
     if num_chunks == 1 or not trainable or not torch.is_grad_enabled():
-        return lambda: experts
+        if weights is None:
+            return lambda: experts
+        return lambda: lambda *args, **kwargs: torch.func.functional_call(experts, weights, args, kwargs)
     accs = {name: _ChunkGradTotal() for name in trainable}
     roots = {name: _ReleaseChunkGrad.apply(p, accs[name]) for name, p in trainable.items()}
 
     def chunk_experts():
         views = {name: _AddChunkGrad.apply(root, accs[name]) for name, root in roots.items()}
+        if weights is not None:
+            for name, view in views.items():
+                setattr(view, _EXPERT_SLICE_ATTR, getattr(weights[name], _EXPERT_SLICE_ATTR))
+            views = weights | views
         return lambda *args, **kwargs: torch.func.functional_call(experts, views, args, kwargs)
 
     return chunk_experts
@@ -1169,6 +1205,8 @@ class MoE(nn.Module):
         self.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.experts.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.deepep_token_chunk_size: int | None = None
+        # Hosts whose expert ranks each rank of a one-host expert group stands for (_run_virtual_host_experts).
+        self.virtual_hosts = 1
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
         # NOTE: tokens_per_expert is accumulated in the model forward pass.
@@ -1200,6 +1238,26 @@ class MoE(nn.Module):
 
     def set_use_sonicmoe(self, enabled: bool) -> None:
         self.use_sonicmoe = enabled
+
+    def set_virtual_hosts(self, virtual_hosts: int) -> None:
+        """Set with the matching slot order: ``expert_placement.configure_virtual_hosts`` does both."""
+        self.virtual_hosts = virtual_hosts
+        self._check_virtual_hosts()
+
+    def _check_virtual_hosts(self) -> None:
+        from ..expert_replicas import replica_spares
+        from ..ultraep_replicas import ultraep_spares
+
+        if self.virtual_hosts == 1:
+            return
+        if self.ep_comm_backend != "uccl":
+            raise NotImplementedError(f"virtual hosts need the uccl expert backend, got {self.ep_comm_backend!r}")
+        if self.use_sonicmoe:
+            raise NotImplementedError("virtual hosts run the grouped experts, not SonicMoE")
+        if replica_spares() or ultraep_spares():
+            raise NotImplementedError("virtual hosts fix each expert's owner: no expert_replicas or ultraep_spares")
+        if self.experts is not _unwrap_experts(self.experts) or frozen_quantized(self.experts):
+            raise NotImplementedError("virtual hosts need plain BF16 expert weights: no expert LoRA, FP8 or MXFP4")
 
     def _run_local_routed_experts(
         self,
@@ -1265,6 +1323,9 @@ class MoE(nn.Module):
 
         experts = _unwrap_experts(self.experts)
         group = get_ep_group(experts)
+        if self.virtual_hosts != 1:
+            routed_output = self._run_virtual_host_experts(x, selected_experts_indices, top_scores, group)
+            return routed_output if self.shared_expert is None else self.shared_expert(x) + routed_output
         chunk_size = self.deepep_token_chunk_size or x.shape[0]
         num_experts = experts.num_experts
         plan = self._expert_replica_plan(experts, group, selected_experts_indices, num_tokens_per_expert)
@@ -1398,6 +1459,98 @@ class MoE(nn.Module):
         # Dummy padding chunks append their rows after the real tokens; drop them.
         routed_output = routed_output[: x.shape[0]]
         return routed_output if shared_output is None else shared_output + routed_output
+
+    def _run_virtual_host_experts(
+        self, x: torch.Tensor, slots: torch.Tensor, top_scores: torch.Tensor, group
+    ) -> torch.Tensor:
+        """The exchange of an expert group across ``V = virtual_hosts`` hosts, bit for bit, inside this one host.
+
+        That group sums a token's rows in three levels, each from zero in FP32 and rounded once: a rank's experts, a
+        host's ranks, the hosts. Rank ``g`` here holds, in order, the experts of the V ranks with its GPU index
+        (``expert_placement.virtual_host_slots``). Each virtual host is one ordinary exchange of its own experts,
+        which does the first two levels; the token's home folds the V results. In backward the V dispatch gradients
+        fold the same way. A token without experts on a virtual host is not sent there, and adds a zero.
+        """
+        from ..distributed import ucclep
+
+        self._check_virtual_hosts()
+        hosts, ranks, num_experts = self.virtual_hosts, group.size(), self.experts.num_experts
+        if ranks > 8 or num_experts % (ranks * hosts):
+            raise ValueError(f"{num_experts} experts over {hosts} virtual hosts do not fit an expert group of {ranks}")
+        per_host = num_experts // (ranks * hosts)
+        # The slot's virtual host, and its place among the experts of that host.
+        host_of = slots % (hosts * per_host) // per_host
+        slots = slots // (hosts * per_host) * per_host + slots % per_host
+
+        chunk_size = self.deepep_token_chunk_size or x.shape[0]
+        chunk_bounds = [(start, min(start + chunk_size, x.shape[0])) for start in range(0, x.shape[0], chunk_size)]
+        if self.deepep_token_chunk_size:
+            # As in _run_deepep_routed_experts: every rank issues the same exchanges, so shorter ones add dummies.
+            num_chunks = torch.tensor([len(chunk_bounds)], device=x.device, dtype=torch.int64)
+            torch.distributed.all_reduce(num_chunks, op=torch.distributed.ReduceOp.MAX, group=group)
+            chunk_bounds += [(0, 1)] * (int(num_chunks.item()) - len(chunk_bounds))
+
+        weights = {name: _split_hosts(p, hosts) for name, p in self.experts.named_parameters()}
+        host_experts = [
+            _experts_per_chunk(self.experts, len(chunk_bounds), {name: views[host] for name, views in weights.items()})
+            for host in range(hosts)
+        ]
+        checkpoint_chunks = (
+            self.checkpoint_dispatch_chunks
+            and self.deepep_token_chunk_size is not None
+            and torch.is_grad_enabled()
+            and self.combine_replay is None
+        )
+        replaying = self.combine_replay is not None and in_recompute()
+        if self.combine_replay is not None:
+            self.combine_replay.start()
+
+        def run_chunk(hidden, chunk_slots, chunk_hosts, scores):
+            host_inputs = fan_out_hosts(hidden, hosts)
+
+            def dispatch(host):
+                # A zero weight sends nothing; every weight keeps its top-k column, so its gradient has one source.
+                return ucclep.dispatch_tokens_async(
+                    host_inputs[host],
+                    chunk_slots,
+                    scores.masked_fill(chunk_hosts != host, 0),
+                    num_experts=num_experts // hosts,
+                    group=group,
+                    score_before_experts=self.score_before_experts,
+                )
+
+            outputs = []
+            pending = dispatch(0)
+            for host in range(hosts):
+                following = dispatch(host + 1) if host + 1 < hosts else None
+                rows, num_tokens_per_expert, state = ucclep.finalize_dispatch_tokens(pending)
+                call_experts = host_experts[host]()
+                args = (rows, num_tokens_per_expert, state.permuted_scores)
+                rows = (
+                    call_experts(*args) if checkpoint_chunks else self._run_local_routed_experts(*args, call_experts)
+                )
+                send = ucclep.release_tokens if replaying else ucclep.combine_tokens
+                outputs.append(send(rows, replace(state, permuted_scores=None)))
+                pending = following
+            ucclep.sync_combine()
+            if self.combine_replay is None:
+                return fold_hosts(outputs)
+            # Only the folded rows are kept for the recompute.
+            return self.combine_replay.run(
+                lambda: fold_hosts(outputs), lambda combined: ucclep.replayed_fold(combined, outputs)
+            )
+
+        folded = []
+        for start, end in chunk_bounds:
+            args = x[start:end], slots[start:end], host_of[start:end], top_scores[start:end]
+            # Complete recompute on every rank so all collective handles are consumed.
+            folded.append(
+                checkpoint(run_chunk, *args, use_reentrant=False, early_stop=False)
+                if checkpoint_chunks
+                else run_chunk(*args)
+            )
+        routed_output = folded[0] if len(folded) == 1 else torch.cat(folded, dim=0)
+        return routed_output[: x.shape[0]]
 
     def _expert_replica_plan(
         self,
