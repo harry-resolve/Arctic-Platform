@@ -510,7 +510,7 @@ class _TermsOfExpertGradients:
         names = {id(param): name for name, param in params.items()}
         add = expert_grad_fp32.Fp32GradSink.add
 
-        def recording(sink, grad_out, inputs):
+        def recording(sink, grad_out, inputs, *rest):
             assert (grad_out.dtype, inputs.dtype) == (torch.bfloat16, torch.bfloat16)  # so FP32 holds g * x exactly
             name, start = names[id(sink.param)], 0
             magnitude = self.magnitude.setdefault(name, torch.zeros(sink.param.shape, dtype=torch.float64))
@@ -520,7 +520,7 @@ class _TermsOfExpertGradients:
                 magnitude[expert] += grad_out[span].double().abs().t() @ inputs[span].double().abs()
                 rows[expert] += count
                 start += count
-            return add(sink, grad_out, inputs)
+            return add(sink, grad_out, inputs, *rest)
 
         expert_grad_fp32.Fp32GradSink.add = recording
 
