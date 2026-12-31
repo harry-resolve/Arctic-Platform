@@ -22,6 +22,7 @@ import importlib.util
 import math
 import os
 import types
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -55,6 +56,7 @@ from . import kda_state_chain
 _GLOBAL_POSITION_IDS = "_ap_glm53_global_position_ids"
 _GLOBAL_CU_SEQLENS = "_ap_glm53_global_cu_seqlens"
 _KDA_CHAIN_SLICE = "_ap_glm53_kda_chain_slice"
+
 # Bound one fp32 gathered-key tile while recomputing reference sparse-MLA backward.
 _REFERENCE_SPARSE_MLA_TILE_BYTES = 1 << 30
 _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
@@ -62,6 +64,21 @@ _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
 _SCORE_BUDGET_BYTES = 1 << 30
 # "1": the indexer selects for all one-token rows (each padding token is one) in one tensor operation, not row by row.
 BATCH_ONE_TOKEN_ROWS_ENV = "ARCTIC_GLM53_BATCH_ONE_TOKEN_ROWS"
+
+
+class PackedRows(NamedTuple):
+    """One call's packed rows. The backbone passes it to every layer as ``packed_rows``: an argument, so a checkpoint
+    keeps it for the layer's recompute, which can run after another call's forward."""
+
+    cu_seqlens: torch.Tensor | None  # of the whole line, padding tokens as one-token rows
+    chain_slice: object | None = None  # this GPU's slice of the KDA state chain; None: whole-line heads
+
+
+def _packed_rows(attention, packed_rows: PackedRows | None) -> PackedRows:
+    """The caller's rows, or those set on the module by a caller that runs it without the backbone."""
+    if packed_rows is not None:
+        return packed_rows
+    return PackedRows(getattr(attention, _GLOBAL_CU_SEQLENS, None), getattr(attention, _KDA_CHAIN_SLICE, None))
 
 
 @phase_timer.timed("sp_gather")
@@ -748,6 +765,7 @@ def _sparse_attention_forward(
     past_key_values=None,
     prev_topk_indices: torch.Tensor | None = None,
     indexer_pools: torch.Tensor | None = None,
+    packed_rows: PackedRows | None = None,
     **_kwargs,
 ):
     if past_key_values is not None:
@@ -784,7 +802,7 @@ def _sparse_attention_forward(
         # A recompute that must attend to the keys another forward selected (the vLLM-aligned backward).
         topk_indices = replayed
     elif self.indexer is not None:
-        global_cu_seqlens = getattr(self, _GLOBAL_CU_SEQLENS, None)
+        global_cu_seqlens = _packed_rows(self, packed_rows).cu_seqlens
         if global_cu_seqlens is None:
             global_cu_seqlens = torch.tensor(
                 [0, local_length * self._cp_world_size],
@@ -980,13 +998,14 @@ def _linear_attention_forward(
     hidden_states: torch.Tensor,
     cache_params=None,
     attention_mask: torch.Tensor | None = None,
+    packed_rows: PackedRows | None = None,
     **_kwargs,
 ):
     if cache_params is not None:
         raise NotImplementedError("GLM-5.3 head-parallel KDA is a training-only path")
     if hidden_states.shape[0] != 1:
         raise NotImplementedError("GLM-5.3 head-parallel KDA currently requires one packed row")
-    global_cu_seqlens = getattr(self, _GLOBAL_CU_SEQLENS, None)
+    global_cu_seqlens, chain_slice = _packed_rows(self, packed_rows)
     if global_cu_seqlens is None:
         raise RuntimeError("GLM-5.3 head-parallel KDA requires global cu_seqlens from the backbone wrapper")
     if attention_mask is not None:
@@ -994,7 +1013,6 @@ def _linear_attention_forward(
 
     batch_size, local_length = hidden_states.shape[:2]
     shape = (batch_size, local_length, self.num_heads, self.head_dim)
-    chain_slice = getattr(self, _KDA_CHAIN_SLICE, None)
     if chain_slice is not None:
         output = kda_state_chain.chained_kda(self, hidden_states, chain_slice)
         gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
@@ -1092,6 +1110,7 @@ def _local_linear_attention_forward(
     hidden_states: torch.Tensor,
     cache_params=None,
     attention_mask: torch.Tensor | None = None,
+    packed_rows: PackedRows | None = None,
     **_kwargs,
 ):
     if cache_params is not None:
@@ -1102,7 +1121,7 @@ def _local_linear_attention_forward(
         hidden_states = hidden_states * attention_mask[..., None].to(hidden_states.dtype)
 
     batch_size, sequence_length = hidden_states.shape[:2]
-    global_cu_seqlens = getattr(self, _GLOBAL_CU_SEQLENS, None)
+    global_cu_seqlens = _packed_rows(self, packed_rows).cu_seqlens
     if global_cu_seqlens is None:
         global_cu_seqlens = torch.tensor(
             [0, sequence_length],
@@ -1141,7 +1160,7 @@ def _local_linear_attention_forward(
     return self.o_proj(output)
 
 
-def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module]):
+def _wrap_backbone_forward(backbone: nn.Module):
     original_forward = backbone.forward
 
     def forward(self, *args, **kwargs):
@@ -1177,14 +1196,10 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
             device=input_tensor.device,
         )
         phase_timer.describe_call(global_sequence_length, row_boundaries)
-        for module in parallel_modules:
-            setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
-            setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)
+        chain_slice = None
         if self._kda_state_chain:
             chain_slice = kda_state_chain.plan_slice(cu_seqlens, int(input_tensor.shape[1]), self._cp_group)
-            for module in parallel_modules:
-                setattr(module, _KDA_CHAIN_SLICE, chain_slice)
-        return original_forward(*args, **kwargs)
+        return original_forward(*args, **kwargs, packed_rows=PackedRows(cu_seqlens, chain_slice))
 
     backbone.forward = types.MethodType(forward, backbone)
 
@@ -1214,7 +1229,6 @@ def apply_context_parallelism(
     backbone._kda_state_chain = kda_state_chain.state_chain_enabled() and cp_world_size > 1
     sparse_layers = 0
     linear_layers = 0
-    parallel_modules: list[nn.Module] = []
     for layer in backbone.layers:
         attention = layer.self_attn
         attention._cp_group = cp_group
@@ -1227,7 +1241,6 @@ def apply_context_parallelism(
                 _sparse_attention_forward,
                 attention,
             )
-            parallel_modules.append(attention)
             sparse_layers += 1
         elif layer.block_type == "linear_attention":
             attention._fp32_parity = getattr(model.config, "fp32_parity", True)
@@ -1242,12 +1255,11 @@ def apply_context_parallelism(
                 _linear_attention_forward if cp_size > 1 else _local_linear_attention_forward,
                 attention,
             )
-            parallel_modules.append(attention)
             linear_layers += 1
 
     if not sparse_layers:
         raise TypeError("GLM-5.3 model exposes no sparse-attention layers")
-    _wrap_backbone_forward(backbone, parallel_modules)
+    _wrap_backbone_forward(backbone)
     get_logger().info(
         "Applied GLM-5.3 sparse MLA and context parallelism (cp_size=%d, sparse_layers=%d, KDA_layers=%d, "
         "KDA_state_chain=%s)",

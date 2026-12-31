@@ -140,6 +140,19 @@ def test_a_forward_with_no_backward_does_not_feed_the_next_forward():
     torch.testing.assert_close(x2.grad, x2_ref.grad, rtol=0, atol=0)
 
 
+def test_the_tracked_frame_replaces_a_failed_lookup(monkeypatch):
+    """Without the private hook lookup, forwards that wait together still get their own outputs back."""
+    import arctic_platform.model.implementations.moe.distributed.combine_replay as replay_mod
+
+    replay_mod.require_checkpoint_frames()
+    monkeypatch.setattr(replay_mod, "_frame_of_top_hook", lambda: None)
+    replay_mod.require_checkpoint_frames()
+    test_two_forwards_before_the_first_backward_replay_that_forward()
+    monkeypatch.setattr(replay_mod, "_checkpoint_context", lambda: None)
+    with pytest.raises(RuntimeError, match="does not expose checkpoint frames"):
+        replay_mod.require_checkpoint_frames()
+
+
 def test_missing_checkpoint_frame_warns_and_refuses_a_second_forward(monkeypatch, caplog):
     import arctic_platform.model.implementations.moe.distributed.combine_replay as replay_mod
 
