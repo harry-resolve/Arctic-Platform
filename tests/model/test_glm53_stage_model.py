@@ -648,8 +648,10 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
     for name, layer in model.model.language_model.layers.named_children():
         # On the checkpoint wrapper: it runs once per pack, its recompute does not pass here.
         layer.register_forward_hook(lambda _m, _a, out, name=name: outputs.append((int(name), out[0].detach())))
+    nodes = []  # the parameters do not keep these; a tensor hook on an expert weight is refused with FP32 gradients
     for name, param in params.items():
-        param.register_hook(lambda grad, name=name: grads[name].append(grad.detach().clone()))
+        nodes.append(param.expand_as(param).grad_fn.next_functions[0][0])
+        nodes[-1].register_prehook(lambda grad, name=name: grads[name].append(grad[0].detach().clone()))
 
     pipeline = whole_pipeline if layout is None else layout.pipeline
     layout = layout or stages.rank_layout(rank, world, case.sp, _EP, case.sp, case.layers, num_stages=1)
