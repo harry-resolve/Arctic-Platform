@@ -166,9 +166,11 @@ def _entry(rank, world, worker, args, tmp, results):
         groups = [dist.new_group(list(range(start, start + _EP))) for start in range(0, world, _EP)]
         ds_groups._EXPERT_PARALLEL_GROUP[f"ep_size_{_EP}"] = groups[rank // _EP]
         stages = SimpleNamespace(layout=None)
-        module = type(sys)("arctic_platform.model.parallel.stages")
+        try:
+            from arctic_platform.model.parallel import stages as module
+        except ImportError:
+            module = sys.modules["arctic_platform.model.parallel.stages"] = type(sys)("stages")
         module.current_layout = lambda: stages.layout
-        sys.modules[module.__name__] = module
         results[rank] = worker(rank, stages, *args)
         dist.barrier()  # a rank that leaves first would close its connections under the others
     except BaseException:
