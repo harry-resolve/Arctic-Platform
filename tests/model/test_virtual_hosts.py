@@ -18,6 +18,7 @@ The exchange runs over gloo with the arithmetic of the EP kernels, level by leve
 ``ucclep`` module and MoE layer. Eight ranks are one group over 4 hosts of 2 GPUs, or 4 groups of 2 ranks with 4
 virtual hosts each; a rank's tokens are the same in both. The CUDA cases run the real kernels."""
 
+import gc
 import importlib
 import os
 import sys
@@ -60,15 +61,15 @@ def _reference_fold(rows, tokens, experts, num_tokens, per_rank, gpus, hosts):
             total = total + part.float()
         return total.to(rows.dtype)
 
-    by_token = [{} for _ in range(num_tokens)]
+    by_token = [[] for _ in range(num_tokens)]
     for row, token, expert in zip(rows, tokens.tolist(), experts.tolist()):
-        by_token[token][expert] = row
+        by_token[token].append((expert, row))
     out = []
     for held in by_token:
         levels = {}
-        for expert in sorted(held):
+        for expert, row in sorted(held, key=lambda item: item[0]):
             host, gpu = divmod(expert // per_rank, gpus)
-            levels.setdefault(host, {}).setdefault(gpu, []).append(held[expert])
+            levels.setdefault(host, {}).setdefault(gpu, []).append(row)
         out.append(fold([fold([fold(r) for r in ranks.values()]) for _, ranks in sorted(levels.items())]))
     return torch.stack(out)
 
@@ -326,7 +327,7 @@ def _check_weight_grads(ours, spanning, chunked=False):
         assert owner.any()
 
 
-def _routing(num_tokens, num_experts, per_rank, gpus, generator):
+def _routing(num_tokens, num_experts, per_rank, gpus, generator, one_host=False):
     """Random choices, with every special case in the first tokens."""
     host = per_rank * gpus
     idx = torch.stack([torch.randperm(num_experts, generator=generator)[:TOPK] for _ in range(num_tokens)])
@@ -344,15 +345,23 @@ def _routing(num_tokens, num_experts, per_rank, gpus, generator):
         others = [e for e in range(num_experts) if e not in used.tolist()][: TOPK - 4]
         idx[token] = torch.tensor(used.tolist() + others)
         scores[token] = torch.tensor([2.0**20, 1.0, -(2.0**20), 1.0] + [0.0] * (TOPK - 4))
+    # The witness against a flat one-host fold: r and r/512 on two ranks of a host round to r, and -r on the next host
+    # leaves zero. In one group -r cancels r first, on its rank, and r/512 is left.
+    idx[21, :3] = torch.tensor([0, per_rank, host])
+    scores[21] = torch.tensor([1.0, 2.0**-9, -1.0] + [0.0] * (TOPK - 3))
+    idx[22] = torch.tensor([1, 1, 1, host, host, 2, 2, 1])  # repeated choices
+    idx[23, ::3], scores[23, ::3] = -1, 0.0  # masked choices
+    if one_host:
+        idx = torch.where(idx < 0, idx, idx % host)
     return idx, scores
 
 
 def _twins(model, per_rank, gpus):
-    """Give the experts at -L in ``_routing`` the weights of expert 0."""
+    """Give the experts that cancel in ``_routing`` the weights of expert 0."""
     experts = model.layers[0].mlp.experts
     with torch.no_grad():
         for weight in (experts.w1, experts.w2, experts.w3):
-            weight[[2, 2 * per_rank, 2 * per_rank * gpus]] = weight[0].clone()
+            weight[[2, per_rank, 2 * per_rank, per_rank * gpus, 2 * per_rank * gpus]] = weight[0].clone()
     return model
 
 
@@ -363,35 +372,37 @@ def _wide(shape, generator):
     )
 
 
-def _routed_case(rank, group, virtual_hosts, num_tokens, num_experts, device="cpu", spans=None):
+def _routed_case(rank, group, virtual_hosts, num_tokens, num_experts, device="cpu", spans=None, one_host=False):
     """One dispatch, experts and combine under given routing; the outputs and every gradient."""
     spanning_ranks = group.size() * (virtual_hosts if spans is None else spans)
     model = _twins(_Stack(1, num_experts, num_shared_experts=0), num_experts // spanning_ranks, spanning_ranks // 4)
     _shard(model, group, virtual_hosts, device)
     moe = model.layers[0].mlp
-    idx, scores, x, grad = _inputs(rank, num_tokens, num_experts, spanning_ranks, device)
+    idx, scores, x, grad = _inputs(rank, num_tokens, num_experts, spanning_ranks, device, one_host)
     slots, _ = moe._to_expert_slots(idx, torch.zeros(num_experts, device=device))
     out = moe._run_deepep_routed_experts(x, slots, scores)
     out.backward(grad)
     return model, (out.detach(), x.grad, scores.grad)
 
 
-def _inputs(rank, num_tokens, num_experts, spanning_ranks, device):
+def _inputs(rank, num_tokens, num_experts, spanning_ranks, device, one_host):
     g = torch.Generator().manual_seed(20 + rank)
     hosts = 4
-    idx, scores = _routing(num_tokens, num_experts, num_experts // spanning_ranks, spanning_ranks // hosts, g)
+    idx, scores = _routing(
+        num_tokens, num_experts, num_experts // spanning_ranks, spanning_ranks // hosts, g, one_host
+    )
     x, grad = _wide((num_tokens, DIM), g), _wide((num_tokens, DIM), g)
     x[14:18] = 0.0
-    grad[16:20] = -0.0
+    grad[16:18] = -0.0
     scores = scores.to(device).requires_grad_()
     return idx.to(device), scores, x.to(device).requires_grad_(), grad.to(device)
 
 
-def _reference_case(rank, num_tokens, num_experts, spanning_ranks, device="cpu"):
+def _reference_case(rank, num_tokens, num_experts, spanning_ranks, device="cpu", one_host=False):
     """The same case from the plain-torch fold, with all experts on this rank."""
     model = _twins(_Stack(1, num_experts, num_shared_experts=0), num_experts // spanning_ranks, spanning_ranks // 4)
     experts = model.layers[0].mlp.experts.to(device).to(BF16)
-    idx, scores, x, grad = _inputs(rank, num_tokens, num_experts, spanning_ranks, device)
+    idx, scores, x, grad = _inputs(rank, num_tokens, num_experts, spanning_ranks, device, one_host)
     tokens, choice = (scores != 0).nonzero(as_tuple=True)
     order = torch.argsort(idx[tokens, choice], stable=True)
     tokens, choice = tokens[order], choice[order]
@@ -410,29 +421,58 @@ def _reference_case(rank, num_tokens, num_experts, spanning_ranks, device="cpu")
     )
 
 
-def _routed_worker(rank, virtual_hosts):
+def _routed_worker(rank, virtual_hosts, one_host):
     _cpu_ucclep()
     pairs = [dist.new_group([2 * h, 2 * h + 1]) for h in range(HOSTS)]
     num_tokens = 24 + 8 * rank
-    spanning_model, spanning = _routed_case(rank, dist.group.WORLD, 1, num_tokens, EXPERTS)
-    model, ours = _routed_case(rank, pairs[rank // GPUS], virtual_hosts, num_tokens, EXPERTS, spans=HOSTS)
-    reference = _reference_case(rank, num_tokens, EXPERTS, WORLD)
+    spanning_model, spanning = _routed_case(rank, dist.group.WORLD, 1, num_tokens, EXPERTS, one_host=one_host)
+    model, ours = _routed_case(
+        rank, pairs[rank // GPUS], virtual_hosts, num_tokens, EXPERTS, spans=HOSTS, one_host=one_host
+    )
+    reference = _reference_case(rank, num_tokens, EXPERTS, WORLD, one_host=one_host)
     # The -0 rows and the token without experts reach home as +0.
     assert not _bits(spanning[0][[9, 14, 15, 16, 17]]).any()
     if virtual_hosts > 1:
         _check_weight_grads(_weight_grads(model), _weight_grads(spanning_model))
-    return [[_same(a, b) for a, b in zip(run, reference)] for run in (spanning, ours)]
+    assert one_host or not spanning[0][21].any()
+    return [[_same(a, b) for a, b in zip(run, reference)] for run in (spanning, ours)] + [bool(ours[0][21].any())]
 
 
-def test_virtual_hosts_reproduce_the_spanning_group(tmp_path):
-    for spanning, ours in _spawn(_routed_worker, tmp_path, HOSTS):
+@pytest.mark.parametrize("one_host", [False, True])  # True: the exchanges of three virtual hosts are empty
+def test_virtual_hosts_reproduce_the_spanning_group(tmp_path, one_host):
+    for spanning, ours, _ in _spawn(_routed_worker, tmp_path, HOSTS, one_host):
         assert spanning == [True, True, True]  # the CPU exchange is the reference fold
         assert ours == [True, True, True]  # output, input gradient, routing-weight gradient
 
 
 def test_a_plain_one_host_group_does_not(tmp_path):
-    results = _spawn(_routed_worker, tmp_path, 1)
-    assert not any(same for _, ours in results for same in ours[:2])
+    for _, ours, witness in _spawn(_routed_worker, tmp_path, 1, False):
+        assert not ours[0] and not ours[1]
+        assert witness  # the spanning group's output for that token is zero
+
+
+def _spy_on_weights():
+    """Counts the weight gradients added in FP32 over chunks; checks each weight's way back to its Parameter."""
+    import arctic_platform.model.implementations.moe.layers.moe as moe_layers
+
+    chunk_grads, sliced = [], []
+    add, run = moe_layers._AddChunkGrad.backward, moe_layers._run_experts_grouped_mm_impl
+
+    def counted_add(ctx, grad):
+        chunk_grads.append(grad.dtype)
+        return add(ctx, grad)
+
+    def checked_run(w1, w2, w3, *args):
+        for weight in (w1, w2, w3):
+            param, first = getattr(weight, "_arctic_expert_slice", (None, 0))
+            if param is not None:
+                assert isinstance(param, nn.Parameter) and param[first].data_ptr() == weight.data_ptr()
+                sliced.append(first)
+        return run(w1, w2, w3, *args)
+
+    moe_layers._AddChunkGrad.backward = staticmethod(counted_add)
+    moe_layers._run_experts_grouped_mm_impl = checked_run
+    return chunk_grads, sliced
 
 
 def _layer_worker(rank, chunk_size, fp32_routed_weighting, checkpoint_chunks):
@@ -440,6 +480,7 @@ def _layer_worker(rank, chunk_size, fp32_routed_weighting, checkpoint_chunks):
     from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
 
     ucclep = _cpu_ucclep()
+    chunk_grads, sliced = _spy_on_weights()
     pairs = [dist.new_group([2 * h, 2 * h + 1]) for h in range(HOSTS)]
     # A placement fitted for the spanning group: the one-host group must follow it, not replace it.
     perm = torch.randperm(EXPERTS, generator=torch.Generator().manual_seed(3)).tolist()
@@ -459,7 +500,8 @@ def _layer_worker(rank, chunk_size, fp32_routed_weighting, checkpoint_chunks):
         g = torch.Generator().manual_seed(10 + rank)
         num_tokens = 20 + 3 * rank
         x = _wide((1, num_tokens, DIM), g).requires_grad_()
-        _HostBuffer.combines.clear()
+        for ledger in (_HostBuffer.combines, chunk_grads, sliced):
+            ledger.clear()
         h = x
         with _integer_histc_on_cpu():  # the router's histc has no CPU integer kernel
             for block in model.layers:
@@ -470,11 +512,21 @@ def _layer_worker(rank, chunk_size, fp32_routed_weighting, checkpoint_chunks):
         longest = 20 + 3 * (WORLD - 1 if virtual_hosts == 1 else rank | 1)  # of the ranks in this group
         chunks = 1 if chunk_size is None else -(-longest // chunk_size)
         # Per layer and chunk: forward, dispatch gradient and, unless it replays the folded output, recompute.
-        assert _HostBuffer.combines == [DIM * virtual_hosts] * (2 * chunks * (3 if checkpoint_chunks else 2))
+        assert _HostBuffer.combines == [DIM] * (virtual_hosts * 2 * chunks * (3 if checkpoint_chunks else 2))
         assert not ucclep._handle_cache and not ucclep._pending_combine_events
-        # The export's gather returns the experts in logical order.
-        for block, want in zip(model.layers, full):
-            w1 = block.mlp.experts.w1
+        # Three weights in two layers: a chunk's gradients meet in FP32, and every call names its block of experts.
+        assert len(chunk_grads) == (0 if chunks == 1 else 6 * chunks * virtual_hosts)
+        firsts = [] if virtual_hosts == 1 else [v * PER_RANK for v in range(HOSTS) for _ in range(12 * chunks)]
+        assert sorted(sliced) == firsts
+        for block, want, row in zip(model.layers, full, (perm, list(range(EXPERTS)))):
+            # Every weight row, all distinct, where the exchange looks for its expert.
+            w1, g = block.mlp.experts.w1, group.rank()
+            stride = (virtual_hosts, group.size(), PER_RANK)
+            held = [row[(v * stride[1] + g) * PER_RANK + e] for v in range(stride[0]) for e in range(PER_RANK)]
+            assert torch.equal(w1.detach(), want[held].to(BF16))
+            slots = block.mlp._to_expert_slots(torch.tensor(held), torch.zeros(EXPERTS))[0]
+            assert slots.tolist() == list(range(g * len(held), (g + 1) * len(held)))
+            # The export's gather returns the experts in logical order.
             shards = [torch.empty_like(w1, dtype=torch.float32) for _ in range(group.size())]
             dist.all_gather(shards, w1.detach().float(), group=group)
             assert torch.equal(placement.cat_expert_shards(w1, shards), want.to(BF16).float())
@@ -506,13 +558,64 @@ def test_each_level_rounds_and_orders_as_the_reference():
     partials[::14] = -0.0
     partials[1::7, 0] = 2.0**20
     partials[1::7, 2] = -(2.0**20)
-    folded = token_combine.fold_virtual_hosts(partials)
+    folded = token_combine.fold_hosts(partials.unbind(1))
     tokens = torch.arange(512).repeat_interleave(HOSTS)
     experts = torch.arange(HOSTS).repeat(512)
     want = _reference_fold(partials.flatten(0, 1), tokens, experts, 512, 1, 1, HOSTS)
     assert _same(folded, want)
     assert not _bits(folded[::14]).any()  # -0 + -0 from +0 is +0
-    assert not _same(token_combine.fold_virtual_hosts(partials.flip(1)), want)
+    assert not _same(token_combine.fold_hosts(partials.flip(1).unbind(1)), want)
+
+
+def test_the_fan_out_folds_its_gradients():
+    grads = _wide((512, HOSTS, DIM), torch.Generator().manual_seed(0))
+    grads[1::7, 0], grads[1::7, 2] = 2.0**20, -(2.0**20)
+    x = torch.zeros(512, DIM, dtype=BF16, requires_grad=True)
+    torch.autograd.backward(token_combine.fan_out_hosts(x, HOSTS), grads.unbind(1))
+    assert _same(x.grad, token_combine.fold_hosts(grads.unbind(1)))
+
+
+def _aborted_worker(rank):
+    from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
+    from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
+
+    ucclep = _cpu_ucclep()
+    pairs = [dist.new_group([2 * h, 2 * h + 1]) for h in range(HOSTS)]
+    model = _shard(_Stack(1, EXPERTS), pairs[rank // GPUS], HOSTS)
+    install_combine_replay(model)
+    moe = model.layers[0].mlp
+    run, calls = moe._run_local_routed_experts, []
+
+    def aborting(*args):
+        calls.append(1)
+        if len(calls) == HOSTS + 3:
+            raise RuntimeError("aborted recompute")
+        return run(*args)
+
+    def step():
+        x = _wide((1, 20, DIM), torch.Generator().manual_seed(rank)).requires_grad_()
+        with _integer_histc_on_cpu():
+            out = checkpoint(model.layers[0], x, use_reentrant=False, early_stop=False)
+            out.backward(torch.ones_like(out))
+        return out.detach(), x.grad
+
+    want = step()
+    moe._run_local_routed_experts = aborting
+    try:
+        step()
+    except RuntimeError as error:
+        assert "aborted recompute" in str(error)
+    else:
+        raise AssertionError("the recompute ran to its end")
+    gc.collect()
+    left = len(ucclep._handle_cache), len(ucclep._pending_dispatch_events), len(ucclep._pending_combine_events)
+    return left, [_same(a, b) for a, b in zip(step(), want)]
+
+
+def test_an_aborted_recompute_leaves_no_handles(tmp_path):
+    for left, same in _spawn(_aborted_worker, tmp_path):
+        assert left == (0, 0, 0)
+        assert same == [True, True]
 
 
 def test_slots_interleave_the_spanning_ranks():
@@ -540,6 +643,10 @@ def test_unsupported_combinations_are_refused(monkeypatch):
             patch.setattr(module, name, lambda: 1)
             with pytest.raises(NotImplementedError, match="owner"):
                 moe.set_virtual_hosts(4)
+    moe.experts.fp8_block_size = 128
+    with pytest.raises(NotImplementedError, match="BF16"):
+        moe.set_virtual_hosts(4)
+    moe.experts.fp8_block_size = None
     moe.set_ep_comm_backend("deepep")
     with pytest.raises(NotImplementedError, match="uccl"):
         moe.set_virtual_hosts(4)
@@ -549,25 +656,21 @@ def test_unsupported_combinations_are_refused(monkeypatch):
 
 
 def _limits_worker(rank):
-    ucclep = _cpu_ucclep()
-    group = types.SimpleNamespace(size=lambda: 8)
-    ucclep._check_virtual_hosts(4, group, 288, 8192)
+    _cpu_ucclep()
+    x, slots, scores = torch.zeros(2, DIM), torch.zeros(2, TOPK, dtype=torch.long), torch.ones(2, TOPK)
     refused = []
-    for args in (
-        (5, group, 288, 8192),
-        (4, types.SimpleNamespace(size=lambda: 16), 576, 8192),
-        (4, group, 288, 1 << 15),
-    ):
+    for hosts, ranks in ((5, 2), (2, 16)):
+        moe = _Stack(1, EXPERTS).layers[0].mlp
+        moe.set_virtual_hosts(hosts)
         try:
-            ucclep._check_virtual_hosts(*args)
+            moe._run_virtual_host_experts(x, slots, scores, types.SimpleNamespace(size=lambda: ranks))
         except ValueError as error:
-            refused.append(str(error))
+            refused.append("do not fit" in str(error))
     return refused
 
 
-def test_group_and_row_limits(tmp_path):
-    (refused,) = _spawn(_limits_worker, tmp_path, world=1)
-    assert [any(word in text for text in refused) for word in ("do not split", "one host", "int32")] == [True] * 3
+def test_groups_that_do_not_fit_are_refused(tmp_path):
+    assert _spawn(_limits_worker, tmp_path, world=1) == [[True, True]]
 
 
 # --- one expert's rows, whatever shares the call --------------------------------------------------------------------
@@ -589,7 +692,7 @@ def _grouped_run(weights, counts, x, scores, grad, weighted_down):
 
 
 def _check_row_neutral(device, dim, ffn, rows_per_expert, weighted_down):
-    """9 experts with a quarter of 36 experts' rows give the same bits as in a call of all 36 with all rows."""
+    """The same bits for a row in a call of 36 experts and of 9, and with all or a quarter of its expert's rows."""
     g = torch.Generator().manual_seed(0)
     shapes = ((36, ffn, dim), (36, dim, ffn), (36, ffn, dim))
     weights = [torch.randn(shape, generator=g).mul(0.05).to(device, BF16) for shape in shapes]

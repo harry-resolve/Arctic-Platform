@@ -11,9 +11,7 @@ from torch.distributed import ProcessGroup
 from arctic_platform.debug import phase_timer
 
 from ..routing_weights import apply_routing_weights
-from ..token_combine import fold_virtual_hosts
 from ..token_combine import gather_token_rows
-from ..token_combine import gather_virtual_rows
 from ..token_combine import sum_rows_by_token
 from .combine_replay import CombineReplay
 from .uccl_ep import Buffer
@@ -23,7 +21,6 @@ _buffer: Buffer | None = None
 _handle_cache: dict[int, tuple | None] = {}
 _pending_dispatch_events: dict[int, EventOverlap] = {}
 _handle_counter = 0
-_GPUS_PER_HOST = 8  # uccl's NUM_MAX_NVL_PEERS: larger groups take the internode kernels
 _pending_combine_events: list[EventOverlap] = []
 _ucclep_cuda_ops_registered = False
 _ucclep_cuda_lib: torch.library.Library | None = None
@@ -206,72 +203,6 @@ class _UcclEPCombine(torch.autograd.Function):
         return grad_x, None
 
 
-def _submit_virtual_combine(
-    partials: torch.Tensor, handle: tuple, topk_weights: torch.Tensor | None = None
-) -> tuple[torch.Tensor, torch.Tensor | None, EventOverlap]:
-    """The host combine of ``[tokens, virtual hosts, hidden]`` partials, side by side as one wide row per token."""
-    assert _buffer is not None, "UCCL-EP buffer must be initialized before combine."
-    tokens, hosts, hidden = partials.shape
-    wide, weights, after_event = _buffer.combine(
-        x=partials.reshape(tokens, hosts * hidden),
-        handle=handle,
-        topk_weights=topk_weights,
-        previous_event=_new_event_overlap(),
-        async_finish=True,
-        allocate_on_comm_stream=True,
-    )
-    return wide.view(wide.shape[0], hosts, hidden), weights, after_event
-
-
-class _UcclEPVirtualDispatch(torch.autograd.Function):
-    """``ap_ucclep::dispatch`` whose received rows are ``[tokens, virtual hosts, hidden]``, each token's row repeated
-    without a copy, so that their gradient arrives as one partial sum per virtual host and folds like the combine."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, virtual_hosts: int, topk_idx, *layout):
-        ctx.set_materialize_grads(False)
-        recv_x, recv_indices, recv_scores, counts, handle_id = _dispatch_op_impl(x, topk_idx, topk_weights, *layout)
-        ctx.input_dtype = x.dtype
-        ctx.num_inputs = 4 + len(layout)
-        ctx.saved_handle = _handle_cache[handle_id.item()]
-        ctx.mark_non_differentiable(recv_indices, counts, handle_id)
-        recv_x = recv_x.unsqueeze(1).expand(-1, virtual_hosts, -1)
-        return recv_x, recv_indices, recv_scores, counts, handle_id
-
-    @staticmethod
-    @phase_timer.timed("moe_dispatch_grad")
-    def backward(ctx, grad_recv_x, grad_recv_indices, grad_recv_scores, grad_counts, grad_handle_id):
-        if grad_recv_x is None:
-            return (None,) * ctx.num_inputs
-        partials, grad_scores, after_event = _submit_virtual_combine(
-            grad_recv_x, ctx.saved_handle, None if grad_recv_scores is None else grad_recv_scores.float()
-        )
-        _finish_backward_event(after_event)
-        grad_x = fold_virtual_hosts(partials).to(ctx.input_dtype)
-        return (grad_x, grad_scores) + (None,) * (ctx.num_inputs - 2)
-
-
-class _UcclEPVirtualCombine(torch.autograd.Function):
-    """``_UcclEPCombine`` of ``[tokens, virtual hosts, hidden]`` partial sums, folded over the hosts at home."""
-
-    @staticmethod
-    def forward(ctx, partials: torch.Tensor, handle_id: torch.Tensor) -> torch.Tensor:
-        handle = _handle_cache.pop(handle_id.item(), None)
-        assert handle is not None, f"Handle not found for handle_id={handle_id.item()}"
-        ctx.handle = handle
-        ctx.virtual_hosts = partials.shape[1]
-        wide, _, after_event = _submit_virtual_combine(partials, handle)
-        # The fold reads the combined rows, so the stream waits here and not in sync_combine().
-        after_event.current_stream_wait()
-        return fold_virtual_hosts(wide)
-
-    @staticmethod
-    def backward(ctx, grad_combined: torch.Tensor) -> tuple[torch.Tensor, None]:
-        # Every partial of a token has the token's gradient: send it once, as for one host.
-        grad_x, _ = _UcclEPCombine.backward(ctx, grad_combined)
-        return grad_x.unsqueeze(1).expand(-1, ctx.virtual_hosts, -1), None
-
-
 class _UcclEPReplayedCombine(torch.autograd.Function):
     """A recompute's combine, replayed from the original forward's output (``CombineReplay``). The recompute's
     graph is discarded once the saved tensors are rebuilt, so this node never runs backward; it only releases
@@ -321,21 +252,6 @@ def get_hidden_bytes(x: torch.Tensor) -> int:
     return x.size(1) * max(x.element_size(), 2)
 
 
-def _check_virtual_hosts(virtual_hosts: int, group: ProcessGroup, num_experts: int, hidden_bytes: int) -> None:
-    ranks = group.size()
-    if virtual_hosts < 1 or (num_experts // ranks) % virtual_hosts:
-        raise ValueError(f"{num_experts // ranks} experts per rank do not split over {virtual_hosts} virtual hosts")
-    if ranks > _GPUS_PER_HOST:
-        raise ValueError(f"virtual hosts need the expert group inside one host, got {ranks} ranks")
-    # The kernels address the row ring with int32 byte offsets, and the intranode combine does not check its size.
-    config = Buffer.get_combine_config(ranks, hidden_bytes * virtual_hosts)
-    slots = config.num_sms // 2 * ranks * config.num_max_nvl_chunked_recv_tokens
-    if slots * hidden_bytes * virtual_hosts > (1 << 31) - 1:
-        raise ValueError(
-            f"{virtual_hosts} virtual hosts of {hidden_bytes}-byte rows overflow the combine's int32 ring"
-        )
-
-
 def get_buffer(group: ProcessGroup, hidden_bytes: int) -> Buffer:
     global _buffer
 
@@ -365,10 +281,7 @@ def _permute_tokens(
     hidden_states: torch.Tensor,
     dispatched_indices: torch.Tensor,
     dispatched_scores: torch.Tensor,
-    experts_per_virtual_host: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The received rows by local expert, their scores, and the row each folds onto: its token or, with virtual
-    hosts, ``token * hosts + host``."""
     mask = dispatched_indices != -1
     valid_expert_ids = dispatched_indices[mask]
     valid_scores = dispatched_scores[mask]
@@ -377,12 +290,7 @@ def _permute_tokens(
     permuted_indices = torch.arange(len(hidden_states), device=hidden_states.device).repeat_interleave(
         mask.sum(dim=1)
     )[sort_order]
-    if experts_per_virtual_host is None:
-        permuted_hidden_states = gather_token_rows(hidden_states, permuted_indices)
-    else:
-        host = valid_expert_ids[sort_order] // experts_per_virtual_host
-        permuted_indices = permuted_indices * hidden_states.shape[1] + host
-        permuted_hidden_states = gather_virtual_rows(hidden_states, permuted_indices)
+    permuted_hidden_states = gather_token_rows(hidden_states, permuted_indices)
     permuted_scores = valid_scores[sort_order]
     return permuted_hidden_states, permuted_scores, permuted_indices
 
@@ -395,29 +303,12 @@ def _unpermute_tokens(
     return sum_rows_by_token(permuted_hidden_states, permuted_indices, num_tokens)
 
 
-class _SumVirtualRows(torch.autograd.Function):
-    """``_unpermute_tokens`` onto ``[tokens, virtual hosts, hidden]``. Its backward reads each row's gradient from the
-    combine's repeated one, where a ``view`` would first write out the repeats."""
-
-    @staticmethod
-    def forward(ctx, rows: torch.Tensor, partial_indices: torch.Tensor, num_tokens: int, hosts: int) -> torch.Tensor:
-        ctx.save_for_backward(partial_indices)
-        ctx.hosts = hosts
-        return _unpermute_tokens(rows, partial_indices, num_tokens * hosts).view(num_tokens, hosts, rows.shape[1])
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):
-        (partial_indices,) = ctx.saved_tensors
-        return grad[partial_indices // ctx.hosts, partial_indices % ctx.hosts], None, None, None
-
-
 @dataclass
 class _DispatchState:
     handle_id: torch.Tensor
     permuted_indices: torch.Tensor
     num_recv_tokens: int
     permuted_scores: torch.Tensor | None = None
-    virtual_hosts: int = 1
 
 
 @dataclass
@@ -428,7 +319,6 @@ class _PendingDispatchState:
     num_tokens_per_expert: torch.Tensor
     handle_id: torch.Tensor
     score_before_experts: bool
-    virtual_hosts: int = 1
 
 
 @phase_timer.timed("moe_dispatch", "dispatch_submit")
@@ -440,29 +330,28 @@ def dispatch_tokens_async(
     group: ProcessGroup,
     *,
     score_before_experts: bool = True,
-    virtual_hosts: int = 1,
 ) -> _PendingDispatchState:
-    """``virtual_hosts=V`` reproduces, bit for bit, an expert group of V hosts inside one: a rank's local experts are,
-    in order, those that the V ranks with its GPU index would hold, and each token's rows (and, in backward, their
-    gradients) fold per virtual host, then over the host's ranks, then over the virtual hosts, rounding each time."""
     selected_experts_indices = selected_experts_indices.contiguous()
     top_scores = top_scores.contiguous()
     selected_experts_indices = selected_experts_indices.masked_fill(top_scores == 0, -1)
     if top_scores.dtype != torch.float32:
         top_scores = top_scores.float()
 
-    if virtual_hosts != 1:
-        _check_virtual_hosts(virtual_hosts, group, num_experts, get_hidden_bytes(hidden_states))
-    buffer = get_buffer(group, get_hidden_bytes(hidden_states) * virtual_hosts)
+    buffer = get_buffer(group, get_hidden_bytes(hidden_states))
     num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert_dispatch, is_token_in_rank, _ = (
         buffer.get_dispatch_layout(topk_idx=selected_experts_indices, num_experts=num_experts)
     )
 
-    layout = (num_tokens_per_rank, num_tokens_per_rdma_rank, is_token_in_rank, num_tokens_per_expert_dispatch)
     hidden_states, dispatched_indices, dispatched_expert_scores, num_tokens_per_expert, handle_id = (
-        torch.ops.ap_ucclep.dispatch(hidden_states, selected_experts_indices, top_scores, *layout)
-        if virtual_hosts == 1
-        else _UcclEPVirtualDispatch.apply(hidden_states, top_scores, virtual_hosts, selected_experts_indices, *layout)
+        torch.ops.ap_ucclep.dispatch(
+            hidden_states,
+            selected_experts_indices,
+            top_scores,
+            num_tokens_per_rank,
+            num_tokens_per_rdma_rank,
+            is_token_in_rank,
+            num_tokens_per_expert_dispatch,
+        )
     )
 
     return _PendingDispatchState(
@@ -472,7 +361,6 @@ def dispatch_tokens_async(
         num_tokens_per_expert=num_tokens_per_expert,
         handle_id=handle_id,
         score_before_experts=score_before_experts,
-        virtual_hosts=virtual_hosts,
     )
 
 
@@ -488,11 +376,6 @@ def finalize_dispatch_tokens(
         hidden_states,
         pending_state.dispatched_indices,
         pending_state.dispatched_scores,
-        (
-            None
-            if pending_state.virtual_hosts == 1
-            else pending_state.num_tokens_per_expert.numel() // pending_state.virtual_hosts
-        ),
     )
     num_tokens_per_expert = pending_state.num_tokens_per_expert.to(hidden_states.device)
 
@@ -507,7 +390,6 @@ def finalize_dispatch_tokens(
         permuted_indices=permuted_indices,
         num_recv_tokens=num_recv_tokens,
         permuted_scores=permuted_scores_for_state,
-        virtual_hosts=pending_state.virtual_hosts,
     )
     return hidden_states, num_tokens_per_expert, state
 
@@ -518,8 +400,6 @@ def finalize_dispatch_rows(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The receive buffer as delivered: each token once, its local expert ids (``-1`` elsewhere), its routing
     weights. For expert kernels that gather and reduce the rows themselves (``combine_rows`` sends the result)."""
-    if pending_state.virtual_hosts != 1:
-        raise NotImplementedError("kernels that reduce the rows themselves do not keep virtual hosts' partial sums")
     _sync_dispatch(pending_state.handle_id)
     return pending_state.hidden_states, pending_state.dispatched_indices, pending_state.dispatched_scores
 
@@ -543,21 +423,39 @@ def combine_tokens(
 ) -> torch.Tensor:
     if state.permuted_scores is not None:
         hidden_states = apply_routing_weights(hidden_states, state.permuted_scores)
-    combine: type[torch.autograd.Function]
-    if state.virtual_hosts == 1:
-        combine = _UcclEPCombine
-        hidden_states = _unpermute_tokens(hidden_states, state.permuted_indices, state.num_recv_tokens)
-    else:
-        combine = _UcclEPVirtualCombine
-        hidden_states = _SumVirtualRows.apply(
-            hidden_states, state.permuted_indices, state.num_recv_tokens, state.virtual_hosts
-        )
+    hidden_states = _unpermute_tokens(hidden_states, state.permuted_indices, state.num_recv_tokens)
     if replay is None:
-        return combine.apply(hidden_states, state.handle_id)
+        return _UcclEPCombine.apply(hidden_states, state.handle_id)
     return replay.run(
-        lambda: combine.apply(hidden_states, state.handle_id),
+        lambda: _UcclEPCombine.apply(hidden_states, state.handle_id),
         lambda combined: _UcclEPReplayedCombine.apply(hidden_states, state.handle_id, combined),
     )
+
+
+class _ReplayedFold(torch.autograd.Function):
+    """``_UcclEPReplayedCombine`` for a fold of several combines, whose handles ``release_tokens`` dropped."""
+
+    @staticmethod
+    def forward(ctx, combined: torch.Tensor, *rows: torch.Tensor) -> torch.Tensor:
+        return combined.clone()
+
+    @staticmethod
+    def backward(ctx, grad_combined: torch.Tensor):
+        raise RuntimeError("a replayed fold is only part of a recompute and has no backward")
+
+
+def release_tokens(hidden_states: torch.Tensor, state: _DispatchState) -> torch.Tensor:
+    """``combine_tokens`` on a recompute that replays a fold of several combines (``replayed_fold``): the rank's sums
+    per token, for the tensors saved on the way, without the combine; drops the dispatch handle."""
+    if state.permuted_scores is not None:
+        hidden_states = apply_routing_weights(hidden_states, state.permuted_scores)
+    hidden_states = _unpermute_tokens(hidden_states, state.permuted_indices, state.num_recv_tokens)
+    _handle_cache.pop(state.handle_id.item(), None)
+    return hidden_states
+
+
+def replayed_fold(combined: torch.Tensor, rows: list[torch.Tensor]) -> torch.Tensor:
+    return _ReplayedFold.apply(combined, *rows)
 
 
 register_ucclep_cuda_ops()
@@ -569,5 +467,7 @@ __all__ = [
     "dispatch_tokens_async",
     "finalize_dispatch_rows",
     "finalize_dispatch_tokens",
+    "release_tokens",
+    "replayed_fold",
     "sync_combine",
 ]

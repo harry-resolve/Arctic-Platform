@@ -109,32 +109,42 @@ def gather_token_rows(hidden_states: torch.Tensor, token_indices: torch.Tensor) 
     return _GatherTokenRows.apply(hidden_states, token_indices)
 
 
-class _GatherVirtualRows(torch.autograd.Function):
+def _fold_in_order(parts) -> torch.Tensor:
+    """The parts' sum from zero, in order, in FP32, rounded once to their dtype: a combine kernel's last level."""
+    total = torch.zeros(parts[0].shape, dtype=torch.float32, device=parts[0].device)
+    for part in parts:
+        total.add_(part)
+    return total.to(parts[0].dtype)
+
+
+class _FanOutHosts(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden_states: torch.Tensor, partial_indices: torch.Tensor) -> torch.Tensor:
-        ctx.partials_shape = hidden_states.shape
-        ctx.save_for_backward(partial_indices)
-        return hidden_states[:, 0].index_select(0, partial_indices // hidden_states.shape[1])
+    def forward(ctx, hidden_states: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
+        return tuple(hidden_states.view_as(hidden_states) for _ in range(hosts))
 
     @staticmethod
-    def backward(ctx, grad_rows: torch.Tensor):
-        (partial_indices,) = ctx.saved_tensors
-        tokens, hosts, _ = ctx.partials_shape
-        fold = _gather_sum_rows_by_token if triton is not None and grad_rows.is_cuda else sum_rows_by_token
-        return fold(grad_rows, partial_indices, tokens * hosts).view(ctx.partials_shape), None
+    def backward(ctx, *grads: torch.Tensor):
+        return _fold_in_order(grads), None
 
 
-def gather_virtual_rows(hidden_states: torch.Tensor, partial_indices: torch.Tensor) -> torch.Tensor:
-    """``gather_token_rows`` for ``[tokens, virtual hosts, hidden]`` states that hold each token's row once per
-    virtual host (an ``expand``). ``partial_indices[i]`` is ``token * hosts + host``. The gradient keeps one partial
-    sum per (token, host), each in row order from zero, accumulated in FP32 and rounded once."""
-    return _GatherVirtualRows.apply(hidden_states, partial_indices)
+class _FoldHosts(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *combined: torch.Tensor) -> torch.Tensor:
+        ctx.hosts = len(combined)
+        return _fold_in_order(combined)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        return (grad,) * ctx.hosts
 
 
-def fold_virtual_hosts(partials: torch.Tensor) -> torch.Tensor:
-    """``[tokens, virtual hosts, hidden]`` partial sums onto ``[tokens, hidden]``: from zero, in host order, in FP32,
-    rounded once to the input dtype, as the internode combine folds the hosts. ``sum(dim=1)`` fixes no order."""
-    total = torch.zeros(partials.shape[0], partials.shape[2], dtype=torch.float32, device=partials.device)
-    for host in range(partials.shape[1]):
-        total.add_(partials[:, host])
-    return total.to(partials.dtype)
+def fan_out_hosts(hidden_states: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
+    """``hidden_states`` once per virtual host. Its gradient is the hosts' gradients folded as ``fold_hosts`` does;
+    autograd would add them in ``hidden_states``' own dtype, in the order they arrive."""
+    return _FanOutHosts.apply(hidden_states, hosts)
+
+
+def fold_hosts(combined: list[torch.Tensor]) -> torch.Tensor:
+    """The virtual hosts' combined rows onto one output: the last level of a combine across hosts, which adds the
+    hosts' sums from zero, in host order, in FP32 and rounds once. Each host's rows have the output's gradient."""
+    return _FoldHosts.apply(*combined)
