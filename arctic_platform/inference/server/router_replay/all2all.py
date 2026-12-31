@@ -41,6 +41,8 @@ any NCCL op. A group with an older rank runs as before.
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
 import logging
 import math
 import os
@@ -81,6 +83,10 @@ _FLOOR_BYTES_PER_S = 100 * 1000**2
 _ABORT_POLL_S = 1.0
 # "1" on every rank, senders and receivers: each sender fills its staged rounds in its own receiver order (_stagger).
 STAGGER_ROUNDS_ENV = "ARCTIC_ROUTER_REPLAY_STAGGER_ROUNDS"
+# "1" on every rank: a test mode that compares the SHA-256 of every op's bytes at both ends (_check_sent). It hashes all
+# the bytes an exchange moves, on one thread per rank, while the engines wait.
+CHECK_CONTENT_ENV = "ARCTIC_ROUTER_REPLAY_CHECK_CONTENT"
+_DIGEST_POLL_S = 0.05
 _STORE_UNREACHABLE = "router-replay group's store is unreachable"
 
 Role = Literal["sender", "receiver"]
@@ -112,6 +118,8 @@ class _PerRankManifest:
     and knows ``_stagger``'s order; the planner uses it only when every rank
     says so. A different order would need a new field. A manifest without the
     switch is pickled without the field, as before it existed.
+    ``check_content`` says this rank runs with ``ARCTIC_ROUTER_REPLAY_CHECK_CONTENT=1``; the check runs only
+    when every rank says so, and the field is pickled like ``stagger_rounds``.
     ``free_bytes`` estimates a staging sender's remaining capacity on its NCCL device;
     with ``stagger_rounds`` a staging receiver advertises it too.
     ``exchange_token`` (random per call) names this exchange's abort key, and
@@ -137,9 +145,11 @@ class _PerRankManifest:
     free_bytes: int | None = None
     exchange_token: str | None = None
     comm_aborted: bool = False
+    check_content: bool = False
 
     def __getstate__(self) -> dict[str, Any]:
-        return {name: value for name, value in self.__dict__.items() if name != "stagger_rounds" or value}
+        switches = ("stagger_rounds", "check_content")
+        return {name: value for name, value in self.__dict__.items() if name not in switches or value}
 
 
 @dataclass(frozen=True)
@@ -440,6 +450,14 @@ def _fill_rounds(plan: list[_TransferOp], budget: int, receivers: bool) -> list[
     return rounds
 
 
+def _digest(capture: ChunkedCapture, start: int, end: int) -> str:
+    """SHA-256 of the dtype, shape and bytes of positions ``[start, end)``, however they are chunked."""
+    digest = hashlib.sha256(f"{capture.dtype} {[end - start, *capture.shape[1:]]}".encode())
+    for piece in capture.rows(start, end):
+        digest.update(piece.contiguous().view(torch.uint8).cpu().numpy())
+    return digest.hexdigest()
+
+
 def _pinned_host_buffer(nbytes: int) -> torch.Tensor:
     return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
 
@@ -585,6 +603,7 @@ class RouterReplayGroup:
         # None sizes each round from the device memory free when the send starts.
         self.staging_bytes = staging_bytes
         self.stagger_rounds = os.environ.get(STAGGER_ROUNDS_ENV) == "1"
+        self.check_content = os.environ.get(CHECK_CONTENT_ENV) == "1"
         self._stager: _PinnedStager | None = None
         self._closed = False
         # The store timeout bounds each manifest read; it is also the data phase's fixed allowance.
@@ -626,10 +645,15 @@ class RouterReplayGroup:
         if cache_tx.send_while_generating:
             # New captures can evict what a retry needs, and the order changes how long a failed exchange holds it up.
             manifest.stagger_rounds = False
-        plan, _, rounds, abort_key = self._exchange_manifest(manifest)  # raises on untolerated missing
-        n_sent = self._bounded(
-            abort_key, plan, lambda: self._run_data_exchange_send(rounds, snapshot, budget=manifest.staging_bytes)
-        )
+        plan, _, rounds, abort_key, digest_key = self._exchange_manifest(manifest)  # raises on untolerated missing
+
+        def run() -> int:
+            n = self._run_data_exchange_send(rounds, snapshot, budget=manifest.staging_bytes)
+            if digest_key is not None:
+                self._check_sent(digest_key, plan, snapshot)
+            return n
+
+        n_sent = self._bounded(abort_key, plan, run)
         discard_sample_ids = [
             op.sample_id
             for op in plan
@@ -692,7 +716,7 @@ class RouterReplayGroup:
             cache_device=cache_rx.device,
         )
         try:
-            plan, missing, rounds, abort_key = self._exchange_manifest(manifest)
+            plan, missing, rounds, abort_key, digest_key = self._exchange_manifest(manifest)
         except RouterReplayMissingError:
             self._n_missing_raises += 1
             raise
@@ -707,6 +731,8 @@ class RouterReplayGroup:
         def run() -> int:
             n = self._run_data_exchange_recv(rounds, cache_rx)
             self._require_whole_arrivals(plan, cache_rx, manifest.token_ranges or {})
+            if digest_key is not None:
+                self._check_received(digest_key, plan, cache_rx)
             return n
 
         n_recv = self._bounded(abort_key, plan, run)
@@ -779,6 +805,7 @@ class RouterReplayGroup:
             supports_receiver_staging=True,
             supports_token_ranges=True,
             stagger_rounds=self.stagger_rounds,
+            check_content=self.check_content,
             free_bytes=_device_free_bytes(self.device) if stages else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
@@ -816,6 +843,7 @@ class RouterReplayGroup:
             },
             supports_token_ranges=True,
             stagger_rounds=self.stagger_rounds,
+            check_content=self.check_content,
             free_bytes=_device_free_bytes(self.device) if stages and self.stagger_rounds else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
@@ -823,12 +851,13 @@ class RouterReplayGroup:
 
     def _exchange_manifest(
         self, mine: _PerRankManifest,
-    ) -> tuple[list[_TransferOp], set[str], list[list[_TransferOp]], str | None]:
+    ) -> tuple[list[_TransferOp], set[str], list[list[_TransferOp]], str | None, str | None]:
         """Phase A + Phase B: gather manifests, compute plan, raise if missing or unfit.
 
         Returns the plan, the tolerated missing set (empty unless every
         receiver needing a missing sid set ``allow_missing``), the plan
-        split into the rounds Phase C runs, and this exchange's abort key.
+        split into the rounds Phase C runs, this exchange's abort key, and the
+        prefix of its digest keys when every rank asked for the content check.
         """
         try:
             all_manifests: list[_PerRankManifest] = self.pg.all_gather_obj(mine)
@@ -864,7 +893,14 @@ class RouterReplayGroup:
             raise RouterReplayExchangeError("router-replay send refused before any transfer: " + "; ".join(unfit))
         if abort_key is not None and any(m.comm_aborted for m in all_manifests):
             self._rebuild_comm(abort_key)
-        return plan, missing, rounds, abort_key
+        digest_key = None
+        if mine.check_content:
+            without = [m.rank for m in all_manifests if not m.check_content]
+            if without or abort_key is None:
+                logger.warning("router-replay: content NOT checked; ranks %s run without the check", without[:16])
+            else:
+                digest_key = f"{abort_key}/sha256"
+        return plan, missing, rounds, abort_key, digest_key
 
     # ------------------------------------------------------------------
     # Failure path: abort, watchdog, rebuild
@@ -1151,6 +1187,56 @@ class RouterReplayGroup:
                 short.append(f"{op.sample_id} holds {held} of {want} positions")
         if short:
             raise RuntimeError(f"router-replay: {len(short)} capture(s) arrived incomplete: " + "; ".join(short[:8]))
+
+    def _wait_for(self, happened: Callable[[], bool]) -> None:
+        while not happened():
+            if self._abort_reason is not None:  # set by the watchdog: a peer failed, or the deadline passed
+                raise RouterReplayExchangeError(self._abort_reason)
+            time.sleep(_DIGEST_POLL_S)
+
+    def _check_sent(self, key: str, plan: list[_TransferOp], snapshot: dict[str, ChunkedCapture]) -> None:
+        """Publish the digest of each op's bytes as this rank's cache holds them, and wait until every receiver agrees.
+
+        One store key per receiver, which deletes it once its captures match. A receiver that finds a
+        difference fails the exchange instead, so this rank raises before it discards anything.
+        """
+        start = time.perf_counter()
+        digests: dict[int, dict[str, str]] = {}
+        nbytes = 0
+        for op in plan:
+            if op.sender_rank == self.rank:
+                token_range = op.token_range or (0, op.shape[0])
+                digests.setdefault(op.recv_rank, {})[op.sample_id] = _digest(snapshot[op.sample_id], *token_range)
+                nbytes += op.nbytes
+        for rank, by_id in digests.items():
+            self.pg.store.set(f"{key}/{self.rank}/{rank}", json.dumps(by_id))
+        for rank in digests:
+            self._wait_for(lambda: not self.pg.store.check([f"{key}/{self.rank}/{rank}"]))
+        logger.info(
+            "router-replay: content check passed for %d op(s) to %d receiver(s), bytes=%d seconds=%.3f",
+            sum(map(len, digests.values())), len(digests), nbytes, time.perf_counter() - start,
+        )
+
+    def _check_received(self, key: str, plan: list[_TransferOp], cache_rx: RouterReplayCacheRX) -> None:
+        """Raise unless each capture in ``cache_rx`` has the bytes its sender's cache holds for this rank's request."""
+        by_sender: dict[int, list[str]] = {}
+        for op in plan:
+            if op.recv_rank == self.rank:
+                by_sender.setdefault(op.sender_rank, []).append(op.sample_id)
+        for sender, sample_ids in by_sender.items():
+            pair = f"{key}/{sender}/{self.rank}"
+            self._wait_for(lambda: self.pg.store.check([pair]))
+            sent = json.loads(self.pg.store.get(pair))
+            wrong = []
+            for sid in sample_ids:
+                capture = cache_rx.get(sid)
+                if _digest(capture, 0, capture.shape[0]) != sent[sid]:
+                    wrong.append(sid)
+            if wrong:
+                raise RuntimeError(
+                    f"router-replay: {len(wrong)} capture(s) from rank {sender} arrived with other content: {wrong[:8]}"
+                )
+            self.pg.store.delete_key(pair)
 
     def _run_data_exchange_recv(
         self,

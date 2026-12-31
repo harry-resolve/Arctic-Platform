@@ -164,6 +164,7 @@ def _rx():
 @pytest.fixture(autouse=True)
 def _switch_off(monkeypatch):
     monkeypatch.delenv(all2all.STAGGER_ROUNDS_ENV, raising=False)
+    monkeypatch.delenv(all2all.CHECK_CONTENT_ENV, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -224,10 +225,12 @@ def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
 @pytest.mark.parametrize("missing", [False, True], ids=["complete", "missing capture"])
 @pytest.mark.parametrize("discard", [False, True])
 @pytest.mark.parametrize("switched_on", [(), (0, 1, 2, 3), tuple(range(7))], ids=["off", "receivers only", "on"])
+@pytest.mark.parametrize("checked", [False, True], ids=["", "content checked"])
 def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_rounds(
-    monkeypatch, switched_on, discard, missing,
+    monkeypatch, caplog, checked, switched_on, discard, missing,
 ):
     """Ranks that derived different rounds would block each other here, as they would in NCCL."""
+    caplog.set_level("INFO")
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the cuda buffers
     done = SimpleNamespace(record=lambda *a: None, synchronize=lambda: None, wait_event=lambda event: None)
@@ -248,6 +251,7 @@ def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_round
         needed[2].insert(3, "rr1:gone")
     for rank, group in enumerate(groups):
         group.stagger_rounds = rank in switched_on
+        group.check_content = checked
         # A host cache behind a CUDA communicator advertises its budget: two captures per round.
         group.device, group.staging_bytes = torch.device("cuda:0"), 32
 
@@ -268,6 +272,7 @@ def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_round
 
     assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(7), "ok")
     assert outcomes[2][1]["dropped_sample_ids"] == (["rr1:gone"] if missing else [])
+    assert caplog.text.count("content check passed for 16 op(s) to 4 receiver(s)") == (3 if checked else 0)
     for sid, value in captures.items():
         assert torch.equal(rxs[int(sid[0])].pop(f"rr1:{sid}"), torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
     assert [len(tx) for tx in txs.values()] == ([0, 0, 0] if discard else [16, 16, 16])
@@ -338,6 +343,67 @@ def test_a_capture_that_arrives_shorter_than_asked_fails_the_exchange(monkeypatc
     kind, error = outcomes[0]
     assert kind == "error" and isinstance(error, RouterReplayExchangeError)
     assert f"rr1:a holds {2 if sliced else 3} of {3 if sliced else 4} positions" in str(error)
+
+
+class _CorruptingComm(_Comm):
+    """Every message arrives with the right length and its first byte changed."""
+
+    def group_end(self):
+        super().group_end()
+        for _, tensor in self._in:
+            tensor.view(-1)[0] += 1
+
+
+@pytest.mark.parametrize("checked", [True, False])
+def test_the_content_check_fails_the_exchange_when_the_right_length_arrives_with_other_bytes(checked):
+    net = _Net()
+    groups, txs, rxs, calls = _four_ranks(net, store_timeout_s=30, comms={0: _CorruptingComm(net, 0)})
+    for group in groups:
+        group.check_content = checked
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    if not checked:  # what the check is for: nothing else sees it
+        assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+        return
+    for rank in (0, 2, 3):  # receiver 1's captures were whole, so it may have returned already
+        kind, error = outcomes[rank]
+        assert kind == "error" and "arrived with other content" in str(error)
+    assert len(txs[2]) == len(txs[3]) == 2  # nothing discarded, though the receivers asked for it
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.uint16])
+def test_the_content_check_passes_slices_of_chunked_captures(caplog, dtype):
+    groups = _groups(["receiver", "receiver", "sender"], _Net(), store_timeout_s=30)
+    tx, rxs = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20), {0: _rx(), 1: _rx()}
+    whole = torch.arange(24).to(dtype).reshape(6, 2, 2)
+    tx.put("rr1:turn1", whole[:2])
+    tx.put("rr1:a", whole[2:], prefix=tx.get("rr1:turn1"))
+    ranges = {0: (1, 5), 1: (6, 9)}  # across the chunks, and past the end: an empty slice
+    for group in groups:
+        group.check_content = True
+    caplog.set_level("INFO")
+
+    outcomes, _ = _run_all({
+        **{r: lambda r=r: groups[r].recv(
+            rxs[r], needed_sample_ids=["rr1:a"], discard=False, token_ranges={"rr1:a": ranges[r]}) for r in (0, 1)},
+        2: lambda: groups[2].send(tx),
+    }, timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(3), "ok")
+    assert torch.equal(rxs[0].pop("rr1:a"), whole[1:5]) and rxs[1].pop("rr1:a").shape[0] == 0
+    assert "content check passed for 2 op(s) to 2 receiver(s)" in caplog.text
+
+
+def test_the_content_check_needs_every_rank(caplog):
+    groups, _, _, calls = _four_ranks(_Net(), store_timeout_s=30)
+    for group in groups[:3]:
+        group.check_content = True
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+    assert "content NOT checked; ranks [3] run without the check" in caplog.text
 
 
 def test_a_rank_stuck_inside_group_end_cannot_hold_its_peers_past_the_deadline():

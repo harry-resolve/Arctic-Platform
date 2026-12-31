@@ -1098,9 +1098,11 @@ def test_reused_buffers_that_outlive_their_round_count_towards_the_peak():
     assert all2all._pipeline_peak([4, 40, 8, 4, 40], 40) == 80  # no two adjacent rounds exceed 48
 
 
-def test_a_switched_off_manifest_is_pickled_without_the_new_field():
+def test_a_switched_off_manifest_is_pickled_without_the_new_fields():
     for manifest in (_sender(1, ["rr1:a"]), _receiver(0, ["rr1:a"])):
         assert b"stagger_rounds" not in pickle.dumps(manifest)
+        assert b"check_content" not in pickle.dumps(manifest)
+        assert pickle.loads(pickle.dumps(dataclasses.replace(manifest, check_content=True))).check_content is True
         assert pickle.loads(pickle.dumps(manifest)) == manifest
         switched = dataclasses.replace(manifest, stagger_rounds=True)
         assert pickle.loads(pickle.dumps(switched)).stagger_rounds is True
