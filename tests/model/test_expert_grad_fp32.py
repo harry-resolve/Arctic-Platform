@@ -217,6 +217,29 @@ def _call_slice(experts, bounds, *args):
     return torch.func.functional_call(experts, views, args)
 
 
+def test_chunks_of_a_named_view_are_refused(switch):
+    """The chunks name the view they are given: its products would never reach the parameter."""
+    from arctic_platform.model.implementations.moe.layers.moe import _experts_per_chunk
+
+    experts = _experts()
+    x, counts, scores, _ = _batch([1] * 8)
+    views = {name: getattr(experts, name)[:] for name in NAMES}
+    for name, view in views.items():
+        view._arctic_expert_slice = (getattr(experts, name), 0)
+
+    class Chunked(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = experts
+
+        def forward(self, *args):
+            return _experts_per_chunk(self.experts, 2)()(*args)
+
+    named = {f"experts.{name}": view for name, view in views.items()}
+    with pytest.raises(RuntimeError, match="names a view of an expert weight"):
+        torch.func.functional_call(Chunked(), named, (x, counts, scores))
+
+
 def test_calls_on_expert_slices_equal_one_full_call(switch):
     """Four calls, each on a quarter of the experts. Every expert's rows meet the same products in either form."""
     counts = [5, 0, 7, 3, 4, 9, 1, 6]
