@@ -329,6 +329,11 @@ def initialize_training_engine(
         accumulator = request_gradient_accumulator.install(engine.optimizer, auto_drain=not staged)
         engine.optimizer.request_gradient_accumulator = accumulator
     request_gradient_accumulator.log_arrival(engine.optimizer, accumulator)
+    if accumulator is None and request_gradient_accumulator.expert_grad_fp32_from_env():
+        raise ValueError(
+            f"{request_gradient_accumulator.FP32_GRAD_ENV}=1 needs {request_gradient_accumulator.ENV}=host: only the "
+            "request gradient accumulator takes the FP32 expert weight gradients"
+        )
     if expert_reduce_interval is not None or expert_reduce_budget is not None:
         deferred_expert_reduce.install(engine.optimizer, expert_reduce_interval, budget=expert_reduce_budget)
     # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
