@@ -155,8 +155,9 @@ def setup_stage_groups(
     """Build the groups of a stage pipeline (layout in ``stages.py``) and record this rank's layout.
 
     The sequence-data-parallel group, over which ZeRO reduces and partitions dense gradients, is this stage's
-    ranks over all pipelines instead of the world: other stages hold other layers. ``num_layers`` defaults to
-    the sum of ``ARCTIC_STAGE_LAYERS``. ``dist.new_group`` is collective, so every rank creates the groups of
+    ranks over all pipelines instead of the world: other stages hold other layers. ``ARCTIC_STAGE_LAYERS``
+    decides the cut when it is set, whatever ``num_layers`` says: a caller may only know the layer count of a
+    checkpoint that a debug option truncates later, and the model checks the cut against the layers it has. ``dist.new_group`` is collective, so every rank creates the groups of
     all stages in the same order.
     """
     stages.refuse_unsupported_groups(ep_size, topology.normalize_ep_group_layout(ep_group_layout))
@@ -164,14 +165,14 @@ def setup_stage_groups(
         raise ValueError("a stage pipeline requires gpus_per_node")
     if world_size is None:
         world_size = dist.get_world_size()
-    if num_layers is None:
-        layers_per_stage = stages.requested_layers_per_stage()
-        if layers_per_stage is None:
-            raise ValueError(f"a stage pipeline requires num_layers or {stages.LAYERS_ENV}")
+    layers_per_stage = stages.requested_layers_per_stage()
+    if layers_per_stage is not None:
         num_layers = sum(layers_per_stage)
+    elif num_layers is None:
+        raise ValueError(f"a stage pipeline requires num_layers or {stages.LAYERS_ENV}")
     rank, gpus_per_node = dist.get_rank(), int(gpus_per_node)
     layout = stages.rank_layout(rank, world_size, sp_size, ep_size, gpus_per_node, num_layers)
-    virtual_hosts = stages.virtual_hosts(ep_size)
+    stages.virtual_hosts(ep_size)  # refuse a bad setting before the model loads
     stages.set_current_layout(layout)
 
     for start in range(0, world_size, sp_size):
@@ -184,20 +185,10 @@ def setup_stage_groups(
         group = dist.new_group(ranks)
         if rank in ranks:
             sp_mpu._SEQUENCE_DATA_PARALLEL_GROUP = group
+    # DeepSpeedConfig otherwise counts world / sp copies of the model, one per stage of every pipeline.
+    sp_mpu.get_data_parallel_world_size = lambda: layout.num_pipelines
     _register_independent_expert_groups(ep_size, world_size, topology.ep_groups(world_size, ep_size, gpus_per_node))
     ds_groups.mpu = sp_mpu
-    logger.info(
-        "stage pipeline: stage=%d/%d pipeline=%d/%d layers=%d-%d sp=%d ep=%d virtual_hosts=%d",
-        layout.stage,
-        layout.num_stages,
-        layout.pipeline,
-        layout.num_pipelines,
-        layout.layers[0],
-        layout.layers[-1],
-        sp_size,
-        ep_size,
-        virtual_hosts,
-    )
     return sp_result(sp_mpu)
 
 

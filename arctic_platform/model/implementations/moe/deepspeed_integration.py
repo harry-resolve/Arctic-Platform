@@ -20,12 +20,17 @@ from torch.distributed.tensor.parallel import parallelize_module
 from arctic_platform.model.implementations.debug.token_combine import maybe_use_fixed_order_row_sum
 from arctic_platform.model.implementations.fp8 import carry_keep_fp32
 from arctic_platform.model.implementations.gpu.tiled_mlp import enable_tiled_mlp
+from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import StageLayout
+from arctic_platform.model.parallel.stages import current_layout
+from arctic_platform.model.parallel.stages import virtual_hosts
 
 from .config import DISPATCH_EP_BACKENDS
 from .distributed.ep_backend import uses_dispatch_ep
 from .distributed.expert_parallel import DeepEPExpertParallel
 from .distributed.expert_parallel import DeepEPShardParallel
 from .expert_placement import apply_expert_placement
+from .expert_placement import configure_virtual_hosts
 from .expert_placement import expert_export_rows
 from .expert_placement import tag_expert_adapter
 from .layers.moe import LatentMoE
@@ -81,6 +86,7 @@ class MoEDeepSpeedAdapter:
     build_model_config: Callable[[str, int, int, str, str, Any], Any]
     vllm_weight_export: Callable[[nn.Module], Callable] | None = None
     hf_weight_export: Callable[[nn.Module], Callable] | None = None
+    keep_stage: Callable[[nn.Module, StageLayout], None] | None = None  # None: the family cannot be cut into stages
 
 
 # Largest EP-group gather assembled on the master GPU in one piece during weight export.
@@ -386,6 +392,25 @@ def build_iter_full_hf_weights(model: nn.Module):
     return iterator
 
 
+def _log_stage(model: nn.Module, layout: StageLayout, ep_size: int, logger) -> None:
+    """The arrival line, with the virtual hosts that the MoE layers hold (0: the stage has no MoE layer)."""
+    held = {module.virtual_hosts for module in model.modules() if isinstance(module, MoE)}
+    if held - {virtual_hosts(ep_size)}:
+        raise RuntimeError(f"the MoE layers run {sorted(held)} virtual hosts, not {virtual_hosts(ep_size)}")
+    logger.info(
+        "stage pipeline: stage=%d/%d pipeline=%d/%d layers=%d-%d sp=%d ep=%d virtual_hosts=%d",
+        layout.stage,
+        layout.num_stages,
+        layout.pipeline,
+        layout.num_pipelines,
+        layout.layers[0],
+        layout.layers[-1],
+        layout.sp_size,
+        ep_size,
+        max(held, default=0),
+    )
+
+
 def setup_model_local_no_train(
     adapter: MoEDeepSpeedAdapter,
     config: Any,
@@ -403,6 +428,13 @@ def setup_model_local_no_train(
         device=torch.device("meta"),
         dtype=adapter.dtype_map[config.optimization_dtype],
     )
+    layout = current_layout()
+    if layout is not None:
+        if adapter.keep_stage is None:
+            raise NotImplementedError(f"{STAGES_ENV} does not support {type(model).__name__}")
+        adapter.keep_stage(model, layout)  # on the meta device: the other stages' parameters are never allocated
+    # Read by apply_expert_placement below; a load without stages must not inherit an earlier load's setting.
+    configure_virtual_hosts(1 if layout is None else virtual_hosts(config.ep))
     adapter.configure_moe_ep_backend(model, config)
     adapter.configure_family_backend(config)
 
@@ -427,6 +459,8 @@ def setup_model_local_no_train(
     logger.info(f"Unwrapped {count} DTensor parameters into local tensors")
     # Before DeepSpeed partitions the experts: their rows, gradients and optimizer state are in placement slot order.
     apply_expert_placement(model, logger)
+    if layout is not None:
+        _log_stage(model, layout, config.ep, logger)
     enable_tiled_mlp(
         model,
         is_target=lambda module: isinstance(module, adapter.shared_expert_type),

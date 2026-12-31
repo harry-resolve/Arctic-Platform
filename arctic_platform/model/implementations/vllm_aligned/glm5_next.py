@@ -59,6 +59,7 @@ import torch
 
 from arctic_platform.debug.phase_timer import PhaseTimer
 from arctic_platform.model.implementations.vllm_aligned import ops
+from arctic_platform.model.parallel.stages import requested_stages
 
 FP8_BLOCK = 128  # block-FP8 weight block (rows and columns)
 # "0": run the KDA ops before o_proj once per emulated TP rank instead of once over all of them (same bits).
@@ -3483,6 +3484,8 @@ def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_f
     per-op backward differentiates each mixer on the whole sequence (the gather sums the ranks' gradients). With a
     turn plan the per-token operators take an even share of the expanded spans and the logprobs are gathered back.
     """
+    if requested_stages() > 1:
+        raise NotImplementedError("the vLLM-aligned forward does not support stages")
     if prefill_chunk < 0:
         raise ValueError("prefill_chunk must be non-negative")
     if backward not in ("stock", "vllm", "vllm_op"):
