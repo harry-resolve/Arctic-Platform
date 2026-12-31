@@ -291,7 +291,9 @@ def _plan_rounds(
 
     When every rank advertised ``stagger_rounds``, the ops fill the rounds by
     the same rule in ``_stagger``'s order, unless that takes more rounds or
-    device memory than a rank reported free (``_fits_free_memory``).
+    device memory than a rank reported free (``_fits_free_memory``), or a
+    receiver asks for a discard: a sender discards once its own send ends, so the order
+    would change which captures a retry still finds after a receiver failed.
     """
     budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
@@ -303,9 +305,14 @@ def _plan_rounds(
     rounds = _fill_rounds(plan, budget, receivers)
     if all(m.stagger_rounds for m in manifests):
         staggered = _fill_rounds(_stagger(manifests, plan), budget, receivers)
-        if len(staggered) <= len(rounds) and _fits_free_memory(manifests, staggered):
+        discards = any(m.discard for m in manifests if m.role == "receiver")
+        if not discards and len(staggered) <= len(rounds) and _fits_free_memory(manifests, staggered):
             return staggered
-        logger.info("router-replay: plan order kept; staggered rounds need more rounds or more device memory than is free")
+        logger.info(
+            "router-replay: plan order kept; %s",
+            "a receiver asks senders to discard" if discards
+            else "staggered rounds take more rounds, more device memory than is free, or a sender without a host cache",
+        )
     return rounds
 
 

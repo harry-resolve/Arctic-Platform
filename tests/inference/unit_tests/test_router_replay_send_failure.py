@@ -220,8 +220,11 @@ def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
 
 
 @pytest.mark.parametrize("missing", [False, True], ids=["complete", "missing capture"])
+@pytest.mark.parametrize("discard", [False, True])
 @pytest.mark.parametrize("switched_on", [(), (0, 1, 2, 3), tuple(range(7))], ids=["off", "receivers only", "on"])
-def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_rounds(monkeypatch, switched_on, missing):
+def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_rounds(
+    monkeypatch, switched_on, discard, missing,
+):
     """Ranks that derived different rounds would block each other here, as they would in NCCL."""
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the cuda buffers
@@ -249,7 +252,7 @@ def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_round
     def calls(allow_missing):
         return {
             **{r: lambda r=r: groups[r].recv(
-                rxs[r], needed_sample_ids=needed[r], allow_missing=allow_missing) for r in range(4)},
+                rxs[r], needed_sample_ids=needed[r], discard=discard, allow_missing=allow_missing) for r in range(4)},
             **{r: lambda r=r: groups[r].send(txs[r]) for r in range(4, 7)},
         }
 
@@ -265,11 +268,11 @@ def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_round
     assert outcomes[2][1]["dropped_sample_ids"] == (["rr1:gone"] if missing else [])
     for sid, value in captures.items():
         assert torch.equal(rxs[int(sid[0])].pop(f"rr1:{sid}"), torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
-    assert [len(tx) for tx in txs.values()] == [0, 0, 0]
+    assert [len(tx) for tx in txs.values()] == ([0, 0, 0] if discard else [16, 16, 16])
     assert len({group.stats()["n_rounds"] for group in groups}) == 1
     first_round = groups[4].nccl.trace[1:groups[4].nccl.trace.index(("group_end",))]
-    # Two captures to receiver 0 in plan order; to two receivers when every rank staggers.
-    assert len({dst for _, dst, _ in first_round}) == (2 if len(switched_on) == 7 else 1)
+    # Two captures to receiver 0 in plan order; to two receivers when every rank staggers and none discards.
+    assert len({dst for _, dst, _ in first_round}) == (2 if len(switched_on) == 7 and not discard else 1)
 
 
 def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_next_one_rebuilds(rebuilt):

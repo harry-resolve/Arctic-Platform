@@ -525,7 +525,7 @@ def device_buffers(monkeypatch):
     return state
 
 
-def _many_to_many(rx_device, budget):
+def _many_to_many(rx_device, budget, discard=True):
     """Receivers 0-3 (host RX caches, NCCL device ``rx_device``) and senders 4-7 (sending in place), each manifest
     as its own rank's group publishes it.
 
@@ -558,7 +558,8 @@ def _many_to_many(rx_device, budget):
     groups.update({rank: _group("sender", rank, peers, _PairNCCL(rank, wires)) for rank in range(4, 8)})
     calls = {rank: (lambda r=rank: groups[r].send(txs[r])) for rank in range(4, 8)}
     calls.update({
-        rank: (lambda r=rank: groups[r].recv(rxs[r], needed_sample_ids=needed[r], token_ranges=ranges[r]))
+        rank: (lambda r=rank: groups[r].recv(
+            rxs[r], needed_sample_ids=needed[r], discard=discard, token_ranges=ranges[r]))
         for rank in range(4)
     })
     manifests = []
@@ -583,7 +584,7 @@ def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_
     monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 1 << 30)
     # These senders send in place and report nothing free; the memory rule has its own tests.
     monkeypatch.setattr(all2all, "_fits_free_memory", lambda *a: True)
-    ex = _many_to_many("cuda:0", budget)
+    ex = _many_to_many("cuda:0", budget, discard=not stagger)
     rounds = _plan_rounds(ex.manifests, ex.plan)
     assert (rounds == all2all._fill_rounds(ex.plan, budget, receivers=True)) is not stagger
     for group in ex.groups.values():
@@ -786,7 +787,7 @@ def test_staged_rounds_leave_exact_and_never_hold_more_than_per_round_buffers_di
 
 
 def _staggered(manifests, free_bytes=1 << 30):
-    return [dataclasses.replace(m, stagger_rounds=True, free_bytes=free_bytes) for m in manifests]
+    return [dataclasses.replace(m, stagger_rounds=True, free_bytes=free_bytes, discard=False) for m in manifests]
 
 
 def _random_exchange(seed, senders, receivers, budget, receiver_budget=True):
@@ -934,11 +935,11 @@ def test_a_staged_send_puts_the_same_bytes_on_the_wire_to_each_receiver_when_sta
         tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
         for sid, capture in captures.items():
             tx.put(sid, capture)
-        peers = [dataclasses.replace(_receiver(r, needed[r]), stagger_rounds=value == "1") for r in range(4)]
+        peers = [dataclasses.replace(_receiver(r, needed[r]), stagger_rounds=value == "1", discard=False) for r in range(4)]
         sender = _group("sender", 4, [*peers, _sender(4, [])], _StreamNCCL(), device="cuda:0", staging_bytes=32)
 
         assert sender.send(tx) == {"tensors_sent": 12}
-        assert len(tx) == 0
+        assert len(tx) == 12
 
         assert sender.stats()["n_rounds"] == 6
         wire = [(dst, tensor.reshape(-1).tolist()) for dst, tensor in host_staging.send_stream.wire]
@@ -954,7 +955,7 @@ def _exchange(needs, sizes, budget, free_bytes, receiver_budget=True, stagger=Tr
     return [
         dataclasses.replace(
             _receiver(rank, sids), staging_bytes=budget if receiver_budget else None, free_bytes=free_bytes.get(rank),
-            stagger_rounds=stagger,
+            stagger_rounds=stagger, discard=False,
         )
         for rank, sids in enumerate(needs)
     ] + [
