@@ -43,6 +43,7 @@ from .context_parallel import pin_fla_autotuning
 from .kda_kernel_configs import PIN_KERNELS_ENV
 from .kda_kernel_configs import pin_kda_kernels
 from .kda_kernel_configs import pin_kernels_enabled
+from .stage_model import keep_stage
 
 
 def _build_model_config(
@@ -120,6 +121,7 @@ def _adapter(attn_implementation: str = GLM53_ATTN_BACKEND) -> MoEDeepSpeedAdapt
         build_model_config=_build_model_config,
         apply_sequence_parallelism=partial(_apply_sequence_parallelism, attn_implementation=attn_implementation),
         hf_weight_export=_build_iter_full_hf_weights_with_auxiliary,
+        keep_stage=keep_stage,
     )
 
 

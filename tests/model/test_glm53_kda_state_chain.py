@@ -425,8 +425,8 @@ class _Backbone(torch.nn.Module):
         sparse.self_attn, sparse.block_type = torch.nn.Module(), "indexed_attention"
         self.layers = torch.nn.ModuleList([linear, sparse])
 
-    def forward(self, input_ids=None, position_ids=None, *, inputs_embeds, cu_seq_lens_q):
-        return self.layers[0].self_attn(inputs_embeds)
+    def forward(self, input_ids=None, position_ids=None, *, inputs_embeds, cu_seq_lens_q, packed_rows):
+        return self.layers[0].self_attn(inputs_embeds, packed_rows=packed_rows)
 
 
 def _installed(switch, length):
@@ -454,7 +454,7 @@ def _wiring():
     attention = model.layers[0].self_attn
     for module in attention.children():
         module.cut = 100
-    whole = cp._local_linear_attention_forward(attention, hidden)
+    whole = cp._local_linear_attention_forward(attention, hidden, packed_rows=cp.PackedRows(rows))
     rank = dist.get_rank()
     return dict(
         on=calls == 1 and torch.equal(output, whole[:, rank * 100 : (rank + 1) * 100]),
