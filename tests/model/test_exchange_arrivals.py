@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The exchange-arrival lines and the kernel-trace lines (``ARCTIC_EXCHANGE_ARRIVALS``)."""
+"""The exchange-arrival lines (``ARCTIC_EXCHANGE_ARRIVALS``)."""
 
 import datetime
 import json
@@ -27,7 +27,6 @@ import torch.multiprocessing as mp
 from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.debug import exchange_arrivals as ea
-from arctic_platform.debug import kernel_trace as kt
 from arctic_platform.debug import phase_timer
 from tests.model.test_phase_timer import _call
 from tests.model.test_phase_timer import _cpu_kernels  # noqa: F401  autouse: CPU stand-ins, timers restarted
@@ -39,15 +38,15 @@ LATE = 2
 
 
 @pytest.fixture(autouse=True)
-def _no_plan(monkeypatch, caplog):
+def _not_recording(monkeypatch, caplog):
     monkeypatch.delenv(ea.ARRIVALS_ENV, raising=False)
-    ea.install(None, 0)
+    ea.install(frozenset(), 0)
     caplog.set_level(logging.INFO)
 
 
-def _plan(monkeypatch, text: str, rank: int = 0, optimizer=None) -> None:
+def _record(monkeypatch, text: str, rank: int = 0, optimizer=None) -> None:
     monkeypatch.setenv(ea.ARRIVALS_ENV, text)
-    ea.install(ea.plan_from_env(), rank, optimizer)
+    ea.install(ea.calls_from_env(), rank, optimizer)
 
 
 def _messages(caplog, prefix: str) -> list[dict]:
@@ -65,17 +64,10 @@ def _rows(lines: list[dict]) -> list[tuple]:
     return rows
 
 
-@pytest.mark.parametrize(
-    "text, calls, kernels, ranks",
-    [
-        ("calls=3,8-10", {3, 8, 9, 10}, set(), {0}),
-        ("  kernels=5-6   ranks=0,64 ", set(), {5, 6}, {0, 64}),
-        ("calls=0-7 kernels=9", set(range(8)), {9}, {0}),
-    ],
-)
-def test_the_switch_names_calls_and_ranks(monkeypatch, text, calls, kernels, ranks):
+@pytest.mark.parametrize("text, calls", [("3,8-10", {3, 8, 9, 10}), ("  5 ", {5}), ("0-7", set(range(8)))])
+def test_the_switch_names_calls(monkeypatch, text, calls):
     monkeypatch.setenv(ea.ARRIVALS_ENV, text)
-    assert ea.plan_from_env() == ea.Plan(frozenset(calls), frozenset(kernels), frozenset(ranks))
+    assert ea.calls_from_env() == calls
 
 
 @pytest.mark.parametrize("text", [None, "", "  "])
@@ -83,21 +75,19 @@ def test_without_the_switch_nothing_is_counted_recorded_or_logged(monkeypatch, c
     if text is not None:
         monkeypatch.setenv(ea.ARRIVALS_ENV, text)
     optimizer = _Reducer()
-    ea.install(ea.plan_from_env(), 0, optimizer)
+    ea.install(ea.calls_from_env(), 0, optimizer)
     phase_timer.begin_call()
     assert ea._STATE == ea._State() and ea._RECORDER is None and ea.at("x") is ea._NOTHING
     assert "allreduce_bucket" not in vars(optimizer) and caplog.records == []
 
 
 @pytest.mark.parametrize(
-    "text",
-    ["1", "calls=", "calls=1-2 kernels=2", "calls=99999999999", "calls=a", "calls=3-1", "calls=0-8", "calls=0-999999999", "calls=0-4,6-9", "calls=1 calls=2"]
-    + ["kernels=0-2", "kernels=1 ranks=0-8", "ranks=0", "calls=1 ranks=0", "call=1", "calls=1;kernels=2", "calls=-1"],
+    "text", ["a", "3-1", "0-8", "0-999999999", "99999999999", "0-4,6-9", "1 2", "calls=1", "1;2", "-1", "1,", ","]
 )
 def test_a_malformed_or_unbounded_switch_is_refused(monkeypatch, text):
     monkeypatch.setenv(ea.ARRIVALS_ENV, text)
     with pytest.raises(ValueError, match=ea.ARRIVALS_ENV):
-        ea.plan_from_env()
+        ea.calls_from_env()
 
 
 class _Reducer:
@@ -111,13 +101,13 @@ class _Reducer:
 
 
 def test_a_call_that_is_not_selected_is_left_alone(monkeypatch, caplog):
-    _plan(monkeypatch, "calls=5")
+    _record(monkeypatch, "5")
     engine = _Engine()
     _call(engine)
     assert not phase_timer._ON and phase_timer._TIMER.host == {} and vars(engine.optimizer) == dict(reduces=1)
     assert ea._RECORDER is None and ea._STATE.call == 0
     (arrival,) = [r.getMessage() for r in caplog.records if r.name == ea.__name__]
-    assert arrival.startswith("exchange arrivals: on, rank=0 host=") and "calls=[5] kernels=[]" in arrival
+    assert arrival.startswith("exchange arrivals: on, rank=0 host=") and "calls=[5]" in arrival
 
 
 @pytest.fixture
@@ -146,7 +136,7 @@ def test_a_selected_call_logs_its_exchanges_and_changes_no_value(monkeypatch, ca
     if profile is not None:
         monkeypatch.setenv(phase_timer.PROFILE_ENV, profile)
     engine = reducing()
-    _plan(monkeypatch, "calls=1", optimizer=engine.optimizer)
+    _record(monkeypatch, "1", optimizer=engine.optimizer)
     if cuda:
         syncs = fake_cuda(monkeypatch)
         monkeypatch.setattr(torch.cuda.Event, "synchronize", lambda self: syncs.append(1), raising=False)
@@ -163,16 +153,16 @@ def test_a_selected_call_logs_its_exchanges_and_changes_no_value(monkeypatch, ca
     assert [line["call"] for line in _messages(caplog, "phase profile: ")] == ([] if profile is None else [0, 1, 2])
 
 
-def test_a_failed_call_ends_the_plan_without_touching_the_device(monkeypatch, caplog):
-    _plan(monkeypatch, "calls=0-1 kernels=2")
+def test_a_failed_call_ends_the_recording_without_touching_the_device(monkeypatch, caplog):
+    _record(monkeypatch, "0-1")
     engine = _Engine()
     engine.fail = RuntimeError("out of memory")
     monkeypatch.setattr(ea.Arrivals, "log", lambda *_: pytest.fail("waits for the device"))
     with pytest.raises(RuntimeError) as raised:
         _call(engine)
-    assert raised.value is engine.fail and ea._RECORDER is None and ea._STATE.plan is None
+    assert raised.value is engine.fail and ea._RECORDER is None and not ea._STATE.calls
     _call(_Engine())
-    assert _messages(caplog, ea.PREFIX) == _messages(caplog, kt.PREFIX) == []
+    assert _messages(caplog, ea.PREFIX) == []
     assert f"{ea.PREFIX}ended: a model call raised" in [r.getMessage() for r in caplog.records]
 
 
@@ -181,7 +171,7 @@ def test_every_rank_numbers_the_calls_alike(monkeypatch, profile):
     """Merged forwards are one call on a rank that times it and on one that does not, forward-only calls count."""
     if profile is not None:
         monkeypatch.setenv(phase_timer.PROFILE_ENV, profile)
-    _plan(monkeypatch, "calls=7")
+    _record(monkeypatch, "7")
     seen = []
     for merged in (0, 3, 0, 2):
         if merged:
@@ -218,7 +208,7 @@ def _worker(rank: int, path: str) -> None:
     lines: list[str] = []
     ea.logger.setLevel(logging.INFO)
     ea.logger.addHandler(types.SimpleNamespace(level=0, handle=lambda record: lines.append(record.getMessage())))
-    ea.install(ea.Plan(frozenset({1}), frozenset(), frozenset({0})), rank)
+    ea.install(frozenset({1}), rank)
     results = []
     for _ in range(2):
         phase_timer.begin_call()
@@ -314,7 +304,7 @@ def test_the_modules_own_errors_end_the_record_and_not_the_call(monkeypatch, cap
     def broken(*_):
         raise RuntimeError("no event")
 
-    _plan(monkeypatch, "calls=0")
+    _record(monkeypatch, "0")
     monkeypatch.setattr(ea.Arrivals, "_stamp", broken)
     phase_timer.begin_call()
     value = torch.ones(2)
@@ -328,128 +318,7 @@ def test_the_modules_own_errors_end_the_record_and_not_the_call(monkeypatch, cap
     assert f"{ea.PREFIX}dropped for call 0 after its own RuntimeError" in [r.getMessage() for r in caplog.records]
 
 
-def _event(name, start, end, stream=None, correlation=0, annotation=False):
-    """A profiler event in microseconds: on the device with a stream, else on the host."""
-    kind = torch.profiler.DeviceType.CPU if stream is None else torch.profiler.DeviceType.CUDA
-    values = dict(device_type=kind, name=name, start_ns=start * 1000, duration_ns=(end - start) * 1000)
-    values.update(device_resource_id=stream or 0, correlation_id=correlation, is_user_annotation=annotation)
-    return types.SimpleNamespace(**{key: lambda value=value: value for key, value in values.items()})
-
-
-EVENTS = [
-    _event("cudaLaunchKernel", 0, 1, correlation=1),
-    _event("mm", 100, 200, 7, 1),
-    _event("cudaLaunchKernel", 230, 231, correlation=2),
-    _event("mm", 250, 300, 7, 2),  # idle 50: 30 until its launch, 20 held
-    _event("cudaLaunchKernel", 240, 241, correlation=3),
-    _event("softmax", 500, 900, 7, 3),  # idle 200, launched before it: held, 150 of them behind stream 20
-    _event("ncclKernel", 280, 450, 20, 4),
-    _event("orphan", 950, 1000, 7, 5),  # idle 50, no launch
-    _event("aten::mm", 0, 900, correlation=6),
-    _event("Stream Wait Event", 300, 500, 7, 8),
-    _event("fwd", 0, 1000, 7, 0, annotation=True),
-]
-
-
-def test_a_traces_idle_time_is_split_by_what_the_next_kernel_waited_for():
-    work, truncated = kt.read(EVENTS)
-    assert [item.name for item in work] == ["mm", "mm", "ncclKernel", "softmax", "orphan"] and truncated == 0
-    summary, kernels, gaps, timeline = kt.report(work, truncated)
-    assert summary["span_us"] == 1000 and summary["main"] == 7 and summary["main_busy_us"] == 600
-    assert (summary["host_us"], summary["held_us"], summary["unknown_us"]) == (30, 320, 50)
-    assert summary["held_other_busy_us"] == 150 and summary["tail_us"] == 0
-    assert summary["main_busy_us"] + 30 + 320 + 50 + summary["tail_us"] == summary["span_us"]
-    assert summary["streams"] == [[7, 4, 600, "softmax"], [20, 1, 170, "ncclKernel"]]
-    assert kernels["top"] == [["softmax", 1, 400], ["mm", 2, 150], ["orphan", 1, 50]]
-    assert gaps["top"] == [["softmax", 1, 0, 200], ["mm", 2, 30, 120]]
-    busy, host = ([line[key] for line in [timeline]][0] for key in ("busy", "host"))
-    assert len(busy) == len(host) == kt.BINS
-    assert busy[: kt.BINS // 10] == "0" * (kt.BINS // 10) and busy[kt.BINS // 10 : kt.BINS // 5] == "9" * (
-        kt.BINS // 10
-    )
-    assert host.count("9") == 30 * kt.BINS // 1000 and host.strip("0") == "9" * host.count("9")
-
-
-def test_a_traces_lines_are_bounded_and_an_empty_one_says_so():
-    long = [kt.Work(i * 10, i * 10 + 5, i % 60, f"kernel<{i}>" + "x" * 200, i * 10 - 1) for i in range(500)]
-    lines = [kt._bounded(dict(call=1, rank=2, **line)) for line in kt.report(long, 3)]
-    assert len(lines) == 4 and all(len(kt.PREFIX) + len(line) <= kt.MAX_LINE for line in lines)
-    assert json.loads(lines[0])["truncated"] == 3
-    assert kt.report([], 0) == [dict(part="summary", kernels=0, truncated=0)]
-
-
-def test_a_listed_rank_traces_the_listed_call(monkeypatch, caplog):
-    made = []
-
-    class Profile:
-        def __init__(self, activities):
-            assert activities == [torch.profiler.ProfilerActivity.CUDA]
-            self.calls, self.profiler = [], types.SimpleNamespace(
-                kineto_results=types.SimpleNamespace(events=lambda: EVENTS)
-            )
-            made.append(self)
-
-        def start(self):
-            self.calls.append("start")
-
-        def stop(self):
-            self.calls.append("stop")
-
-    monkeypatch.setattr(torch.profiler, "profile", Profile)
-    for rank in (0, 3):
-        _plan(monkeypatch, "kernels=1 ranks=3", rank)
-        for _ in range(3):
-            phase_timer.begin_call()
-            phase_timer.end_call()
-    assert [profile.calls for profile in made] == [["start", "stop"]]
-    lines = _messages(caplog, kt.PREFIX)
-    assert [(line["call"], line["rank"], line["part"]) for line in lines] == [
-        (1, 3, part) for part in ("summary", "kernels", "gaps", "timeline")
-    ]
-
-
-@pytest.fixture
-def host_profiler(monkeypatch):
-    """The profiler recording the host: a CPU build of torch refuses to record the device alone."""
-    profile = torch.profiler.profile
-    host = [torch.profiler.ProfilerActivity.CPU]
-    monkeypatch.setattr(torch.profiler, "profile", lambda activities: profile(activities=host))
-    return profile
-
-
-@pytest.mark.parametrize("step", ["start", "stop"])
-def test_a_failing_profiler_does_not_end_the_call(monkeypatch, caplog, host_profiler, step):
-    def fail(self):
-        raise RuntimeError("CUPTI")
-
-    monkeypatch.setattr(host_profiler, step, fail)
-    _plan(monkeypatch, "kernels=0")
-    _call(_Engine())
-    assert f"{kt.PREFIX}dropped for call 0 after its own RuntimeError" in [r.getMessage() for r in caplog.records]
-
-
-def test_the_real_profiler_runs_over_a_call(monkeypatch, caplog, host_profiler):
-    """On a CPU host it records no device work; its results still have the interface that ``read`` uses."""
-    _plan(monkeypatch, "kernels=0")
-    plain = _call(_Engine())
-    traced = _call(_Engine())
-    assert all(torch.equal(plain[name], traced[name]) for name in plain)
-    assert [line["kernels"] for line in _messages(caplog, kt.PREFIX)] == [0]
-    from torch._C._autograd import _KinetoEvent
-
-    used = (
-        "device_type",
-        "is_user_annotation",
-        "name",
-        "correlation_id",
-        "start_ns",
-        "duration_ns",
-        "device_resource_id",
-    )
-    assert all(callable(getattr(_KinetoEvent, name)) for name in used)
-
-
-@pytest.mark.parametrize("text", ["calls=2", None])
+@pytest.mark.parametrize("text", ["2", None])
 def test_the_training_engine_reads_the_switch(monkeypatch, caplog, text):
     import deepspeed
 
@@ -463,7 +332,7 @@ def test_the_training_engine_reads_the_switch(monkeypatch, caplog, text):
     kwargs = dict(optimizer=None, ep_size=1, mpu=None, model_path="", rank=5)
     built = deepspeed_engine.initialize_training_engine(model, {}, **kwargs)
     assert built == (engine, None, None)
-    assert ea._STATE.plan == (None if text is None else ea.Plan(frozenset({2}), frozenset(), frozenset({0})))
+    assert ea._STATE.calls == (set() if text is None else {2})
     assert [("rank=5" in r.getMessage()) for r in caplog.records if r.name == ea.__name__] == [True] * (
         text is not None
     )

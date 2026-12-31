@@ -306,7 +306,7 @@ def initialize_training_engine(
     from arctic_platform.common import fp32_gradient_average
     from arctic_platform.debug import exchange_arrivals
 
-    arrivals = exchange_arrivals.plan_from_env()
+    arrivals = exchange_arrivals.calls_from_env()
     fp32_average = fp32_gradient_average.enabled_from_env()
     expert_reduce_interval = deferred_expert_reduce.interval_from_env()
     expert_reduce_budget = deferred_expert_reduce.budget_from_env()

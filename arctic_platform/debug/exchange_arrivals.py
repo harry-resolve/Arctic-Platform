@@ -12,15 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""When each rank reaches each exchange of chosen model calls, and what a few GPUs run in them.
+"""When each rank reaches each exchange of chosen model calls.
 
-:data:`ARRIVALS_ENV` selects both, for example ``calls=24-27 kernels=30 ranks=0,64``. Unset, nothing is recorded or logged.
-
-- ``calls``: every rank logs, for each of these model calls, when its stream reached every exchange and how long the
-  exchange held it (``exchange arrivals:`` lines, below).
-- ``kernels``, ``ranks``: these ranks (default ``0``) run the profiler over these calls and log a summary of their GPU
-  kernels (``kernel_trace.py``). The profiler slows its rank, and so every rank that waits for it: these calls must
-  differ from ``calls`` and should come after them.
+:data:`ARRIVALS_ENV` names the calls, for example ``24-27,40``. In each of them every rank logs when its stream reached
+every exchange and how long the exchange held it (``exchange arrivals:`` lines, below). Unset, nothing is recorded or
+logged.
 
 Calls count from 0 in each worker process: every forward of ``run_pipeline``, those without a backward included.
 Forwards whose losses are summed into one backward count once. A call that raises ends all recording in its process,
@@ -69,14 +65,11 @@ import torch.distributed
 
 ARRIVALS_ENV = "ARCTIC_EXCHANGE_ARRIVALS"
 PREFIX = "exchange arrivals: "
-# Log volume: a rank logs at most MAX_CALLS x MAX_PARTS lines, a traced rank 4 more per traced call. With 256 ranks that
-# is at most 8 x 12 x 256 lines of 8,000 characters (197 MB) and 2 x 8 x 4 more (0.5 MB) in a job's life, plus one
-# short line per rank at the start.
+# Log volume: a rank logs at most MAX_CALLS x MAX_PARTS lines. With 256 ranks that is at most 8 x 12 x 256 lines of 8,000
+# characters (197 MB) in a job's life, plus one short line per rank at the start.
 MAX_CALLS = 8
 MAX_PARTS = 12
 MAX_LINE = 8000
-MAX_KERNEL_CALLS = 2
-MAX_KERNEL_RANKS = 8
 MAX_NUMBER = 10**7
 # Exchanges one call records, each two CUDA events, and kinds of them (site, group and stream).
 MAX_EVENTS = 8192
@@ -85,23 +78,13 @@ MAX_OPS = 48
 logger = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass(frozen=True)
-class Plan:
-    """The calls to record, the calls to trace, and the ranks that trace."""
-
-    calls: frozenset[int]
-    kernels: frozenset[int]
-    ranks: frozenset[int]
-
-
 @dataclasses.dataclass
 class _State:
-    plan: Plan | None = None
+    calls: frozenset[int] = frozenset()
     rank: int = 0
     call: int = -1  # the current call's number
     open: bool = False
     merge: bool = False
-    trace: object = None
 
 
 _STATE = _State()
@@ -109,64 +92,42 @@ _RECORDER: Arrivals | None = None  # of the open call, if it is selected: the on
 _NOTHING = contextlib.nullcontext()
 
 
-def _numbers(name: str, text: str, most: int) -> frozenset[int]:
+def calls_from_env() -> frozenset[int]:
+    """The calls :data:`ARRIVALS_ENV` names, none when it is unset or empty. Raises on anything else."""
+    text = os.environ.get(ARRIVALS_ENV, "").strip()
     found: set[int] = set()
-    for item in text.split(","):
+    for item in text.split(",") if text else []:
         match = re.fullmatch(r"(\d{1,8})(?:-(\d{1,8}))?", item)
         if match is None:
-            raise ValueError(f"{ARRIVALS_ENV}: {name}={text!r} is not a list of numbers and ranges like 3,8-11")
+            raise ValueError(f"{ARRIVALS_ENV}={text!r} is not a list of numbers and ranges like 3,8-11")
         first, last = int(match[1]), int(match[2] or match[1])
-        if last < first or last - first >= most or last > MAX_NUMBER:
-            raise ValueError(f"{ARRIVALS_ENV}: {name} takes 1 to {most} numbers up to {MAX_NUMBER}, got {item}")
+        if last < first or last - first >= MAX_CALLS or last > MAX_NUMBER:
+            raise ValueError(
+                f"{ARRIVALS_ENV} takes at most {MAX_CALLS} calls with numbers up to {MAX_NUMBER}, got {item}"
+            )
         found.update(range(first, last + 1))
-    if len(found) > most:
-        raise ValueError(f"{ARRIVALS_ENV}: {name} takes 1 to {most} numbers, got {len(found)}")
+    if len(found) > MAX_CALLS:
+        raise ValueError(f"{ARRIVALS_ENV} takes at most {MAX_CALLS} calls, got {len(found)}")
     return frozenset(found)
 
 
-def plan_from_env() -> Plan | None:
-    """The plan :data:`ARRIVALS_ENV` describes, ``None`` when it is unset or empty. Raises on anything else."""
-    text = os.environ.get(ARRIVALS_ENV, "").strip()
-    if not text:
-        return None
-    most = dict(calls=MAX_CALLS, kernels=MAX_KERNEL_CALLS, ranks=MAX_KERNEL_RANKS)
-    fields: dict[str, frozenset[int]] = {}
-    for item in text.split():
-        name, equals, value = item.partition("=")
-        if not equals or name not in most or name in fields:
-            raise ValueError(f"{ARRIVALS_ENV}: {item!r} is not one of calls=, kernels=, ranks=, each at most once")
-        fields[name] = _numbers(name, value, most[name])
-    if "calls" not in fields and "kernels" not in fields:
-        raise ValueError(f"{ARRIVALS_ENV}: {text!r} selects no call")
-    if "ranks" in fields and "kernels" not in fields:
-        raise ValueError(f"{ARRIVALS_ENV}: ranks= only applies to kernels=")
-    plan = Plan(
-        fields.get("calls", frozenset()), fields.get("kernels", frozenset()), fields.get("ranks", frozenset({0}))
-    )
-    if plan.calls & plan.kernels:
-        raise ValueError(f"{ARRIVALS_ENV}: the profiler would distort the arrivals of {sorted(plan.calls & plan.kernels)}")
-    return plan
-
-
-def install(plan: Plan | None, rank: int, optimizer=None) -> None:
-    """Applies ``plan`` to this process's model calls from the next one on, which is call 0. Call it after every other
-    change to ``optimizer``: with a plan, DeepSpeed's ``allreduce_bucket``, through which all its gradient reduces go,
-    is wrapped for good."""
+def install(calls: frozenset[int], rank: int, optimizer=None) -> None:
+    """Records ``calls`` of this process's model calls, counted from the next one on. Call it after every other change to
+    ``optimizer``: with calls, DeepSpeed's ``allreduce_bucket``, through which all its gradient reduces go, is wrapped
+    for good."""
     global _STATE, _RECORDER
-    _STATE, _RECORDER = _State(plan=plan, rank=rank), None
-    if plan is None:
+    _STATE, _RECORDER = _State(calls=calls, rank=rank), None
+    if not calls:
         return
-    reduces = plan.calls and hasattr(optimizer, "allreduce_bucket")
+    reduces = hasattr(optimizer, "allreduce_bucket")
     if reduces:
         _watch_reduces(optimizer)
     logger.info(
-        "exchange arrivals: on, rank=%d host=%s calls=%s kernels=%s kernel_ranks=%s gradient_reduces=%s",
+        "exchange arrivals: on, rank=%d host=%s calls=%s gradient_reduces=%s",
         rank,
         socket.gethostname()[:64],
-        sorted(plan.calls),
-        sorted(plan.kernels),
-        sorted(plan.ranks) if plan.kernels else [],
-        bool(reduces),
+        sorted(calls),
+        reduces,
     )
 
 
@@ -184,21 +145,16 @@ def _watch_reduces(optimizer) -> None:
 
 
 def begin_call() -> None:
-    """Counts a model call and starts what the plan selects for it. While calls are merged, the later ones continue
-    the first."""
+    """Counts a model call and starts its record if it is selected. While calls are merged, the later ones continue the
+    first."""
     global _RECORDER
     state = _STATE
-    if state.plan is None or (state.merge and state.open):
+    if not state.calls or (state.merge and state.open):
         return
     end_call()
     state.call, state.open = state.call + 1, True
-    if state.call in state.plan.calls:
+    if state.call in state.calls:
         _RECORDER = Arrivals()
-    elif state.call in state.plan.kernels and state.rank in state.plan.ranks:
-        from arctic_platform.debug.kernel_trace import KernelTrace
-
-        state.trace = KernelTrace()
-        state.trace.start()
 
 
 def merge_calls(merge: bool) -> None:
@@ -210,30 +166,23 @@ def merge_calls(merge: bool) -> None:
 def end_call() -> None:
     """Logs the open call, if it was selected."""
     global _RECORDER
-    state, recorder = _STATE, _RECORDER
-    trace, state.trace, state.open, _RECORDER = state.trace, None, False, None
+    recorder, _RECORDER, _STATE.open = _RECORDER, None, False
     if recorder is not None:
-        recorder.log(state.call, state.rank)
-    if trace is not None:
-        trace.stop()
-        if state.plan is not None:  # else of a call that raised
-            trace.log(state.call, state.rank)
+        recorder.log(_STATE.call, _STATE.rank)
 
 
 def abort_call() -> None:
-    """The open call raised: drops it and ends the plan. Never touches the device, which may be stuck."""
+    """The open call raised: drops it and ends all recording. Never touches the device, which may be stuck."""
     global _STATE, _RECORDER
-    if _STATE.plan is not None:
-        # A running profiler stops at the end of the next call: stopping it waits for the device.
-        _STATE, _RECORDER = _State(rank=_STATE.rank, trace=_STATE.trace), None
+    if _STATE.calls:
+        _STATE, _RECORDER = _State(), None
         with contextlib.suppress(Exception):
             logger.warning("%sended: a model call raised", PREFIX)
 
 
 def at(site: str, group=None, pair: tuple[int, int] | None = None):
     """Marks the exchange in this block. ``group``: its process group, or a function that returns it, called only while
-    recording. ``pair``: the global ranks of a point-to-point
-    transfer, sender first."""
+    recording. ``pair``: the global ranks of a point-to-point transfer, sender first."""
     recorder = _RECORDER
     return _NOTHING if recorder is None else _Exchange(recorder, site, group, pair)
 
@@ -241,7 +190,7 @@ def at(site: str, group=None, pair: tuple[int, int] | None = None):
 class _Exchange:
     """A class and not a generator: the block's own exceptions pass through no code of this module."""
 
-    __slots__ = ("recorder", "what", "row")
+    __slots__ = ("recorder", "row", "what")
 
     def __init__(self, recorder: Arrivals, *what):
         self.recorder, self.what, self.row = recorder, what, None
