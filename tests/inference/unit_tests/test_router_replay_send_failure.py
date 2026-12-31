@@ -9,6 +9,7 @@ filled, in posted order, or until the communicator is aborted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import threading
 import time
@@ -58,7 +59,7 @@ class _Comm:
         self.trace.append(("group_start",))
         self._out, self._in = [], []
 
-    def send(self, tensor, dst):
+    def send(self, tensor, dst, stream=None):
         if not self.disabled:
             self.trace.append(("send", dst, tensor.numel()))
             self._out.append((dst, _Msg(tensor.clone())))
@@ -223,7 +224,14 @@ def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
 def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_rounds(monkeypatch, switched_on, missing):
     """Ranks that derived different rounds would block each other here, as they would in NCCL."""
     empty = torch.empty
-    monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the receivers' cuda buffers
+    monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the cuda buffers
+    done = SimpleNamespace(record=lambda *a: None, synchronize=lambda: None, wait_event=lambda event: None)
+    for name in ("Stream", "Event", "current_stream"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **k: done)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(all2all, "_pinned_host_buffer", lambda nbytes: torch.zeros(nbytes, dtype=torch.uint8))
     monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 1 << 30)
     roles = ["receiver"] * 4 + ["sender"] * 3
     groups = _groups(roles, _Net(), store_timeout_s=30)
@@ -235,9 +243,8 @@ def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_round
         needed[2].insert(3, "rr1:gone")
     for rank, group in enumerate(groups):
         group.stagger_rounds = rank in switched_on
-        if rank < 4:
-            # A host receive cache behind a CUDA communicator advertises its budget: two captures per round.
-            group.device, group.staging_bytes = torch.device("cuda:0"), 32
+        # A host cache behind a CUDA communicator advertises its budget: two captures per round.
+        group.device, group.staging_bytes = torch.device("cuda:0"), 32
 
     def calls(allow_missing):
         return {

@@ -321,15 +321,19 @@ def _needs_more_memory(
     is accepted only within the ``free_bytes`` the rank advertised; a rank that
     advertised none must not need more. A receiver without ``staging_bytes``
     keeps every capture on its device, so the order does not change its need.
+    A sender without it joins a chunked capture on its device before sending,
+    which no byte count here shows, so it may always need more.
     """
     before, after = _bytes_per_round(rounds), _bytes_per_round(staggered)
     for m in manifests:
-        if m.role == "receiver" and not m.staging_bytes:
+        if not m.staging_bytes:
+            if m.role == "sender":
+                return True
             continue
         needs = []
         for loads in (before, after):
             sizes = loads.get(m.rank, [0])
-            held = _pipeline_peak(sizes, m.staging_bytes) if m.role == "sender" and m.staging_bytes else 0
+            held = _pipeline_peak(sizes, m.staging_bytes) if m.role == "sender" else 0
             needs.append((max(sizes), max(map(sum, zip(sizes, [*sizes[1:], 0]))), held))
         if any(new > old and (m.free_bytes is None or new > m.free_bytes) for old, new in zip(*needs)):
             return True

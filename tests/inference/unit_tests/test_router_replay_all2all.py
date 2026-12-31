@@ -1028,6 +1028,19 @@ def test_a_receiver_that_keeps_its_captures_on_the_device_does_not_block_stagger
     assert _plan_rounds(manifests, plan) == all2all._fill_rounds(all2all._stagger(manifests, plan), 40, receivers=False)
 
 
+def test_a_sender_that_keeps_its_captures_on_the_device_keeps_the_plan_order(caplog):
+    # It joins a chunked capture on the device before sending it, so two such captures in one round need more there.
+    caplog.set_level(logging.INFO, logger=all2all.__name__)
+    manifests = _staggered(_random_exchange(0, 3, 4, 40))
+    plan, _ = _compute_plan(manifests)
+    in_plan_order = all2all._fill_rounds(plan, 40, receivers=True)
+    assert _plan_rounds(manifests, plan) != in_plan_order
+
+    manifests[-1].staging_bytes = None
+    assert _plan_rounds(manifests, plan) == in_plan_order
+    assert "plan order kept" in caplog.text
+
+
 @pytest.mark.parametrize("seed", range(20))
 def test_the_planned_pipeline_peak_is_what_a_staged_send_holds(host_staging, seed):
     # One capture per round: each is at least half the budget. Every third exchange has captures over the budget.
