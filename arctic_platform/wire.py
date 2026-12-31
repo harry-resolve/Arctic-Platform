@@ -253,17 +253,15 @@ def _bytes_to_tensor(data: bytes) -> torch.Tensor:
     return torch.frombuffer(bytearray(data), dtype=torch.uint8).clone()
 
 
-def _chunk_payload(chunk: bytes) -> memoryview:
-    """The bytes of a chunk frame's payload tensor, in place."""
-    header_end = 8 + int.from_bytes(chunk[:8], "little")
-    entry = json.loads(chunk[8:header_end]).get(_CHUNK_PAYLOAD_KEY)
-    if entry is None or entry["dtype"] != "U8" or len(entry["shape"]) != 1:
-        raise WireError("byte chunk payload must be a 1-D uint8 tensor")
-    start, end = entry["data_offsets"]
-    payload = memoryview(chunk)[header_end + start : header_end + end]
-    if start < 0 or len(payload) != entry["shape"][0]:
-        raise WireError("byte chunk payload does not match its header")
-    return payload
+def _payload_bytes(tensor: Any) -> memoryview:
+    """The bytes of a chunk's payload tensor, in place."""
+    if not torch.is_tensor(tensor):
+        raise WireError("byte chunk payload must be a tensor")
+    if tensor.dtype != torch.uint8:
+        raise WireError(f"byte chunk payload tensor must be uint8, got {tensor.dtype}")
+    if tensor.ndim != 1:
+        raise WireError(f"byte chunk payload tensor must be 1-D, got shape {tuple(tensor.shape)}")
+    return memoryview(tensor.numpy())
 
 
 def _make_byte_chunk_frame(
@@ -436,7 +434,7 @@ def decode_byte_chunks(chunks: list[bytes], *, kind: str | None = None) -> bytes
         if idx in seen:
             raise WireError("duplicate byte chunk_idx")
         seen.add(idx)
-        ordered.append((idx, _chunk_payload(bytes(chunk))))
+        ordered.append((idx, _payload_bytes(loads(chunk).get(_CHUNK_PAYLOAD_KEY))))
 
     if seen != set(range(total)):
         missing = sorted(set(range(total)) - seen)

@@ -72,11 +72,15 @@ def test_a_changed_or_malformed_byte_chunk_is_refused():
     chunks = wire.encode_byte_chunks(wire.dumps({"x": torch.arange(5000)}), kind="request", max_bytes=8192 + 1000)
     metadata = {"request_chunk": {k: v for k, v in wire.read_byte_chunk_metadata(chunks[1]).items() if k != "kind"}}
     flipped = chunks[1][:-1] + bytes([chunks[1][-1] ^ 1])
+    small = wire.dumps({"payload": torch.zeros(3, dtype=torch.uint8)}, metadata=metadata)
     refused = {
         "sha256 mismatch": flipped,
-        "frame size mismatch": wire.dumps({"payload": torch.zeros(3, dtype=torch.uint8)}, metadata=metadata),
-        "1-D uint8": wire.dumps({"payload": torch.zeros(3, dtype=torch.int32)}, metadata=metadata),
-        "does not match its header": chunks[1][:-1],
+        "frame size mismatch": small,
+        "must be uint8": wire.dumps({"payload": torch.zeros(3, dtype=torch.int32)}, metadata=metadata),
+        "must be 1-D": wire.dumps({"payload": torch.zeros(3, 1, dtype=torch.uint8)}, metadata=metadata),
+        "must be a tensor": wire.dumps({"payload": 3}, metadata=metadata),
+        "not a valid DSSST1": chunks[1] + b"x",
+        "unsupported DSSST1 wire version": chunks[1].replace(b"DSSST1", b"DSSST9", 1),
     }
     for message, chunk in refused.items():
         with pytest.raises(wire.WireError, match=message):
