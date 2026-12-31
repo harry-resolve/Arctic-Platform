@@ -316,8 +316,10 @@ def initialize_training_engine(
     from arctic_platform.common import deferred_expert_reduce
     from arctic_platform.common import expert_reduce_to_owner
     from arctic_platform.common import fp32_gradient_average
+    from arctic_platform.common import request_gradient_accumulator
 
     fp32_average = fp32_gradient_average.enabled_from_env()
+    accumulate = request_gradient_accumulator.enabled_from_env()
     expert_reduce_interval = deferred_expert_reduce.interval_from_env()
     expert_reduce_budget = deferred_expert_reduce.budget_from_env()
     reduce_to_owner = expert_reduce_to_owner.enabled_from_env()
@@ -336,6 +338,9 @@ def initialize_training_engine(
         engine.save_checkpoint = engine.load_checkpoint = _refuse_stage_checkpoint
     if fp32_average:
         fp32_gradient_average.install(engine.optimizer)
+    # Refuses with the three expert-reduce switches below: it replaces them.
+    accumulator = request_gradient_accumulator.install(engine.optimizer) if accumulate else None
+    request_gradient_accumulator.log_arrival(engine.optimizer, accumulator)
     if expert_reduce_interval is not None or expert_reduce_budget is not None:
         deferred_expert_reduce.install(engine.optimizer, expert_reduce_interval, budget=expert_reduce_budget)
     # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
