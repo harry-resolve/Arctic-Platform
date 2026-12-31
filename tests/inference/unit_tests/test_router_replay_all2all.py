@@ -939,6 +939,14 @@ def test_a_sender_that_keeps_generating_does_not_advertise_the_stagger_switch(mo
     assert group.pg.manifest.stagger_rounds is not generating
 
 
+def test_a_receivers_manifest_keeps_the_ranges_as_they_were_asked():
+    bounds = torch.tensor([0, 3])
+    manifest = _group("receiver", 0, [])._build_recv_manifest(["rr1:a"], token_ranges={"rr1:a": tuple(bounds)})
+    bounds[1] = 2
+
+    assert manifest.token_ranges == {"rr1:a": (0, 3)}
+
+
 def test_a_staged_send_puts_the_same_bytes_on_the_wire_to_each_receiver_when_staggered(monkeypatch, host_staging):
     captures = {f"rr1:{i}": (torch.arange(16) + 16 * i).to(torch.uint8).reshape(4, 2, 2) for i in range(12)}
     needed = {rank: sorted(captures)[rank::4] for rank in range(4)}

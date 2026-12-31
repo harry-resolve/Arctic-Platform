@@ -811,7 +811,9 @@ class RouterReplayGroup:
             staging_bytes=self._round_budget() if stages else None,
             supports_staged_rounds=True,
             supports_receiver_staging=True,
-            token_ranges=None if token_ranges is None else dict(token_ranges),
+            token_ranges=None if token_ranges is None else {
+                sid: (int(start), int(end)) for sid, (start, end) in token_ranges.items()
+            },
             supports_token_ranges=True,
             stagger_rounds=self.stagger_rounds,
             free_bytes=_device_free_bytes(self.device) if stages and self.stagger_rounds else None,
@@ -1141,7 +1143,7 @@ class RouterReplayGroup:
             if op.recv_rank != self.rank:
                 continue
             whole = op.shape[0]
-            start, end = (0, whole) if op.token_range is None else _clipped(asked[op.sample_id], whole)
+            start, end = (0, whole) if op.token_range is None else _clipped(asked.get(op.sample_id, (0, whole)), whole)
             want = end - start
             entry = cache_rx.peek(op.sample_id)
             held = 0 if entry is None else entry["shape"][0]
