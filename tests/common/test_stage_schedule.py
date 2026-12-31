@@ -324,16 +324,14 @@ def _plain_case(rank, num_stages, sp_size) -> dict:
     return result
 
 
-def _deepspeed_case(rank, once_per_request: bool) -> dict:
-    """Two pipelines of two stages under a real ZeRO-2 engine with FP32 gradient accumulation, for three requests; the
-    data-parallel group is the stage. The model without stages reduces over the same pairs of ranks. With
-    ``once_per_request`` gradients are summed on their rank and drained after each request, across two hosts."""
+def _deepspeed_builder(rank, layout, once_per_request: bool):
+    """``build(layers) -> (engine, drain)``: a real ZeRO-2 engine with FP32 gradient accumulation, whose data-parallel
+    group is the stage. With ``once_per_request`` gradients are summed on their rank, on two hosts, until ``drain``;
+    else ``drain`` is None."""
     import deepspeed
-    from deepspeed.utils import safe_get_full_grad
 
     from arctic_platform.common import request_gradient_accumulator as accumulator
 
-    layout = _layout(rank, 2, 1)
     pairs = [dist.new_group([stage, stage + 2]) for stage in range(2)]
     solo = [dist.new_group([r]) for r in range(_WORLD)]
     mpu = SimpleNamespace(
@@ -354,19 +352,33 @@ def _deepspeed_case(rank, once_per_request: bool) -> dict:
         "zero_optimization": {"stage": 2, "overlap_comm": False},
         "zero_allow_untested_optimizer": True,
     }
-    result = {"layout": layout}
-    for name, layers in (("whole", range(_LAYERS)), ("staged", _stage_layers(layout))):
-        outputs: list = []
+
+    def build(layers):
         model = _Model(layers)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1 / _WEIGHT)
         engine, *_ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
-        drain = None
-        if once_per_request:
-            with (
-                mock.patch.dict(os.environ, {accumulator.ENV: "host"}),
-                mock.patch.object(accumulator, "_host_name", lambda: f"host{layout.pipeline}"),
-            ):
-                drain = accumulator.install(engine.optimizer, auto_drain=False).drain
+        if not once_per_request:
+            return engine, None
+        with (
+            mock.patch.dict(os.environ, {accumulator.ENV: "host"}),
+            mock.patch.object(accumulator, "_host_name", lambda: f"host{layout.pipeline}"),
+        ):
+            return engine, accumulator.install(engine.optimizer, auto_drain=False).drain
+
+    return build
+
+
+def _deepspeed_case(rank, once_per_request: bool) -> dict:
+    """Two pipelines of two stages for three requests. The model without stages reduces over the same pairs of
+    ranks."""
+    from deepspeed.utils import safe_get_full_grad
+
+    layout = _layout(rank, 2, 1)
+    build = _deepspeed_builder(rank, layout, once_per_request)
+    result = {"layout": layout}
+    for name, layers in (("whole", range(_LAYERS)), ("staged", _stage_layers(layout))):
+        outputs: list = []
+        engine, drain = build(layers)
         seen, native = [], engine.backward
 
         def backward(loss, engine=engine, seen=seen, native=native, **kwargs):
@@ -390,6 +402,37 @@ def _deepspeed_case(rank, once_per_request: bool) -> dict:
                 engine.step()
             weights[request] = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
         result[name] = dict(outputs=outputs, gradients=gradients, weights=weights, seen=seen)
+    return result
+
+
+def _late_failure_case(rank, once_per_request: bool) -> dict:
+    """Rank 0's last ``completed`` raises: every transfer of the request is done, and no other rank has a step left. A
+    caller drains when the schedule returns, so it must not return anywhere."""
+    layout = _layout(rank, 2, 1)
+    engine, _drain = _deepspeed_builder(rank, layout, once_per_request)(_stage_layers(layout))
+    calls = _calls(layout.pipeline, [])
+
+    def fail():
+        raise ValueError("injected failure")
+
+    if rank == 0:
+        calls[-1].completed = fail
+    message, seconds = _refusal(engine, calls, layout)
+    # Not entered here when the schedule returned by mistake: it would wait for rank 0 until the timeout.
+    return dict(message=message, seconds=seconds, latched=stage_schedule._failure is not None)
+
+
+def _absent_case(rank) -> tuple[str, float]:
+    """Rank 1 completes its calls but never says so, like a rank that hangs. The others give up."""
+    layout = _layout(rank, 2, 1)
+    store = dist.distributed_c10d._get_default_store()
+    before = store.timeout
+    wait = stage_schedule._Runner._wait_for_all
+    silent = (lambda _runner: time.sleep(4)) if rank == 1 else wait
+    store.set_timeout(timedelta(seconds=2))
+    with mock.patch.object(stage_schedule._Runner, "_wait_for_all", silent):
+        result = _refusal(_Engine(_Model(_stage_layers(layout))), _calls(0, []), layout)
+    store.set_timeout(before)
     return result
 
 
@@ -511,10 +554,14 @@ def _rank_main(rank, port, root):
         for name, once_per_request in _ZERO_CASES.items():
             results[name] = _deepspeed_case(rank, once_per_request)
             _reset()
+            results["late failure", name] = _late_failure_case(rank, once_per_request)
+            _reset()
     results["phases"] = _phase_case(rank, slow=False)
     results["slow"] = _phase_case(rank, slow=True)
     _reset()
     results["disagreement"] = _disagreement_cases(rank)
+    _reset()
+    results["absent"] = _absent_case(rank)
     _reset()
     results["failure"] = _failure_case(rank)
     torch.save(results, f"{root}/rank{rank}.pt")
@@ -665,9 +712,27 @@ def test_a_failure_reaches_every_rank(ranks):
         message, seconds = result["failure"]["first"]
         assert "failed in forward of call 3, stage 2, rank 2: ValueError: injected failure" in message
         assert (f"stage {rank}, rank {rank}, because another rank failed" in message) == (rank != 2)
-        assert seconds < 30
+        assert seconds < 30 and message.startswith("StageRequestError: ")
         again = result["failure"]["again"][0]  # also on the rank that did not hear of the failure
         assert "StageAgreementError: 3 rank(s) cannot run" in again and "an earlier schedule failed" in again
+
+
+@pytest.mark.skipif(not is_deepspeed_available(), reason="test requires deepspeed")
+@pytest.mark.parametrize("case", _ZERO_CASES)
+def test_no_rank_returns_when_the_last_call_fails_elsewhere(ranks, case):
+    """Else it would enter the exchange of the accumulated gradients and wait there for the failed rank."""
+    for result in ranks:
+        failure = result["late failure", case]
+        assert failure["message"].startswith("StageRequestError: ")
+        assert "failed in backward of call 6, stage 0, rank 0: ValueError: injected failure" in failure["message"]
+        assert failure["seconds"] < 30 and failure["latched"]
+
+
+def test_the_last_wait_ends_when_a_rank_never_reports(ranks):
+    for rank, result in enumerate(ranks):
+        message, seconds = result["absent"]
+        assert ("1 of 4 ranks have neither completed their calls nor failed" in message) == (rank != 1)
+        assert message.startswith("StageRequestError: ") == (rank != 1) and seconds < 30
 
 
 _DISAGREEMENTS = {
