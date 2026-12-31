@@ -225,7 +225,7 @@ class _Stager:
             if self.cuda
             else []
         )
-        self.copy_stream = torch.cuda.Stream(device=device) if self.cuda else None
+        self.copy_stream: Any = torch.cuda.Stream(device=device) if self.cuda else None
         self.free: queue.Queue = queue.Queue()
         for index in range(_STAGING_SLOTS):
             self.free.put(index)
@@ -600,9 +600,9 @@ class RequestGradientAccumulator:
                 low, high = max(offset, begin), min(offset + numel, begin + length)
                 if owned or low >= high:
                     continue
-                exchanged[low - begin : high - begin].copy_(
-                    self._device_copy(chunk.sums[index][low - offset : high - offset])
-                )
+                total = chunk.sums[index]
+                assert total is not None  # every call staged this slice: its sum exists
+                exchanged[low - begin : high - begin].copy_(self._device_copy(total[low - offset : high - offset]))
             dist.all_reduce(exchanged, group=group.process_group)
             self._add_owned(chunk, offsets, begin, exchanged)
 
@@ -625,6 +625,7 @@ class RequestGradientAccumulator:
         for (numel, owned), offset, output in zip(chunk.layout, offsets, chunk.outputs, strict=True):
             low, high = max(offset, begin), min(offset + numel, begin + totals.numel())
             if owned and low < high:
+                assert output is not None  # DeepSpeed hands an owned slice its partition view
                 output.view(-1)[low - offset : high - offset].add_(totals[low - begin : high - begin])
 
     def step(self, closure=None):
