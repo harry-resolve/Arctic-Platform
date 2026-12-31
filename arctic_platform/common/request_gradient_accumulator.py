@@ -755,6 +755,10 @@ class RequestGradientAccumulator:
         except RuntimeError:
             pass  # the restore drops what the failed add left
         loaded = self._load_state_dict(*args, **kwargs)
+        for params in self.optimizer.bit16_groups:  # FP32 expert gradients a failed backward left behind
+            for param in params:
+                if hasattr(param, FP32_GRAD_ATTR):
+                    delattr(param, FP32_GRAD_ATTR)
         self.adder._error = None  # cleared only once the restore has succeeded
         self.failed = None
         self.calls = 0
