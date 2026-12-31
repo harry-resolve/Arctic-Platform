@@ -3487,6 +3487,8 @@ def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_f
         raise ValueError("prefill_chunk must be non-negative")
     if backward not in ("stock", "vllm", "vllm_op"):
         raise ValueError(f"backward must be 'stock', 'vllm' or 'vllm_op', got {backward!r}")
+    if any(getattr(module, "virtual_hosts", 1) != 1 for module in model.modules()):
+        raise NotImplementedError("the vLLM-aligned forward sends tokens to experts itself: no virtual hosts")
     if sp_group is not None and torch.distributed.get_world_size(sp_group) > 1:
         model._vllm_aligned_sp_group = sp_group
     import types
