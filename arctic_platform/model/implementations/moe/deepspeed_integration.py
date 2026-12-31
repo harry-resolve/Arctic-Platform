@@ -32,6 +32,9 @@ from .layers.moe import LatentMoE
 from .layers.moe import MoE
 from .logging_utils import get_logger
 from .parallel_dims import ParallelDims
+from .stage_export import export_master_rank
+from .stage_export import iter_staged_export
+from .stage_export import stage_layout
 from .vlm import get_language_model
 
 
@@ -267,7 +270,7 @@ def build_iter_full_hf_weights(model: nn.Module):
                 outputs = None
             chunk = local[start : start + count].to(device).contiguous()
             with seconds.timed("collective"):
-                dist.gather(chunk, outputs, dst=0, group=ep_group)
+                dist.gather(chunk, outputs, dst=export_master_rank(), group=ep_group)
                 # The master's copy below waits for the gather anyway; waiting here keeps the two times apart.
                 wait_for_export_collective(chunk)
             if full is not None and buffer is not None:
@@ -310,7 +313,7 @@ def build_iter_full_hf_weights(model: nn.Module):
 
     def iterator(*, include_skipped: bool = False):
         # Ordinary exports keep requiring a process group; only a checkpoint export may run without one.
-        is_master = (include_skipped and not dist.is_initialized()) or dist.get_rank() == 0
+        is_master = (include_skipped and not dist.is_initialized()) or dist.get_rank() == export_master_rank()
         by_layer, skipped = selected_layers(include_skipped)
         seconds = _ExportSeconds()
         started = time.perf_counter()
@@ -321,7 +324,7 @@ def build_iter_full_hf_weights(model: nn.Module):
                 if hasattr(tensor, "group_name") and getattr(tensor, "allreduce", True) is False:
                     ep_group = ds_groups._get_expert_parallel_group(tensor.group_name)
                     # Only the master's EP replica participates; gather its shards into bounded CPU output.
-                    if 0 not in dist.get_process_group_ranks(ep_group):
+                    if export_master_rank() not in dist.get_process_group_ranks(ep_group):
                         continue
                     if skipped(tensor):
                         local = tensor.data.contiguous()
@@ -354,6 +357,10 @@ def build_iter_full_hf_weights(model: nn.Module):
             convert_layer_to_hf(layer_state, index)
             yield from layer_state.items()
 
+        layout = stage_layout()
+        if layout is not None:
+            yield from iter_staged_export(model, layout, by_layer, export_layer)
+            return
         ordered_layers = ([-1] if -1 in by_layer else []) + sorted(index for index in by_layer if index >= 0)
         for index in ordered_layers:
             # Parameters the model holds elsewhere (moe/dense_shard.py's node shards) are whole only for this layer;
