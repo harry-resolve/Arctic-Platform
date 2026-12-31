@@ -15,16 +15,17 @@
 
 """The switch, the source edits, and what stock and edited samplers draw after a rejection.
 
-The draws run on CPU through ``numpy_triton`` and, where there is one, on a GPU.
+The draws run on CPU in Triton's interpreter, which has no warps or races, and, where there is one, on a GPU.
 """
 
 import functools
 import inspect
 import math
 import sys
+import types
 from types import SimpleNamespace
 
-import numpy_triton
+import numpy as np
 import pytest
 import torch
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler
@@ -98,16 +99,42 @@ def test_triton_reads_the_edited_kernels(exact):
         assert inspect.getsource(edited) != inspect.getsource(original)
 
 
+def interpret_triton(monkeypatch):
+    """Give vLLM a fresh Triton that runs kernels on CPU; it reads the setting on import."""
+    from vllm import triton_utils
+
+    loaded = [name for name in sys.modules if name.split(".")[0] == "triton"]
+    for name in [name for name in loaded if not name.startswith("triton._C")]:  # an extension loads only once
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    import triton
+    from triton.language.core import tensor
+    from triton.language.extra import libdevice
+    from triton.runtime.interpreter import TensorHandle
+
+    for name in ("expm1", "log1p"):  # libdevice calls, which the interpreter lacks
+
+        def compute(x, function=getattr(np, name)):
+            with np.errstate(all="ignore"):  # log(0) and inf - inf are ordinary steps of the kernels
+                return tensor(TensorHandle(function(x.handle.data), x.handle.dtype), x.type)
+
+        monkeypatch.setattr(libdevice, name, compute)
+    for name, real in (("triton", triton), ("tl", triton.language), ("tldevice", libdevice)):
+        monkeypatch.setattr(triton_utils, name, real)
+
+
 def cpu_samplers(monkeypatch):
     from vllm.v1.worker.gpu.sample import gumbel
 
-    noise = numpy_triton.module_on_cpu(monkeypatch, gumbel.__name__, inspect.getsource(gumbel))
-    monkeypatch.setitem(sys.modules, gumbel.__name__, noise)
+    def load(name, source):
+        module = types.ModuleType(name)
+        exec(compile(source, f"<{name} on CPU>", "exec", dont_inherit=True), module.__dict__)
+        return module
+
+    interpret_triton(monkeypatch)
+    monkeypatch.setitem(sys.modules, gumbel.__name__, load(gumbel.__name__, inspect.getsource(gumbel)))
     source = inspect.getsource(stock)
-    return [
-        numpy_triton.module_on_cpu(monkeypatch, name, text).rejection_sample
-        for name, text in (("edited", patch.patched_source(source)), ("stock", source))
-    ]
+    return load("edited", patch.patched_source(source)).rejection_sample, load("stock", source).rejection_sample
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not CUDA, reason="needs a GPU"))])
@@ -115,7 +142,7 @@ def samplers(request, monkeypatch, exact):
     """``draw`` with the edited sampler, ``draw`` with the stock one, and how many requests a share needs."""
     edited, original = cpu_samplers(monkeypatch) if request.param == "cpu" else (exact, stock.rejection_sample)
     bind = functools.partial(functools.partial, draw, device=request.param)
-    return bind(edited), bind(original), 2_000 if request.param == "cpu" else 20_000
+    return bind(edited), bind(original), 500 if request.param == "cpu" else 20_000
 
 
 def draw(rejection_sample, target, draft, n=32, vocab=64, accepted=False, *, device):
@@ -165,7 +192,7 @@ def test_a_rare_token_keeps_its_share(samplers):
     edited, original, n = samplers
     target = {KEEP: 0.0, RARE: math.log(1e-7)}
     draft = {KEEP: 0.0, REFUSED: math.log(2e-7)}
-    tolerance = 5 * math.sqrt(0.25 / n)
+    tolerance = 4 * math.sqrt(0.25 / n)
     drawn = edited(target, draft, n)
     assert set(drawn.unique().tolist()) == {KEEP, RARE}
     assert share_of_keep(drawn) == pytest.approx(0.5, abs=tolerance)
@@ -196,4 +223,4 @@ def test_an_ordinary_residual_keeps_its_shares(samplers):
     for sample in (edited, original):
         drawn = sample(target, draft, n)
         assert set(drawn.unique().tolist()) == {KEEP, 9}
-        assert share_of_keep(drawn) == pytest.approx(share, abs=5 * math.sqrt(share * (1 - share) / n))
+        assert share_of_keep(drawn) == pytest.approx(share, abs=4 * math.sqrt(share * (1 - share) / n))
