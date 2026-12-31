@@ -17,6 +17,7 @@
 import datetime
 import json
 import logging
+import threading
 import time
 import types
 
@@ -29,6 +30,7 @@ from torch.utils.checkpoint import checkpoint
 from arctic_platform.debug import exchange_arrivals as ea
 from arctic_platform.debug import phase_timer
 from tests.model import test_phase_timer as timers
+from tests.model.test_glm53_fp32_math import _import_ep_backend
 from tests.model.test_phase_timer import _call
 from tests.model.test_phase_timer import _cpu_kernels  # noqa: F401  autouse: CPU stand-ins, timers restarted
 from tests.model.test_phase_timer import _Engine
@@ -189,9 +191,32 @@ def test_every_rank_numbers_the_calls_alike(monkeypatch, caplog, profile):
 def test_a_call_given_up_before_its_backward_logs_nothing(monkeypatch, caplog):
     _record(monkeypatch, "0-1")
     phase_timer.begin_call()
+    phase_timer.merge_calls(True)  # the next begins, merged
     phase_timer.begin_call()
+    phase_timer.merge_calls(False)
     phase_timer.end_call()
     assert [line["call"] for line in _messages(caplog, ea.PREFIX)] == [1]
+    _record(monkeypatch, "0-1")
+    phase_timer.begin_call()
+    phase_timer.begin_call()
+    phase_timer.end_call()
+    assert [line["call"] for line in _messages(caplog, ea.PREFIX)] == [1, 1]
+
+
+def test_an_expert_handle_dropped_while_an_exchange_starts_does_not_block(monkeypatch):
+    ep = _import_ep_backend("ucclep")
+    waited = []
+    monkeypatch.setitem(
+        ep._pending_dispatch_events, 7, types.SimpleNamespace(current_stream_wait=lambda: waited.append(1))
+    )
+    monkeypatch.setitem(ep._handle_cache, 7, object())
+    _record(monkeypatch, "0")
+    phase_timer.begin_call()
+    with ea._RECORDER.lock:  # as a garbage collection inside Arrivals.start would find it
+        thread = threading.Thread(target=ep._release_dispatch_handle, args=(7,), daemon=True)
+        thread.start()
+        thread.join(5)
+        assert waited == [1] and not thread.is_alive()
 
 
 def test_the_real_exchanges_are_marked_and_unchanged(monkeypatch, caplog):

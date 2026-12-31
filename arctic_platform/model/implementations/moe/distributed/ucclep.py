@@ -243,7 +243,10 @@ def _sync_dispatch(handle_id: torch.Tensor | int) -> None:
 
 
 def _release_dispatch_handle(handle_key: int) -> None:
-    _sync_dispatch(handle_key)
+    # Not _sync_dispatch: a finalizer can run at any allocation, also while exchange_arrivals holds its lock.
+    pending_event = _pending_dispatch_events.pop(handle_key, None)
+    if pending_event is not None:
+        pending_event.current_stream_wait()
     _handle_cache.pop(handle_key, None)
 
 

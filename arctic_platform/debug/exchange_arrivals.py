@@ -26,12 +26,14 @@ because the ranks may no longer count alike.
 parallelism, the expert token-count agreement (``moe_chunk_count``), the UCCL expert exchange, the KDA state chain,
 ZeRO's gradient reduces and the deferred expert exchange. Not recorded, so ranks can wait there unseen: the reductions
 of the losses and metrics, the NCCL and DeepEP expert exchanges, expert replica fetches, the UCCL backward barrier, the
-wait for a KDA send to finish, and everything outside a call, such as the optimizer step.
+waits for a KDA send to finish and for an expert handle that is dropped unused, and everything outside a call, such as the optimizer step.
 
 **What the start of an exchange means.** The moment the calling stream reached the marked block:
 
-- ``sp_*``, ``moe_chunk_count``, ``kda_conv_grad``, ``kda_edges``, ``expert_*``: this rank was ready for the exchange,
-  and the block ends when the stream may go on. Here the last rank to start is the one the others wait for.
+- ``sp_*``, ``moe_chunk_count``, ``kda_conv_grad``, ``expert_check``, ``expert_reduce``: this rank was ready for the
+  exchange, and the block ends when the stream may go on. Every rank needs every other here, so the last one to start is
+  the one the others wait for.
+- ``kda_edges``, ``expert_reduce_to_owner``: the same, but only neighbours, or the owner, need the others.
 - ``zero_reduce*``: it entered DeepSpeed's bucket reduce, which may first copy, cast and average.
 - ``moe_dispatch``, ``moe_combine`` and their ``_grad``: it submitted work to the expert exchange's own stream and went
   on. ``moe_*_wait``: it waited for one submitted earlier, briefly if other work covered the exchange.
@@ -167,8 +169,9 @@ def begin_call() -> None:
 
 
 def merge_calls(merge: bool) -> None:
+    global _RECORDER
     if merge:
-        end_call()
+        _RECORDER, _STATE.open = None, False  # as in begin_call
     _STATE.merge = merge
 
 
