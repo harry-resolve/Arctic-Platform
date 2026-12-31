@@ -243,7 +243,7 @@ def test_incomplete_requests_raise(monkeypatch):
     for cut in (None, "11,12,12,10"):  # a caller that knows nothing of stages passes no num_layers, whatever the cut
         if cut is not None:
             monkeypatch.setenv(stages.LAYERS_ENV, cut)
-        with pytest.raises(ValueError, match="needs a caller that runs the stage schedule"):
+        with pytest.raises(ValueError, match="passed no num_layers"):
             setup_parallel_groups(16, 8, 64, 8)
     assert world.new_group_calls == [] and stages._LAYOUT is None
 

@@ -109,8 +109,8 @@ def setup_parallel_groups(
     only in EP topology. ``ds_groups.mpu`` is registered last because the orthogonal builder reads the
     data-parallel world size from the global mpu and needs it unset while it runs.
 
-    With ``ARCTIC_STAGE_PIPELINE`` set none of these applies: ``setup_stage_groups`` keeps every group in one
-    stage. Only that path reads ``num_layers``, the model's decoder layer count.
+    With ``ARCTIC_STAGE_PIPELINE`` above 1 none of these applies: ``setup_stage_groups`` keeps every group in one
+    stage. Only that path reads ``num_layers``, the model's decoder layer count, and there it is required.
     """
     if stages.requested_stages() > 1:
         return setup_stage_groups(sp_size, ep_size, world_size, gpus_per_node, ep_group_layout, num_layers)
@@ -161,8 +161,9 @@ def setup_stage_groups(
     """Build the groups of a stage pipeline (layout in ``stages.py``) and record this rank's layout.
 
     The sequence-data-parallel group, over which ZeRO reduces and partitions dense gradients, is this stage's
-    ranks over all pipelines instead of the world: other stages hold other layers. ``ARCTIC_STAGE_LAYERS``
-    decides the cut when it is set, whatever ``num_layers`` says: a caller may only know the layer count of a
+    ranks over all pipelines instead of the world: other stages hold other layers. ``num_layers`` must be given:
+    a caller that omits it does not know of stages. ``ARCTIC_STAGE_LAYERS`` decides the cut when it is set, whatever
+    ``num_layers`` says: a caller may only know the layer count of a
     checkpoint that a debug option truncates later, and the model checks the cut against the layers it has.
     ``dist.new_group`` is collective, so every rank creates the groups of all stages in the same order.
     """
@@ -172,7 +173,10 @@ def setup_stage_groups(
     if world_size is None:
         world_size = dist.get_world_size()
     if num_layers is None:  # such a caller would run each stage as a whole model, and the ranks would wait forever
-        raise ValueError(f"{stages.STAGES_ENV} needs a caller that runs the stage schedule: it passes num_layers")
+        raise ValueError(
+            f"{stages.STAGES_ENV} is set, but the caller passed no num_layers, as one that cannot run the stage "
+            "schedule: use a server that runs it, or unset the switch"
+        )
     layers_per_stage = stages.requested_layers_per_stage()
     if layers_per_stage is not None:
         num_layers = sum(layers_per_stage)
