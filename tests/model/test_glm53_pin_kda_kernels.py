@@ -74,6 +74,7 @@ import fla.utils
 for module in {fla.utils, sys.modules.get("fla.utils._device", fla.utils)}:
     module.get_all_max_shared_mem = lambda: [232448]
     module.IS_NVIDIA_HOPPER = True
+    module.IS_NVIDIA_BLACKWELL = False  # 0.5.2 limits one kernel's warps on Blackwell
 fla.utils.check_shared_mem.cache_clear()
 from arctic_platform.model.implementations.glm53 import kda_kernel_configs as configs
 for module in dict.fromkeys(name.rsplit(".", 1)[0] for name in configs._CHOICES):
