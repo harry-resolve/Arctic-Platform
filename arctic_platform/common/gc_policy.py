@@ -18,12 +18,15 @@
 CPython starts a full collection when enough objects have outlived the younger generations, which in a long request
 happens inside a model call on every rank at about the same call, and the collection's host time delays that call.
 With :data:`ENV` set, the start-up heap is frozen out of the collector's scans, automatic full collections stop, and
-the worker runs one after each request instead. Younger generations are collected as before. Frozen start-up objects
-are never collected, so a cycle among them that later becomes unreachable keeps its memory until the process exits.
+the worker runs one between requests instead: ``DeepSpeedWorker`` after each request (:func:`after_request`), and an
+engine from ``initialize_training_engine``, whoever drives it, after each optimizer step (:func:`install`). Younger
+generations are collected as before. Frozen start-up objects are never collected, so a cycle among them that later
+becomes unreachable keeps its memory until the process exits.
 """
 
 from __future__ import annotations
 
+import functools
 import gc
 import logging
 import os
@@ -60,3 +63,23 @@ def after_request() -> None:
     """One full collection between requests, when the policy is on."""
     if _ON:
         gc.collect()
+
+
+def install(engine) -> None:
+    """Applies the policy to a new training engine; when it is on, each optimizer step ends with a full collection."""
+    after_startup()
+    if not _ON:
+        return
+    step = engine.step
+
+    @functools.wraps(step)
+    def step_then_collect(*args, **kwargs):
+        # step() is also called after each earlier micro-batch, inside a request. Read first: step() advances the count.
+        last = engine.is_gradient_accumulation_boundary()
+        try:
+            return step(*args, **kwargs)
+        finally:  # a caller may survive a failed step; its garbage must not wait for the next one
+            if last:
+                after_request()
+
+    engine.step = step_then_collect

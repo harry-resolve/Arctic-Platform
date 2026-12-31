@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 
+from arctic_platform.common import gc_policy
 from arctic_platform.common.optimizer import OptimizerSettings
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
@@ -323,6 +324,9 @@ def initialize_training_engine(
     # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
     if reduce_to_owner:
         expert_reduce_to_owner.install(engine.optimizer)
+    # Not `built`: DeepSpeed also returns a placeholder optimizer for a job without one, which is never stepped.
+    if optimizer is not None or ds_config.get("optimizer") is not None:
+        gc_policy.install(engine)
     return engine, built, choice
 
 
