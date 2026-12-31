@@ -298,6 +298,21 @@ def test_fp32_parameters_get_the_unstaged_gradients(runs):
                 torch_assert_equal(step["grads"][name], expected["grads"][name])
 
 
+def test_an_engine_without_the_stage_groups_or_with_lora_is_refused(monkeypatch):
+    from arctic_platform.common.deepspeed_engine import initialize_training_engine
+    from arctic_platform.model.parallel import stages
+
+    monkeypatch.setenv(stages.STAGES_ENV, "2")
+    monkeypatch.setattr(stages, "_LAYOUT", stages.rank_layout(0, 2, 1, 1, 1, 2, num_stages=2))
+    model = torch.nn.Module()
+    model.lora_A = torch.nn.Linear(2, 2)
+    given = dict(optimizer=None, ep_size=1, model_path="", rank=0)
+    with pytest.raises(ValueError, match="needs the mpu"):
+        initialize_training_engine(model, {}, mpu=None, **given)
+    with pytest.raises(NotImplementedError, match="LoRA"):
+        initialize_training_engine(model, {}, mpu=object(), **given)
+
+
 @pytest.mark.parametrize("norm", [-1.0, float("inf"), float("nan")])
 def test_an_invalid_norm_of_one_stage_never_reaches_the_sum(monkeypatch, norm):
     """-1 is DeepSpeed's mark for an invalid norm in some releases; squared, it would pass for a norm of 1."""

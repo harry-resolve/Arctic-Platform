@@ -176,18 +176,13 @@ def test_layer_split():
         stages.split_layers(3, 4)
 
 
-@pytest.mark.parametrize(
-    "rank,line", [(3, "stage=0/2 pipeline=0/1 layers=0-5"), (11, "stage=1/2 pipeline=0/1 layers=6-11")]
-)
-def test_arrival_line_of_a_truncated_model(rank, line, monkeypatch, caplog):
-    """The caller passes the checkpoint's layer count, not the truncated model's; the explicit cut decides. Owners
-    reproduced at the job's own expert-parallel degree are one virtual host."""
+@pytest.mark.parametrize("rank,layers", [(3, range(0, 6)), (11, range(6, 12))])
+def test_the_explicit_cut_decides_for_a_truncated_model(rank, layers, monkeypatch):
+    """The caller passes the checkpoint's layer count, not the truncated model's."""
     _switch_on(monkeypatch, 2)
-    monkeypatch.setenv(stages.VIRTUAL_OWNERS_ENV, "8")
     StageWorld(16, rank, {peer: peer % 8 for peer in range(16)}).install(monkeypatch)
-    with caplog.at_level("INFO", logger=parallel_groups.logger.name):
-        setup_parallel_groups(8, 8, 16, 8, num_layers=45)
-    assert f"stage pipeline: {line} sp=8 ep=8 virtual_hosts=1" in caplog.messages
+    setup_parallel_groups(8, 8, 16, 8, num_layers=45)
+    assert stages.current_layout().layers == layers
 
 
 def test_virtual_hosts(monkeypatch):

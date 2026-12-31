@@ -193,12 +193,12 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
     rows = {int(layer): row for layer, row in spec["layers"].items()}
     layers = _moe_layers(model)
     layout = current_layout()
-    if layout is not None:
-        rows = {layer: row for layer, row in rows.items() if layer in layout.layers}
-    unknown = sorted(set(rows) - {layer for layer, _ in layers})
+    # A stage checks the whole placement, then places the layers it holds.
+    known = {layer for layer, _ in layers} if layout is None else model._whole_model_moe_layers
+    unknown = sorted(set(rows) - known)
     if unknown:
         raise ValueError(f"the expert placement places layers {unknown}, which are not MoE layers of this model")
-    if virtual_hosts > 1 and not layers:
+    if virtual_hosts > 1 and not layers and layout is None:
         raise NotImplementedError("virtual hosts need MoE layers of the shared MoE class; this model has none")
     placed, group, device = 0, None, None
     for layer, block in layers:

@@ -172,7 +172,7 @@ def setup_stage_groups(
         raise ValueError(f"a stage pipeline requires num_layers or {stages.LAYERS_ENV}")
     rank, gpus_per_node = dist.get_rank(), int(gpus_per_node)
     layout = stages.rank_layout(rank, world_size, sp_size, ep_size, gpus_per_node, num_layers)
-    virtual_hosts = stages.virtual_hosts(ep_size)
+    stages.virtual_hosts(ep_size)  # refuse a bad setting before the model loads
     stages.set_current_layout(layout)
 
     for start in range(0, world_size, sp_size):
@@ -189,18 +189,6 @@ def setup_stage_groups(
     sp_mpu.get_data_parallel_world_size = lambda: layout.num_pipelines
     _register_independent_expert_groups(ep_size, world_size, topology.ep_groups(world_size, ep_size, gpus_per_node))
     ds_groups.mpu = sp_mpu
-    logger.info(
-        "stage pipeline: stage=%d/%d pipeline=%d/%d layers=%d-%d sp=%d ep=%d virtual_hosts=%d",
-        layout.stage,
-        layout.num_stages,
-        layout.pipeline,
-        layout.num_pipelines,
-        layout.layers[0],
-        layout.layers[-1],
-        sp_size,
-        ep_size,
-        virtual_hosts,
-    )
     return sp_result(sp_mpu)
 
 

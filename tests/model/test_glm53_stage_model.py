@@ -21,6 +21,7 @@ the causal convolution, the expert exchange); both runs use the same ones.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
@@ -33,6 +34,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from arctic_platform.model.implementations.moe.expert_placement import virtual_host_slots
 from arctic_platform.model.parallel import stages
 from arctic_platform.testing_utils import get_unique_port_number
 from arctic_platform.testing_utils import is_deepspeed_available
@@ -49,6 +51,9 @@ _TOKENS = 32  # per rank
 _PACKS = 3
 _EXPERTS, _TOPK = 8, 2
 _PREFIX = "model.language_model."
+# One layer of each stage. The layers left out stay in logical order.
+_PLACED = {"3": [5, 0, 7, 2, 1, 6, 3, 4], "6": [2, 4, 6, 0, 7, 5, 3, 1]}
+_AN_EXPERT = f"{_PREFIX}layers.2.mlp.experts.w1"
 
 
 def _config(**text_overrides):
@@ -194,6 +199,8 @@ def test_cuts_the_model_cannot_take_are_refused(monkeypatch):
         shared = _config(layer_types=types_, indexer_types=["full"] * 5 + ["shared"] + ["full"] * 2)
         with pytest.raises(ValueError, match="cannot start at layer 5"):
             keep_stage(_whole_model(shared), _layout(stage))
+    with pytest.raises(NotImplementedError, match="BF16 model only"):
+        keep_stage(_whole_model(_config(), dtype=torch.float32), _layout(0))
     with pytest.raises(ValueError, match="sum to 8"):
         monkeypatch.setenv(stages.LAYERS_ENV, "5,4")
         keep_stage(_whole_model(_config()), _layout(0, [5, 4]))
@@ -222,6 +229,27 @@ def test_the_cut_is_checked_against_the_truncated_model(monkeypatch, tmp_path):
     monkeypatch.setenv(stages.LAYERS_ENV, "5,3")  # the cut of the untruncated model
     with pytest.raises(ValueError, match="sum to 4"):
         glm._adapter().keep_stage(build(), _layout(0))
+
+
+def test_a_stage_without_moe_layers_and_a_placement_of_other_stages(monkeypatch):
+    from arctic_platform.model.implementations.glm53.stage_model import keep_stage
+    from arctic_platform.model.implementations.moe import expert_placement
+
+    monkeypatch.setenv(stages.STAGES_ENV, "2")
+    monkeypatch.setenv(stages.LAYERS_ENV, "2,6")
+    layout = _layout(0, [2, 6])
+    monkeypatch.setattr(stages, "_LAYOUT", layout)
+    monkeypatch.setattr(expert_placement, "_virtual_hosts", 4)
+    model = _whole_model(_config())
+    keep_stage(model, layout)
+    row = list(range(_EXPERTS))
+    for placement in (None, {"layers": {"3": row, "7": row}}):
+        monkeypatch.setattr(expert_placement, "_configured", placement)
+        assert expert_placement.apply_expert_placement(model) == 0
+    for layer in (1, 8):  # a dense layer of this stage, and a layer the model does not have
+        monkeypatch.setattr(expert_placement, "_configured", {"layers": {str(layer): row, "3": row}})
+        with pytest.raises(ValueError, match=rf"places layers \[{layer}\]"):
+            expert_placement.apply_expert_placement(model)
 
 
 def _stage_on_cpu(stage: int):
@@ -265,6 +293,7 @@ def test_options_and_families_without_stages_are_refused(monkeypatch):
     from arctic_platform.model.config import ModelSpec
     from arctic_platform.model.config import ParallelismConfig
     from arctic_platform.model.config import Patches
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
     from arctic_platform.model.loader import LoaderContext
     from arctic_platform.model.loaders import flash_moe
 
@@ -280,6 +309,8 @@ def test_options_and_families_without_stages_are_refused(monkeypatch):
             flash_moe.load_glm5_next(LoaderContext(spec=types.SimpleNamespace(loader_options={option: value})))
     family = mock.PropertyMock(return_value="glm5_next")
     monkeypatch.setattr(LoaderContext, "hf_model_family", family)
+    with pytest.raises(NotImplementedError, match="vLLM-aligned forward"):
+        apply_vllm_aligned_glm5_next(None, token_chunk_size=1)
     with pytest.raises(NotImplementedError, match="LoRA"):
         factory.build_model(spec(patches=Patches(peft={"peft_type": "LORA"})))
     with pytest.raises(NotImplementedError, match="GLM-5.3-Flash only"):
@@ -294,9 +325,13 @@ def test_options_and_families_without_stages_are_refused(monkeypatch):
 
 def _stand_ins():
     """CPU versions of the GPU kernels. Returns the modules to install."""
-    import arctic_platform.model.implementations.moe.layers.moe as moe_layers
-    from tests.model import test_expert_placement as placement
+    from arctic_platform.model.implementations.qwen35 import model_builder
     from tests.model import test_glm53_kda_state_chain as chain
+    from tests.model import test_virtual_hosts as exchange
+
+    exchange._cpu_ucclep().Buffer.set_num_sms = lambda _num: None
+    exchange._row_neutral_cpu_matmul()
+    model_builder._move_buffers_to_cuda = lambda _model, _config: None
 
     kda = types.ModuleType("fla.ops.kda")
     fla, ops, conv = types.ModuleType("fla"), types.ModuleType("fla.ops"), types.ModuleType("causal_conv1d")
@@ -310,16 +345,10 @@ def _stand_ins():
             output.copy_(row)
 
     dist.all_to_all = all_to_all
-    exchange = types.SimpleNamespace(**vars(placement._FAKE_EP), configure_num_sms=lambda _num: None)
-    moe_layers.get_ep_comm_module = lambda _backend: exchange
-    from arctic_platform.model.implementations.qwen35 import model_builder
-
-    model_builder.get_ep_comm_module = moe_layers.get_ep_comm_module
-    model_builder._move_buffers_to_cuda = lambda _model, _config: None
     return {"fla": fla, "fla.ops": ops, "fla.ops.kda": kda, "causal_conv1d": conv}
 
 
-def _load(path: str, groups):
+def _load(path: str, groups, ep: int, owners: int):
     """The training loader, on the CPU."""
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -338,8 +367,10 @@ def _load(path: str, groups):
 
     options = _FlashLoadOptions(
         ac_config={},
+        ep_comm_backend="uccl",
         moe_use_grouped_mm=True,
         fused_cross_entropy=False,
+        expert_placement={"layers": _PLACED, "ep_size": owners},
         fused_lm_head_token_chunk_size=16,
     )
     return qwen._load_moe_model(
@@ -348,10 +379,10 @@ def _load(path: str, groups):
         model_name=path,
         optimization_dtype="bfloat16",
         attn_implementation="sparse_mla",
-        ep_size=_EP,
+        ep_size=ep,
         sp_size=_SP,
         sp_group=groups.sp_group,
-        ep_group=expert_parallel_group(_EP),
+        ep_group=expert_parallel_group(ep),
         options=options,
         device_mesh_type=CpuMesh,
     )
@@ -372,7 +403,13 @@ def _pack(index: int, pipeline: int, sp_rank: int) -> tuple[dict, torch.Tensor]:
     return kwargs, cotangent[:, mine]
 
 
-def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeline: int) -> dict:
+def _experts_of(moe, rank: int, ep: int) -> list[int]:
+    """The logical numbers of the experts whose rows ``rank`` of the expert group stores, in order."""
+    order = list(range(_EXPERTS)) if moe.slot_expert is None else moe.slot_expert.tolist()
+    return order[rank * _EXPERTS // ep : (rank + 1) * _EXPERTS // ep]
+
+
+def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeline: int, ep: int, owners: int) -> dict:
     from deepspeed.utils import groups as ds_groups
     from deepspeed.utils import safe_get_full_grad
 
@@ -382,6 +419,9 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
     from arctic_platform.common.optimizer import OptimizerSettings
     from arctic_platform.common.stage_schedule import StageCall
     from arctic_platform.common.stage_schedule import run_stage_schedule
+    from arctic_platform.model.implementations.moe import expert_placement
+    from arctic_platform.model.implementations.moe.layers.moe import MoE
+    from arctic_platform.model.implementations.moe.logging_utils import get_logger
     from arctic_platform.model.loader import canonical_parameter_name
 
     layout = stages.current_layout()
@@ -392,12 +432,18 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
     )
     ds_config["zero_optimization"] = {"stage": 2}
     ds_config.pop("sequence_parallel_size")  # some DeepSpeed releases take it as their own sequence parallelism
-    model = _load(path, groups)
+    expert_placement.configure_virtual_hosts(4)  # as an earlier load in this process left it
+    lines: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())
+    get_logger().addHandler(handler)
+    model = _load(path, groups, ep, owners)
+    get_logger().removeHandler(handler)
     engine, _, _ = initialize_training_engine(
         model,
         ds_config,
         optimizer=OptimizerSettings(name="torch_adamw", lr=0.1, eps=1.0, weight_decay=0.0),
-        ep_size=_EP,
+        ep_size=ep,
         mpu=ds_groups.mpu,
         model_path=path,
         rank=rank,
@@ -450,10 +496,19 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
         logprobs=logprobs,
         norm=float(engine.get_global_grad_norm()),
         refusals=refusals,
+        held={
+            canonical_parameter_name(name): _experts_of(module, dist.get_rank(module.experts._ep_group), ep)
+            for name, module in model.named_modules()
+            if isinstance(module, MoE)
+        },
+        arrival=[line for line in lines if line.startswith("stage pipeline: ")],
+        virtual_hosts={m.virtual_hosts for m in model.modules() if hasattr(m, "virtual_hosts")},
     )
 
 
-def _rank_main(rank: int, world: int, num_stages: int, port: int, root: str, name: str, pipeline: int) -> None:
+def _rank_main(
+    rank: int, world: int, num_stages: int, port: int, root: str, name: str, pipeline: int, owners: int
+) -> None:
     import deepspeed
 
     from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
@@ -463,23 +518,26 @@ def _rank_main(rank: int, world: int, num_stages: int, port: int, root: str, nam
     if num_stages > 1:
         os.environ[stages.STAGES_ENV] = str(num_stages)
         os.environ[stages.LAYERS_ENV] = ",".join(map(str, _PER_STAGE))
+        os.environ[stages.VIRTUAL_OWNERS_ENV] = str(owners)
         stages.SUPPORTED_EP_SIZE = _EP
     os.environ.update(
         MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world)
     )
     deepspeed.init_distributed(dist_backend="gloo", timeout=timedelta(minutes=5))
     try:
-        groups = setup_parallel_groups(_SP, _EP, world_size=world, gpus_per_node=_NODE)
+        ep = _EP if num_stages > 1 else owners
+        groups = setup_parallel_groups(_SP, ep, world_size=world, gpus_per_node=_NODE)
         with mock.patch.dict(sys.modules, _stand_ins()), _integer_histc_on_cpu():
-            torch.save(_run(f"{root}/checkpoint", world, num_stages, rank, groups, pipeline), f"{root}/{name}-{rank}")
+            run = _run(f"{root}/checkpoint", world, num_stages, rank, groups, pipeline, ep, owners)
+        torch.save(run, f"{root}/{name}-{rank}")
     finally:
         dist.destroy_process_group()
 
 
-def _spawn(root, name: str, world: int, num_stages: int, pipeline: int = 0) -> list[dict]:
+def _spawn(root, name: str, world: int, num_stages: int, owners: int, pipeline: int = 0) -> list[dict]:
     port = reserve_free_port(get_unique_port_number() + 1, span=7, reuse_addr=True)
     with mock.patch.dict(os.environ, DS_ACCELERATOR="cpu", CUDA_VISIBLE_DEVICES=""):
-        args = (world, num_stages, port, str(root), name, pipeline)
+        args = (world, num_stages, port, str(root), name, pipeline, owners)
         context = torch.multiprocessing.spawn(_rank_main, args=args, nprocs=world, join=False)
         deadline = time.monotonic() + 300
         try:
@@ -492,33 +550,72 @@ def _spawn(root, name: str, world: int, num_stages: int, pipeline: int = 0) -> l
     return [torch.load(root / f"{name}-{rank}") for rank in range(world)]
 
 
-@pytest.fixture(scope="module")
-def runs(tmp_path_factory):
-    """``{(pipeline, sp_rank): whole run}`` and ``{(pipeline, sp_rank): [run of each stage]}``."""
+@pytest.fixture(scope="module", params=[2, 4], ids=lambda owners: f"ep{owners}")
+def runs(request, tmp_path_factory):
+    """``{(pipeline, sp_rank): whole run}`` and ``{(pipeline, sp_rank): [run of each stage]}``.
+
+    The whole model runs at expert-parallel degree 2, the stages' own, or 4, which they reproduce with two virtual
+    hosts. ``runs[2](name, tensors, sp_rank)`` picks, from the whole model's shards, the experts a stage's rank holds.
+    """
+    owners = request.param
+    slots = virtual_host_slots(_EXPERTS, _EP, owners // _EP)
+
+    def shard(name: str, tensors: dict, sp_rank: int) -> torch.Tensor:
+        if ".mlp.experts." not in name:
+            return tensors[sp_rank]
+        if owners == _EP:
+            return tensors[sp_rank]  # also right before the reduction over the copies of an expert
+        per_rank, first = _EXPERTS // _EP, sp_rank % _EP
+        return torch.cat([tensors[rank] for rank in range(owners)])[slots[first * per_rank : (first + 1) * per_rank]]
+
     root = tmp_path_factory.mktemp("stages")
     (root / "checkpoint").mkdir()
     _write_checkpoint(root / "checkpoint")
     whole = {}
     for pipeline in range(_PIPELINES):
-        whole |= {run["at"]: run for run in _spawn(root, f"whole{pipeline}", _SP, 1, pipeline)}
+        whole |= {run["at"]: run for run in _spawn(root, f"whole{pipeline}", _SP, 1, owners, pipeline)}
     staged: dict = {}
-    for run in _spawn(root, "staged", _PIPELINES * 2 * _SP, 2):
+    for run in _spawn(root, "staged", _PIPELINES * 2 * _SP, 2, owners):
         staged.setdefault(run["at"], []).append(run)
-    return whole, staged
+    return whole, staged, shard
+
+
+def _of_whole(runs, pipeline: int, sp_rank: int, field: str, name: str, *index) -> torch.Tensor:
+    whole, _, shard = runs
+
+    def get(rank):
+        value = whole[pipeline, rank][field][name]
+        return value[index[0]] if index else value
+
+    return shard(name, {rank: get(rank) for rank in range(_SP)}, sp_rank)
 
 
 def test_stages_load_the_whole_models_weights(runs):
-    whole, staged = runs
+    whole, staged, _ = runs
     for at, parts in staged.items():
         names = [name for part in parts for name in part["start"]]
         assert sorted(names) == sorted(whole[at]["start"])
         for part in parts:
             for name, value in part["start"].items():
-                torch_assert_equal(value, whole[at]["start"][name])
+                torch_assert_equal(value, _of_whole(runs, *at, "start", name))
+
+
+def test_the_loader_sets_the_virtual_hosts_and_reports_what_the_layers_hold(request, runs):
+    whole, staged, _ = runs
+    hosts = {"ep2": 1, "ep4": 2}[request.node.callspec.id]
+    for run in whole.values():
+        assert (run["virtual_hosts"], run["arrival"]) == ({1}, [])
+    for (pipeline, _), parts in staged.items():
+        for stage, layers in enumerate(("0-4", "5-7")):
+            assert parts[stage]["virtual_hosts"] == {hosts}
+            assert parts[stage]["arrival"] == [
+                f"stage pipeline: stage={stage}/2 pipeline={pipeline}/2 layers={layers} sp=4 ep=2"
+                f" virtual_hosts={hosts}"
+            ]
 
 
 def test_every_layers_output_has_the_whole_models_bits(runs):
-    whole, staged = runs
+    whole, staged, _ = runs
     for at, parts in staged.items():
         for number in range(_LAYERS):
             expected = [streams for layer, streams in whole[at]["outputs"] if layer == number]
@@ -534,47 +631,62 @@ def test_every_layers_output_has_the_whole_models_bits(runs):
 
 
 def test_every_packs_gradients_have_the_whole_models_bits(runs):
-    whole, staged = runs
+    """An expert at degree 4 has one gradient over the rows of both its copies; those are compared once reduced."""
+    whole, staged, _ = runs
+    compared = 0
     for at, parts in staged.items():
         for part in parts:
             for name, grads in part["grads"].items():
+                if ".mlp.experts." in name and grads[0].shape != whole[at]["grads"][name][0].shape:
+                    continue
                 for ours, theirs in zip(grads, whole[at]["grads"][name], strict=True):
                     assert ours.dtype == theirs.dtype
                     torch_assert_equal(ours, theirs)
+                    compared += 1
+    assert compared
 
 
 def test_every_pack_gives_every_used_parameter_one_gradient(runs):
     """Gradients are matched over packs by position, so none may be skipped, also not an expert's without rows: in
-    pack 1 the second rank of each expert group holds only such experts. The vision tower and the sparse-attention
+    pack 1 two experts take every token, and some ranks hold neither. The vision tower and the sparse-attention
     indexers take no gradient in any pack, with or without stages."""
-    whole, staged = runs
+    whole, staged, _ = runs
+    idle = 0
     for at, parts in staged.items():
         for part in [*parts, whole[at]]:
             for name, grads in part["grads"].items():
                 unused = ".visual." in name or ".self_attn.indexer." in name
                 assert len(grads) == (0 if unused else _PACKS), name
-                if name.endswith((".experts.w1", ".experts.w2", ".experts.w3")):
-                    idle = at[1] % _EP == 1
-                    assert [bool(grad.any()) for grad in grads] == [True, not idle, True], name
+                if ".mlp.experts." in name:
+                    experts = part["held"][name.split(".experts.")[0]]
+                    assert [bool(row.any()) for row in grads[1]] == [expert < _TOPK for expert in experts], name
+                    idle += not grads[1].any()
+    assert idle
 
 
 def test_reduced_gradients_are_the_mean_over_pipelines_and_the_norm_covers_the_model(runs):
     # FP32 rounding only: gloo cuts other buckets into other segments and adds them in another order.
-    whole, staged = runs
+    whole, staged, _ = runs
+    shards_differ = whole[0, 0]["start"][_AN_EXPERT].shape[0] != staged[0, 0][0]["start"][_AN_EXPERT].shape[0]
     squares = {}
     for (pipeline, sp_rank), parts in staged.items():
         for part in parts:
             for name, ours in part["reduced"].items():
-                theirs = sum(whole[p, sp_rank]["reduced"][name].double() for p in range(_PIPELINES)) / _PIPELINES
-                torch_assert_close(ours.double(), theirs, rtol=0, atol=float(theirs.abs().max()) * 1e-5)
+                theirs = sum(_of_whole(runs, p, sp_rank, "reduced", name).double() for p in range(_PIPELINES))
+                theirs = theirs / _PIPELINES
+                # Two copies of an expert round their gradients to BF16 where one owner rounds once.
+                split = ".mlp.experts." in name and shards_differ
+                torch_assert_close(
+                    ours.double(), theirs, rtol=0, atol=float(theirs.abs().max()) * (2**-7 if split else 1e-5)
+                )
                 squares[name, sp_rank % _EP if ".experts." in name else 0] = float(theirs.square().sum())
     norms = {run["norm"] for parts in staged.values() for run in parts}
     assert len(norms) == 1
-    assert norms.pop() == pytest.approx(sum(squares.values()) ** 0.5, rel=1e-5, abs=0)
+    assert norms.pop() == pytest.approx(sum(squares.values()) ** 0.5, rel=2**-9 if shards_differ else 1e-5, abs=0)
 
 
 def test_resumable_checkpoints_are_refused(runs):
-    _, staged = runs
+    _, staged, _ = runs
     for parts in staged.values():
         for part in parts:
             assert len(part["refusals"]) == 2

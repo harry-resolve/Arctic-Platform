@@ -286,6 +286,8 @@ def initialize_training_engine(
     layout = stages.current_layout()
     if layout is not None and mpu is None:
         raise ValueError(f"{stages.STAGES_ENV} needs the mpu that setup_parallel_groups returned")
+    if layout is not None and any("lora_" in name.lower() for name, _ in model.named_parameters()):
+        raise NotImplementedError(f"{stages.STAGES_ENV} does not support LoRA")
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None

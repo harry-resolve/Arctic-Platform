@@ -19,7 +19,7 @@ allocated. What stays keeps its global parameter names: ``model.language_model.l
 their global numbers, and iterating it yields those layers only. The input embedding and the vision tower (weights
 only: vision input is refused) stay on the first stage, the final norm and the LM head on the last.
 
-The hyper-connection streams cross a cut, ``[1, tokens, hc_mult, hidden]`` in the model's own dtype. A later stage
+The hyper-connection streams cross a cut, ``[1, tokens, hc_mult, hidden]`` in BF16. A later stage
 takes them as ``stage_input``, and every stage but the last returns ``{"stage_output": streams}``.
 """
 
@@ -32,6 +32,7 @@ from torch import nn
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.glm5_next import modeling_glm5_next as hf
 
+from arctic_platform.model.implementations.moe.expert_placement import _moe_layers
 from arctic_platform.model.parallel.stages import StageLayout
 from arctic_platform.model.parallel.stages import requested_layers_per_stage
 from arctic_platform.model.parallel.stages import split_layers
@@ -66,7 +67,10 @@ def keep_stage(model: nn.Module, layout: StageLayout) -> None:
     text = backbone.language_model
     text._stage_layout = layout
     text._stage_dtype = text.embed_tokens.weight.dtype
+    if text._stage_dtype != torch.bfloat16:
+        raise NotImplementedError(f"stages support a BF16 model only; got {text._stage_dtype}")
 
+    model._whole_model_moe_layers = {number for number, _ in _moe_layers(model)}  # for apply_expert_placement
     for number in range(len(text.layers)):
         if number not in layout.layers:
             del text.layers._modules[str(number)]  # ModuleList's own del would renumber the layers after it
