@@ -18,11 +18,14 @@ The exchange runs over gloo with the arithmetic of the EP kernels, level by leve
 ``ucclep`` module and MoE layer. Eight ranks are one group over 4 hosts of 2 GPUs, or 4 groups of 2 ranks with 4
 virtual hosts each; a rank's tokens are the same in both. The CUDA cases run the real kernels."""
 
+import datetime
+import functools
 import gc
 import importlib
 import os
 import sys
 import types
+import weakref
 
 import pytest
 import torch
@@ -194,6 +197,8 @@ def _cpu_ucclep():
     ucclep = importlib.import_module("arctic_platform.model.implementations.moe.distributed.ucclep")
     ucclep.Buffer = _HostBuffer
     torch.library.impl(ucclep._ucclep_cuda_lib, "dispatch", "CPU")(ucclep._dispatch_op_impl)
+    moe_layers = importlib.import_module("arctic_platform.model.implementations.moe.layers.moe")
+    moe_layers.HOST_RANKS = GPUS
     # The rank-level folds as on CUDA.
     token_combine.F = types.SimpleNamespace(embedding_bag=_cuda_embedding_bag)
     ucclep.gather_token_rows = token_combine._GatherTokenRows.apply
@@ -224,7 +229,11 @@ def _entry(rank, worker, world, store, args, results):
     if not cuda:
         _row_neutral_cpu_matmul()
     dist.init_process_group(
-        "nccl" if cuda else "gloo", store=dist.FileStore(store, world), rank=rank, world_size=world
+        "nccl" if cuda else "gloo",
+        store=dist.FileStore(store, world),
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=600 if cuda else 60),  # a rank that skips an exchange fails its peers
     )
     try:
         results[rank] = worker(rank, *args)
@@ -327,6 +336,19 @@ def _check_weight_grads(ours, spanning, chunked=False):
         assert owner.any()
 
 
+def _check_each_copy(ours, from_my_tokens):
+    """Each host copy of the experts has the gradient of its own ranks' tokens, not of another copy's."""
+    for ranks, mine in zip(ours, from_my_tokens, strict=True):
+        every = [torch.empty_like(mine) for _ in range(WORLD)]
+        dist.all_gather(every, mine)
+        copies = ranks.unflatten(0, (HOSTS, GPUS)).sum(1)
+        parts = torch.stack(every).unflatten(0, (HOSTS, GPUS))
+        rounding = 2**-8 * (copies.abs() + parts.abs().sum(1))
+        bound = rounding + 2**-20 * parts.abs().amax()
+        assert ((copies - parts.sum(1)).abs() <= bound).all()
+        assert not ((copies.roll(1, 0) - parts.sum(1)).abs() <= bound).all()  # copies swapped whole
+
+
 def _routing(num_tokens, num_experts, per_rank, gpus, generator, one_host=False):
     """Random choices, with every special case in the first tokens."""
     host = per_rank * gpus
@@ -350,7 +372,7 @@ def _routing(num_tokens, num_experts, per_rank, gpus, generator, one_host=False)
     idx[21, :3] = torch.tensor([0, per_rank, host])
     scores[21] = torch.tensor([1.0, 2.0**-9, -1.0] + [0.0] * (TOPK - 3))
     idx[22] = torch.tensor([1, 1, 1, host, host, 2, 2, 1])  # repeated choices
-    idx[23, ::3], scores[23, ::3] = -1, 0.0  # masked choices
+    idx[23, ::3], scores[23, 3] = -1, 0.0  # masked choices, two of them with a weight
     if one_host:
         idx = torch.where(idx < 0, idx, idx % host)
     return idx, scores
@@ -403,7 +425,7 @@ def _reference_case(rank, num_tokens, num_experts, spanning_ranks, device="cpu",
     model = _twins(_Stack(1, num_experts, num_shared_experts=0), num_experts // spanning_ranks, spanning_ranks // 4)
     experts = model.layers[0].mlp.experts.to(device).to(BF16)
     idx, scores, x, grad = _inputs(rank, num_tokens, num_experts, spanning_ranks, device, one_host)
-    tokens, choice = (scores != 0).nonzero(as_tuple=True)
+    tokens, choice = ((scores != 0) & (idx >= 0)).nonzero(as_tuple=True)
     order = torch.argsort(idx[tokens, choice], stable=True)
     tokens, choice = tokens[order], choice[order]
     chosen = idx[tokens, choice]
@@ -414,11 +436,12 @@ def _reference_case(rank, num_tokens, num_experts, spanning_ranks, device="cpu",
     shape = (num_tokens, num_experts // spanning_ranks, spanning_ranks // 4, 4)
     grad_scores = torch.zeros_like(scores)
     grad_scores[tokens, choice] = weights.grad
-    return (
+    exact = (
         _reference_fold(out_rows.detach(), tokens, chosen, *shape),
         _reference_fold(rows.grad, tokens, chosen, *shape),
         grad_scores,
     )
+    return exact, [w.grad.cpu().double() for w in (experts.w1, experts.w2, experts.w3)]
 
 
 def _routed_worker(rank, virtual_hosts, one_host):
@@ -429,11 +452,13 @@ def _routed_worker(rank, virtual_hosts, one_host):
     model, ours = _routed_case(
         rank, pairs[rank // GPUS], virtual_hosts, num_tokens, EXPERTS, spans=HOSTS, one_host=one_host
     )
-    reference = _reference_case(rank, num_tokens, EXPERTS, WORLD, one_host=one_host)
+    reference, from_my_tokens = _reference_case(rank, num_tokens, EXPERTS, WORLD, one_host=one_host)
     # The -0 rows and the token without experts reach home as +0.
     assert not _bits(spanning[0][[9, 14, 15, 16, 17]]).any()
     if virtual_hosts > 1:
-        _check_weight_grads(_weight_grads(model), _weight_grads(spanning_model))
+        ours_by_rank = _weight_grads(model)
+        _check_weight_grads(ours_by_rank, _weight_grads(spanning_model))
+        _check_each_copy(ours_by_rank, from_my_tokens)
     assert one_host or not spanning[0][21].any()
     return [[_same(a, b) for a, b in zip(run, reference)] for run in (spanning, ours)] + [bool(ours[0][21].any())]
 
@@ -567,19 +592,97 @@ def test_each_level_rounds_and_orders_as_the_reference():
     assert not _same(token_combine.fold_hosts(partials.flip(1).unbind(1)), want)
 
 
-def test_the_fan_out_folds_its_gradients():
-    grads = _wide((512, HOSTS, DIM), torch.Generator().manual_seed(0))
-    grads[1::7, 0], grads[1::7, 2] = 2.0**20, -(2.0**20)
-    x = torch.zeros(512, DIM, dtype=BF16, requires_grad=True)
-    torch.autograd.backward(token_combine.fan_out_hosts(x, HOSTS), grads.unbind(1))
-    assert _same(x.grad, token_combine.fold_hosts(grads.unbind(1)))
+def _trace_launches():
+    """Every collective launch, named by its kind and by the dispatch, in launch order, whose handle it uses."""
+    trace, handles = [], []
+    dispatch, combine = _HostBuffer.dispatch, _HostBuffer.combine
+
+    def number(handle):
+        return next(i for i, known in enumerate(handles) if known is handle)
+
+    def traced_dispatch(self, *args, handle=None, **kwargs):
+        out = dispatch(self, *args, handle=handle, **kwargs)
+        if handle is None:
+            handles.append(out[4])
+        trace.append(("dispatch" if handle is None else "output grad", number(out[4])))
+        return out
+
+    def traced_combine(self, *args, handle, topk_weights=None, **kwargs):
+        trace.append(("combine" if topk_weights is None else "input grad", number(handle)))
+        return combine(self, *args, handle=handle, topk_weights=topk_weights, **kwargs)
+
+    _HostBuffer.dispatch, _HostBuffer.combine = traced_dispatch, traced_combine
+    return trace
+
+
+def _launch_worker(rank, chunk_size, detached_host, receivers):
+    from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
+    from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
+
+    ucclep = _cpu_ucclep()
+    moe_layers = importlib.import_module("arctic_platform.model.implementations.moe.layers.moe")
+    ranks = moe_layers.HOST_RANKS = dist.get_world_size()
+    if receivers > 1:
+        # debug.full_determinism's fold: for a rank without rows, zeros outside any graph.
+        from arctic_platform.model.implementations.debug.token_combine import fixed_order_sum_rows_by_token
+
+        ucclep.sum_rows_by_token = functools.partial(fixed_order_sum_rows_by_token, top_k=TOPK)
+    trace = _trace_launches()
+    model = _shard(_Stack(1, EXPERTS), dist.group.WORLD, HOSTS)
+    install_combine_replay(model)
+    moe = model.layers[0].mlp
+    moe.set_deepep_token_chunk_size(chunk_size)
+    # Experts of the first ranks only, so the others never receive a row. With one, the others' tokens skip host 2.
+    per = EXPERTS // (ranks * HOSTS)
+    owned = [e for e in range(EXPERTS) if e // per % ranks < receivers]
+    if receivers == 1 and rank:
+        owned = [e for e in owned if e // per // ranks != 2]
+    g = torch.Generator().manual_seed(rank)
+    routed = torch.stack([torch.tensor(owned)[torch.randperm(len(owned), generator=g)[:TOPK]] for _ in range(20)])
+    received, run = [], moe._run_local_routed_experts
+
+    def experts(rows, *args):
+        out = run(rows, *args)
+        received.append(rows.shape[0])
+        # On rank 0, one virtual host's rows get no gradient at all.
+        return out.detach() if rank == 0 and (len(received) - 1) % HOSTS == detached_host else out
+
+    moe._run_local_routed_experts = experts
+    x = _wide((1, 20, DIM), g).requires_grad_()
+    with _integer_histc_on_cpu():
+        out = checkpoint(moe, x, routed[None], use_reentrant=False, early_stop=False)
+        out.backward(torch.ones_like(out))
+    assert (sum(received) == 0) == (rank >= receivers)
+    assert torch.isfinite(x.grad).all() and torch.isfinite(moe.router.gate.weight.grad).all()
+    assert not ucclep._handle_cache and not ucclep._pending_combine_events
+    return trace
+
+
+@pytest.mark.parametrize(
+    "chunk_size,detached_host,receivers,ranks",
+    [(None, None, 1, 2), (16, None, 1, 2), (None, 1, 1, 2), (None, None, 2, 8)],
+)
+def test_every_rank_launches_the_same_exchanges_in_the_same_order(
+    tmp_path, chunk_size, detached_host, receivers, ranks
+):
+    """Also a rank that receives no rows, one whose tokens skip a virtual host, and one without a host's gradient."""
+    chunks = 1 if chunk_size is None else 2
+    first = [HOSTS * c for c in range(2 * chunks)]  # of each chunk's dispatches, in forward and then in recompute
+    forward = [("dispatch", 0), ("dispatch", 1), ("combine", 0), ("dispatch", 2), ("combine", 1)]
+    forward += [("dispatch", 3), ("combine", 2), ("combine", 3)]
+    want = [(kind, c + v) for c in first[:chunks] for kind, v in forward]
+    want += [("dispatch", c + v) for c in first[chunks:] for v in range(HOSTS)]
+    for c in reversed(first[:chunks]):
+        want += [(kind, c + v) for kind in ("output grad", "input grad") for v in range(HOSTS)]
+    for trace in _spawn(_launch_worker, tmp_path, chunk_size, detached_host, receivers, world=ranks):
+        assert trace == want
 
 
 def _one_host_worker(rank):
     import arctic_platform.model.implementations.moe.layers.moe as moe_layers
     from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
 
-    _cpu_ucclep()
+    ucclep = _cpu_ucclep()
     trace, routed = [], []
 
     def refused(*args, **kwargs):
@@ -587,10 +690,9 @@ def _one_host_worker(rank):
 
     for owner, name in (
         (moe_layers.MoE, "_run_virtual_host_experts"),
-        (moe_layers, "fan_out_hosts"),
-        (moe_layers, "fold_hosts"),
         (moe_layers, "_split_hosts"),
-        (token_combine, "_fold_in_order"),
+        (ucclep, "HostExchanges"),
+        (ucclep, "fold_hosts"),
     ):
         assert hasattr(owner, name)
         setattr(owner, name, refused)
@@ -629,7 +731,7 @@ def test_one_virtual_host_is_the_ordinary_exchange(tmp_path):
         assert trace == forward + recompute + backward
 
 
-def _aborted_worker(rank):
+def _aborted_worker(rank, aborted_call):
     from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
     from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
 
@@ -638,12 +740,19 @@ def _aborted_worker(rank):
     model = _shard(_Stack(1, EXPERTS), pairs[rank // GPUS], HOSTS)
     install_combine_replay(model)
     moe = model.layers[0].mlp
-    run, calls = moe._run_local_routed_experts, []
+    run, calls, exchanges = moe._run_local_routed_experts, [], []
+    init = ucclep.HostExchanges.__init__
+
+    def tracked(self, hosts):
+        init(self, hosts)
+        exchanges.append(weakref.ref(self))
+
+    ucclep.HostExchanges.__init__ = tracked
 
     def aborting(*args):
         calls.append(1)
-        if len(calls) == HOSTS + 3:
-            raise RuntimeError("aborted recompute")
+        if len(calls) == aborted_call:
+            raise RuntimeError("aborted experts")
         return run(*args)
 
     def step():
@@ -658,17 +767,22 @@ def _aborted_worker(rank):
     try:
         step()
     except RuntimeError as error:
-        assert "aborted recompute" in str(error)
+        assert "aborted experts" in str(error)
     else:
-        raise AssertionError("the recompute ran to its end")
+        raise AssertionError("the step ran to its end")
+    queued = len(ucclep._pending_combine_events)
+    # Autograd's queue keeps the nodes a failed backward did not reach until the next backward, any backward.
+    torch.ones(1, requires_grad=True).sum().backward()
     gc.collect()
-    left = len(ucclep._handle_cache), len(ucclep._pending_dispatch_events), len(ucclep._pending_combine_events)
+    left = len(ucclep._handle_cache), len(ucclep._pending_dispatch_events), queued
+    left += (sum(ref() is not None for ref in exchanges),)
     return left, [_same(a, b) for a, b in zip(step(), want)]
 
 
-def test_an_aborted_recompute_leaves_no_handles(tmp_path):
-    for left, same in _spawn(_aborted_worker, tmp_path):
-        assert left == (0, 0, 0)
+@pytest.mark.parametrize("aborted_call", [3, HOSTS + 3])  # in the forward, in its recompute
+def test_an_aborted_call_leaves_nothing_behind(tmp_path, aborted_call):
+    for left, same in _spawn(_aborted_worker, tmp_path, aborted_call):
+        assert left == (0, 0, 0, 0)  # handles, dispatch and combine events, exchanges of any graph
         assert same == [True, True]
 
 
@@ -685,46 +799,57 @@ def test_unsupported_combinations_are_refused(monkeypatch):
     from arctic_platform.model.implementations.moe import expert_replicas
     from arctic_platform.model.implementations.moe import ultraep_replicas
 
-    moe = _Stack(1, EXPERTS).layers[0].mlp
-    moe.set_virtual_hosts(4)
+    moe, group = _Stack(1, EXPERTS).layers[0].mlp, types.SimpleNamespace(size=lambda: 8)
+    moe.set_virtual_hosts(4, group)
     moe.set_use_sonicmoe(True)
     with pytest.raises(NotImplementedError, match="SonicMoE"):
-        moe.set_virtual_hosts(4)
-    moe.set_virtual_hosts(1)  # off: nothing to refuse
+        moe.set_virtual_hosts(4, group)
+    moe.set_virtual_hosts(1, group)  # off: nothing to refuse
     moe.set_use_sonicmoe(False)
     for module, name in ((expert_replicas, "replica_spares"), (ultraep_replicas, "ultraep_spares")):
         with monkeypatch.context() as patch:
             patch.setattr(module, name, lambda: 1)
             with pytest.raises(NotImplementedError, match="owner"):
-                moe.set_virtual_hosts(4)
+                moe.set_virtual_hosts(4, group)
     moe.experts.fp8_block_size = 128
     with pytest.raises(NotImplementedError, match="BF16"):
-        moe.set_virtual_hosts(4)
+        moe.set_virtual_hosts(4, group)
     moe.experts.fp8_block_size = None
+    # Hosts of another size round elsewhere; five hosts do not divide the experts.
+    for hosts, ranks in ((8, 4), (2, 16), (5, 8)):
+        with pytest.raises(ValueError, match="do not fit"):
+            moe.set_virtual_hosts(hosts, types.SimpleNamespace(size=lambda: ranks))
     moe.set_ep_comm_backend("deepep")
     with pytest.raises(NotImplementedError, match="uccl"):
-        moe.set_virtual_hosts(4)
+        moe.set_virtual_hosts(4, group)
     monkeypatch.setattr(placement, "_virtual_hosts", 4)
     with pytest.raises(NotImplementedError, match="MoE layers"):
         placement.apply_expert_placement(nn.Linear(2, 2))
 
 
-def _limits_worker(rank):
+def test_the_aligned_forward_is_refused():
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
+
+    model = _Stack(1, EXPERTS)
+    model.layers[0].mlp.set_virtual_hosts(4, types.SimpleNamespace(size=lambda: 8))
+    with pytest.raises(NotImplementedError, match="no virtual hosts"):
+        apply_vllm_aligned_glm5_next(model, token_chunk_size=16)
+
+
+def _fp32_rows_worker(rank):
     _cpu_ucclep()
-    x, slots, scores = torch.zeros(2, DIM), torch.zeros(2, TOPK, dtype=torch.long), torch.ones(2, TOPK)
-    refused = []
-    for hosts, ranks in ((5, 2), (2, 16)):
-        moe = _Stack(1, EXPERTS).layers[0].mlp
-        moe.set_virtual_hosts(hosts)
-        try:
-            moe._run_virtual_host_experts(x, slots, scores, types.SimpleNamespace(size=lambda: ranks))
-        except ValueError as error:
-            refused.append("do not fit" in str(error))
-    return refused
+    trace = _trace_launches()
+    moe = _shard(_Stack(1, EXPERTS), dist.group.WORLD, HOSTS).layers[0].mlp
+    try:
+        moe._run_deepep_routed_experts(
+            torch.zeros(2, DIM), torch.zeros(2, TOPK, dtype=torch.long), torch.ones(2, TOPK)
+        )
+    except NotImplementedError as error:
+        return "BF16 rows" in str(error) and not trace
 
 
-def test_groups_that_do_not_fit_are_refused(tmp_path):
-    assert _spawn(_limits_worker, tmp_path, world=1) == [[True, True]]
+def test_rows_wider_than_bf16_are_refused_before_any_exchange(tmp_path):
+    assert _spawn(_fp32_rows_worker, tmp_path, world=2) == [True, True]
 
 
 # --- one expert's rows, whatever shares the call --------------------------------------------------------------------
@@ -788,8 +913,8 @@ def test_an_experts_rows_do_not_depend_on_the_rest_of_the_call_cuda(dim, ffn, ro
 
 def _cuda_routed_worker(rank):
     ours = _routed_case(rank, dist.group.WORLD, HOSTS, 512, 288, "cuda")[1]
-    reference = _reference_case(rank, 512, 288, 32, "cuda")
-    return [torch.equal(a, b) for a, b in zip(ours, reference)]
+    reference, _ = _reference_case(rank, 512, 288, 32, "cuda")
+    return [_same(a, b) for a, b in zip(ours, reference, strict=True)]
 
 
 @pytest.mark.integration

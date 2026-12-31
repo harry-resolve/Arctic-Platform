@@ -37,8 +37,9 @@ from arctic_platform.testing_utils import reserve_free_port
 from tests.model.test_expert_replica_groups import SubstituteCollectives
 
 LAYERS = [11, 12, 12, 10]
+LAYERS_OF = {4: LAYERS, 2: [6, 6]}  # by number of stages
 # world, sp, ep, gpus_per_node, stages, copies of an expert
-SHAPES = [(256, 32, 8, 8, 4, 8), (64, 16, 8, 8, 4, 2), (32, 8, 8, 8, 4, 1)]
+SHAPES = [(256, 32, 8, 8, 4, 8), (64, 16, 8, 8, 4, 2), (32, 8, 8, 8, 4, 1), (16, 8, 8, 8, 2, 1)]
 
 
 @pytest.fixture(autouse=True)
@@ -73,8 +74,9 @@ def expected_groups(world, sp, ep, num_stages):
 
 @pytest.mark.parametrize("world,sp,ep,node,num_stages,copies", SHAPES)
 def test_rank_layout(world, sp, ep, node, num_stages, copies):
+    layers = LAYERS_OF[num_stages]
     layouts = [
-        stages.rank_layout(rank, world, sp, ep, node, 45, num_stages=num_stages, layers_per_stage=LAYERS)
+        stages.rank_layout(rank, world, sp, ep, node, sum(layers), num_stages=num_stages, layers_per_stage=layers)
         for rank in range(world)
     ]
     expected = expected_groups(world, sp, ep, num_stages)
@@ -93,7 +95,8 @@ def test_rank_layout(world, sp, ep, node, num_stages, copies):
             )
             assert neighbour.layers.start == layout.layers.stop
     by_stage = {layout.stage: layout.layers for layout in layouts}
-    assert [by_stage[stage] for stage in range(4)] == [range(0, 11), range(11, 23), range(23, 35), range(35, 45)]
+    ranges = {4: [range(0, 11), range(11, 23), range(23, 35), range(35, 45)], 2: [range(0, 6), range(6, 12)]}
+    assert [by_stage[stage] for stage in range(num_stages)] == ranges[num_stages]
 
 
 class StageWorld(SubstituteCollectives):
@@ -108,16 +111,16 @@ class StageWorld(SubstituteCollectives):
         monkeypatch.setattr(parallel_groups, "sp_mpu", self.sp_mpu)
 
 
-def _switch_on(monkeypatch, num_stages=4, layers=LAYERS):
+def _switch_on(monkeypatch, num_stages=4, layers=None):
     monkeypatch.setenv(stages.STAGES_ENV, str(num_stages))
-    monkeypatch.setenv(stages.LAYERS_ENV, ",".join(map(str, layers)))
+    monkeypatch.setenv(stages.LAYERS_ENV, ",".join(map(str, layers or LAYERS_OF[num_stages])))
 
 
 @pytest.mark.parametrize("ep_group_layout", ["auto", "packed"])
 @pytest.mark.parametrize("world,sp,ep,node,num_stages,copies", SHAPES)
 def test_registered_groups(world, sp, ep, node, num_stages, copies, ep_group_layout, monkeypatch):
     """Every rank registers the expected four groups, and all ranks create the same groups in the same order."""
-    _switch_on(monkeypatch)
+    _switch_on(monkeypatch, num_stages)
     expected, name, calls = expected_groups(world, sp, ep, num_stages), ep_group_name(ep), []
     for rank in range(world):
         simulated = StageWorld(world, rank, {peer: peer % ep for peer in range(world)})
@@ -171,6 +174,15 @@ def test_layer_split():
             stages.split_layers(45, 4, bad)
     with pytest.raises(ValueError, match="cannot fill"):
         stages.split_layers(3, 4)
+
+
+@pytest.mark.parametrize("rank,layers", [(3, range(0, 6)), (11, range(6, 12))])
+def test_the_explicit_cut_decides_for_a_truncated_model(rank, layers, monkeypatch):
+    """The caller passes the checkpoint's layer count, not the truncated model's."""
+    _switch_on(monkeypatch, 2)
+    StageWorld(16, rank, {peer: peer % 8 for peer in range(16)}).install(monkeypatch)
+    setup_parallel_groups(8, 8, 16, 8, num_layers=45)
+    assert stages.current_layout().layers == layers
 
 
 def test_virtual_hosts(monkeypatch):

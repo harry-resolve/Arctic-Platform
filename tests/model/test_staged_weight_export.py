@@ -1,0 +1,387 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Full-weight export of a tiny GLM-5.3 whose layers are split over pipeline stages, over real (gloo) process groups:
+rank 0 yields the stream the unstaged model yields, or every rank raises."""
+
+import copy
+import os
+import time
+import traceback
+from collections import OrderedDict
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
+
+pytest.importorskip("deepspeed")
+pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
+
+_LAYERS, _EXPERTS, _EP = 6, 8, 2
+_OWNERS = 8  # each of the two EP ranks stands for four owners of one expert
+
+
+def _whole_model():
+    from transformers.models.glm5_next import configuration_glm5_next as configuration
+
+    from arctic_platform.model.implementations.glm53.modeling_glm5_next import Glm5NextForConditionalGenerationPrimeRL
+
+    text = configuration.Glm5NextTextConfig(
+        vocab_size=16, pad_token_id=0, eos_token_id=1, hidden_size=8, intermediate_size=16, moe_intermediate_size=4,
+        num_hidden_layers=_LAYERS, num_attention_heads=2, num_key_value_heads=2, n_shared_experts=1,
+        n_routed_experts=_EXPERTS, num_experts_per_tok=2, q_lora_rank=4, kv_lora_rank=4, qk_rope_head_dim=0,
+        qk_nope_head_dim=4, v_head_dim=4, index_n_heads=2, index_head_dim=4, index_topk=16, index_kpool=4,
+        linear_num_heads=2, linear_head_dim=4, hc_mult=2, layer_types=["linear_attention", "indexed_attention"] * 3,
+        mlp_layer_types=["dense"] * 2 + ["sparse"] * 4,
+    )  # fmt: skip
+    vision = configuration.Glm5NextVisionConfig(
+        depth=1, hidden_size=8, intermediate_size=8, num_heads=2, out_hidden_size=8, projection_intermediate_size=8,
+        image_size=14, patch_size=14,
+    )  # fmt: skip
+    config = configuration.Glm5NextConfig(
+        text_config=text.to_dict(), vision_config=vision.to_dict(), image_token_id=2, video_token_id=3,
+        image_start_token_id=4, image_end_token_id=5, video_start_token_id=6, video_end_token_id=7,
+    )  # fmt: skip
+    model = Glm5NextForConditionalGenerationPrimeRL(config).to(torch.bfloat16)
+    generator = torch.Generator().manual_seed(0)
+    for name, tensor in [*model.named_parameters(), *model.named_buffers()]:
+        if tensor.is_floating_point():
+            dtype = torch.float32 if model.keeps_fp32_parameter(name) else tensor.dtype
+            tensor.data = torch.randn(tensor.shape, generator=generator).to(dtype)
+    # Frozen expert-parallel rows a weight sync skips: a checkpoint gathers them on the exporting rank alone.
+    table = nn.Parameter(torch.randn(2 * _EP, 3, generator=generator), requires_grad=False)
+    model.model.language_model.layers[-1].mlp.table = table
+    model._ap_weights_random_initialized = True  # no source checkpoint to copy the prediction layers from
+    return model
+
+
+def _shard_experts(model, ep_rank, experts_of_rank):
+    for module in model.modules():
+        if hasattr(module, "table"):
+            table = module.table
+            table.data = table.data[2 * ep_rank : 2 * ep_rank + 2].clone()
+            table.allreduce, table.group_name = False, f"ep_size_{_EP}"
+            table._dss_skip_weight_sync = True  # a copied parameter loses its marks
+        if hasattr(module, "w1") and hasattr(module, "w3") and module.w1.shape[0] == _EXPERTS:
+            for name in ("w1", "w2", "w3"):
+                shard = nn.Parameter(getattr(module, name).data[experts_of_rank].clone())
+                shard.allreduce, shard.group_name = False, f"ep_size_{_EP}"
+                setattr(module, name, shard)
+    return model
+
+
+def _stage_model(whole, layout, ep_rank, keep=None):
+    """The layers of one stage under their global names; ``keep`` overrides which."""
+    from arctic_platform.model.implementations.moe import expert_placement
+
+    model = copy.deepcopy(whole)
+    text = model.model.language_model
+    keep = layout.layers if keep is None else keep
+    text.layers = nn.ModuleDict(OrderedDict((str(index), text.layers[index]) for index in keep))
+    if layout.stage > 0:
+        del text.embed_tokens, model.model.visual
+    if layout.stage < layout.num_stages - 1:
+        del text.norm, text.hc_head, model.lm_head
+    if layout.pipeline > 0:  # an export that reads another pipeline's copy shows
+        for tensor in model.parameters():
+            tensor.data = tensor.data + 1
+    owners = _EXPERTS // _OWNERS
+    held = [e for owner in range(ep_rank, _OWNERS, _EP) for e in range(owner * owners, (owner + 1) * owners)]
+    _shard_experts(model, ep_rank, held)
+    # The order apply_expert_placement records when it loads such a stage.
+    slots = expert_placement.inverse(torch.tensor(expert_placement.virtual_host_slots(_EXPERTS, _EP, _OWNERS // _EP)))
+    for name, tensor in model.named_parameters():
+        if ".experts." in name:
+            setattr(tensor, expert_placement._SLOT_ATTR, slots)
+    return model
+
+
+def _layout(rank, cuts, sp):
+    pipeline, stage = rank // (len(cuts) * sp), rank // sp % len(cuts)
+    start = sum(cuts[:stage])
+    return SimpleNamespace(
+        num_stages=len(cuts), stage=stage, num_pipelines=dist.get_world_size() // (len(cuts) * sp), pipeline=pipeline,
+        layers=range(start, start + cuts[stage]), sp_rank=rank % sp, sp_size=sp,
+    )  # fmt: skip
+
+
+def _register(model):
+    from arctic_platform.model import weight_export
+    from arctic_platform.model.implementations.glm53.deepspeed_integration import (
+        _build_iter_full_hf_weights_with_auxiliary,
+    )
+    from arctic_platform.model.implementations.moe.vllm_weights import build_iter_full_vllm_weights
+
+    weight_export.register_weight_export(
+        model,
+        weight_export.WeightExportContract(
+            hf=_build_iter_full_hf_weights_with_auxiliary, vllm=build_iter_full_vllm_weights
+        ),
+    )
+    return model
+
+
+def _stream(model, weight_format, *, slow=False):
+    from arctic_platform.model.weight_export import iter_model_weights
+
+    checkpoint = dict(include_skipped=True) if weight_format == "hf" else {}
+    for name, tensor in iter_model_weights(
+        model, weight_format, is_master=dist.get_rank() == 0, is_zero3=False, **checkpoint
+    ):
+        if slow and name.endswith("norm.weight"):
+            time.sleep(0.05)
+        yield name, tensor
+        del tensor
+
+
+def _assert_same(actual, expected):
+    assert [name for name, _ in actual] == [name for name, _ in expected]
+    for (name, got), (_, wanted) in zip(actual, expected, strict=True):
+        assert (got.dtype, got.shape, got.device) == (wanted.dtype, wanted.shape, wanted.device), name
+        assert torch.equal(
+            got.contiguous().view(-1).view(torch.uint8), wanted.contiguous().view(-1).view(torch.uint8)
+        ), name
+
+
+def _entry(rank, world, worker, args, tmp, results):
+    import sys
+
+    import deepspeed.utils.groups as ds_groups
+
+    torch.set_num_threads(1)
+    os.environ.update(GLOO_SOCKET_IFNAME="lo")
+    dist.init_process_group(
+        "gloo", store=dist.FileStore(f"{tmp}/store", world), rank=rank, world_size=world, timeout=timedelta(seconds=60)
+    )
+    try:
+        groups = [dist.new_group(list(range(start, start + _EP))) for start in range(0, world, _EP)]
+        ds_groups._EXPERT_PARALLEL_GROUP[f"ep_size_{_EP}"] = groups[rank // _EP]
+        stages = SimpleNamespace(layout=None)
+        try:
+            from arctic_platform.model.parallel import stages as module
+        except ImportError:
+            module = sys.modules["arctic_platform.model.parallel.stages"] = type(sys)("stages")
+        module.current_layout = lambda: stages.layout
+        results[rank] = worker(rank, stages, *args)
+        dist.barrier()  # a rank that leaves first would close its connections under the others
+    except BaseException:
+        results.setdefault("first failure", traceback.format_exc())  # the others fail on its closed connections
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def _run(worker, tmp_path, world, *args):
+    results = mp.Manager().dict()
+    try:
+        mp.spawn(_entry, args=(world, worker, args, str(tmp_path), results), nprocs=world, join=True)
+    except mp.ProcessRaisedException:
+        pytest.fail(results["first failure"])
+    return dict(results)
+
+
+def _watch_memory(model):
+    """Record in ``held`` each unit start and each receive at which an earlier exported tensor is alive."""
+    import arctic_platform.model.implementations.moe.deepspeed_integration as integration
+    from arctic_platform.model.implementations.moe import expert_placement
+    from arctic_platform.model.implementations.moe import stage_export
+
+    own = {p.untyped_storage().data_ptr() for p in [*model.parameters(), *model.buffers()]}
+    live, seen = [], dict(gathered=0, sent=0, received=0, held=[])
+
+    def track(tensor):
+        if tensor is not None and tensor.untyped_storage().data_ptr() not in own:
+            live.append(StorageWeakRef(tensor.untyped_storage()))
+
+    def check(what):
+        live[:] = [ref for ref in live if not ref.expired()]
+        if live:
+            seen["held"].append(f"{what} holding {len(live)} earlier tensors")
+
+    def wrap(owner, name, kind, before, result):
+        original = getattr(owner, name)
+
+        def wrapped(*args, **kwargs):
+            before(*args)
+            seen[kind] += 1
+            value = original(*args, **kwargs)
+            if result:
+                track(value)
+            return value
+
+        setattr(owner, name, wrapped)
+
+    export = stage_export.iter_staged_export
+
+    def staged(model, layout, by_layer, export_layer):
+        def one_layer(index, tensors):
+            check(f"starts unit {index}")
+            yield from export_layer(index, tensors)
+
+        return export(model, layout, by_layer, one_layer)
+
+    integration.iter_staged_export = stage_export.iter_staged_export = staged
+    wrap(expert_placement, "cat_expert_shards", "gathered", lambda *_: None, True)
+    wrap(integration, "_gather_ep_weight_to_cpu", "gathered", lambda *_: None, True)
+    wrap(stage_export, "_send", "sent", track, False)
+
+    wrap(stage_export, "_receive", "received", lambda *_: check("receives a tensor"), True)
+    return seen
+
+
+def _compare(rank, stages, cuts, sp, piece_bytes):
+    from arctic_platform.model.implementations.moe import stage_export
+
+    stage_export._PIECE_BYTES = piece_bytes
+    whole = _whole_model()
+    per, ep_rank = _EXPERTS // _EP, rank % _EP
+    contiguous = list(range(ep_rank * per, (ep_rank + 1) * per))
+    unstaged = _register(_shard_experts(copy.deepcopy(whole), ep_rank, contiguous))
+    layout = _layout(rank, cuts, sp)
+    staged = _register(_stage_model(whole, layout, rank % _EP))
+    counts = {}
+    for weight_format in ("vllm", "hf"):
+        stages.layout = None
+        expected = list(_stream(unstaged, weight_format))
+        stages.layout = layout
+        actual = list(_stream(staged, weight_format, slow=True))
+        if rank == 0:
+            assert len({tensor.dtype for _, tensor in expected}) > 1
+            _assert_same(actual, expected)
+        else:
+            assert actual == expected == []
+        counts[weight_format] = len(actual)
+    seen = _watch_memory(staged)
+    for weight_format in ("vllm", "hf"):
+        for _, tensor in _stream(staged, weight_format, slow=True):
+            del tensor
+    return counts, seen
+
+
+@pytest.mark.parametrize(
+    "world, cuts, sp, piece_bytes",
+    [(12, (3, 1, 2), 2, 1 << 26), (8, (1, 5), 4, 24)],
+    ids=["two pipelines of three stages", "stages wider than an expert group, sent in pieces"],
+)
+def test_staged_export_is_the_unstaged_stream_one_unit_at_a_time(tmp_path, world, cuts, sp, piece_bytes):
+    results = _run(_compare, tmp_path, world, cuts, sp, piece_bytes)
+    masters = [stage * sp for stage in range(len(cuts))]
+    assert min(results[0][0].values()) > _LAYERS
+    assert results[0][1]["received"] > 0
+    for rank, (_, seen) in results.items():
+        assert (seen["sent"] > 0) == (rank in masters[1:]), rank
+        assert seen["held"] == [], rank
+
+
+def _failure(rank, stages, monkeypatch, kind, weight_format):
+    from arctic_platform.model.weight_export import CollectiveWeightExportError
+
+    layout = stages.layout = _layout(rank, (2, 3, 1), 2)
+    keep = {
+        "missing middle": {1: [2, 4]},
+        "missing tail": {2: []},
+        "duplicate layer": {2: [4, 5]},
+    }.get(kind, {})
+    whole = _whole_model()
+    model = _stage_model(whole, layout, rank % _EP, keep.get(layout.stage))
+    if kind == "duplicate name" and layout.stage == 1:
+        model.model.language_model.norm = copy.deepcopy(whole.model.language_model.norm)
+    if kind == "no head" and layout.stage == 2:
+        del model.model.language_model.norm, model.model.language_model.hc_head, model.lm_head
+    if kind == "short layout":  # every stage delivers what the layout says, but the layout misses the last layer
+        layout.layers = range(min(layout.layers.start, 5), min(layout.layers.stop, 5))
+        if layout.stage == 2:
+            model.model.language_model.layers = nn.ModuleDict()
+    if kind in ("conversion", "repeated output") and layout.stage == 1:
+        from arctic_platform.model.implementations.glm53 import vllm_weights
+
+        def broken(layer_sd, layer_idx, **_):
+            if kind == "conversion":
+                raise RuntimeError(f"cannot convert {layer_idx}")
+            layer_sd["lm_head.weight"] = torch.zeros(1)
+
+        monkeypatch.setattr(vllm_weights, "convert_glm5_next_layer_to_vllm", broken)
+        monkeypatch.setattr(type(model), "convert_layer_to_hf", staticmethod(broken))
+    names = []
+    try:
+        for name, _ in _stream(_register(model), weight_format):
+            names.append(name)
+    except CollectiveWeightExportError as exc:
+        return names, str(exc)
+    return names, None
+
+
+_FAILURES = {
+    "missing middle": "no stage holds layers [3]",
+    "missing tail": "no stage holds layers [5]",
+    "short layout": "no stage holds layers [5]",
+    "no head": "the last stage holds no tensor outside the layers",
+    "duplicate layer": "model.language_model.layers.4.self_attn",
+    "duplicate name": "model.language_model.norm.weight",
+    "conversion": "stage 1, layer 2: RuntimeError: cannot convert 2",
+    "repeated output": "stage 1, layer 2: exported twice: [",
+}
+
+
+def _failures(rank, stages):
+    # One set of processes: each refusal must leave the group usable for the next export.
+    results = {}
+    for kind in _FAILURES:
+        for weight_format in ("vllm", "hf"):
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                results[kind, weight_format] = _failure(rank, stages, monkeypatch, kind, weight_format)
+    return results
+
+
+def test_staged_export_fails_on_every_rank_and_names_the_layer(tmp_path):
+    results = _run(_failures, tmp_path, 6)
+    for (kind, weight_format), (names, error) in results[0].items():
+        assert _FAILURES[kind] in (error or "no error"), (kind, weight_format)
+        assert kind in ("conversion", "repeated output") or names == [], kind  # refused before any tensor
+        for rank in range(1, 6):
+            # A checkpoint's peers return, to reach the writer's status barrier; a weight sync's raise.
+            expected = ([], error if weight_format == "vllm" else None)
+            assert results[rank][kind, weight_format] == expected, (kind, weight_format, rank)
+
+
+def _dense_shards(rank, stages, cuts, sp):
+    import deepspeed.utils.groups as ds_groups
+
+    from arctic_platform.model.implementations.moe.dense_shard import install_dense_shards
+
+    whole = _whole_model()
+    layout = stages.layout = _layout(rank, cuts, sp)
+    streams = []
+    for sharded in (False, True):
+        model = _register(_stage_model(whole, layout, rank % _EP))
+        if sharded:
+            stages.layout = None  # the groups of the shards are not under test
+            ds_groups._EXPERT_PARALLEL_GROUP.clear()  # registered again, with their ranks
+            layers = [layer.mlp for layer in model.model.language_model.layers.values()]
+            assert install_dense_shards(model, layers, group_size=_EP)
+            stages.layout = layout
+        streams.append(list(_stream(model, "vllm")))
+    if rank == 0:
+        _assert_same(streams[1], streams[0])
+    return len(streams[1])
+
+
+def test_staged_export_reads_node_shards_of_dense_weights(tmp_path):
+    assert _run(_dense_shards, tmp_path, 4, (4, 2), 2)[0] > _LAYERS
