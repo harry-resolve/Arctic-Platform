@@ -474,8 +474,12 @@ def wait_for_export_collective(tensor: torch.Tensor) -> None:
     contributes shards to the master's export would queue every collective of the export at once while the master
     converts and sends layer by layer, so any export longer than the group timeout aborts the job.
     """
+    from arctic_platform.model.implementations.moe.stage_export import wait_for_stream
+
     if tensor.is_cuda:
-        torch.cuda.current_stream(tensor.device).synchronize()
+        stream = torch.cuda.current_stream(tensor.device)
+        if not wait_for_stream(stream):
+            stream.synchronize()
 
 
 def _gather_ep_shards(parameter: Any) -> list[torch.Tensor]:

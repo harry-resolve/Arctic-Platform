@@ -156,13 +156,17 @@ def _assert_same(actual, expected):
         ), name
 
 
-def _entry(rank, world, worker, args, tmp, results):
+def _entry(rank, world, worker, args, tmp, results, timeout=60):
     import deepspeed.utils.groups as ds_groups
 
     torch.set_num_threads(1)
     os.environ.update(GLOO_SOCKET_IFNAME="lo")
     dist.init_process_group(
-        "gloo", store=dist.FileStore(f"{tmp}/store", world), rank=rank, world_size=world, timeout=timedelta(seconds=60)
+        "gloo",
+        store=dist.FileStore(f"{tmp}/store", world),
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=timeout),
     )
     try:
         groups = [dist.new_group(list(range(start, start + _EP))) for start in range(0, world, _EP)]
@@ -178,10 +182,10 @@ def _entry(rank, world, worker, args, tmp, results):
         dist.destroy_process_group()
 
 
-def _run(worker, tmp_path, world, *args):
+def _run(worker, tmp_path, world, *args, entry=_entry):
     results = mp.Manager().dict()
     try:
-        mp.spawn(_entry, args=(world, worker, args, str(tmp_path), results), nprocs=world, join=True)
+        mp.spawn(entry, args=(world, worker, args, str(tmp_path), results), nprocs=world, join=True)
     except mp.ProcessRaisedException:
         pytest.fail(results["first failure"])
     return dict(results)
@@ -377,6 +381,99 @@ def test_staged_export_fails_on_every_rank_and_names_the_layer(tmp_path):
             # A checkpoint's peers return, to reach the writer's status barrier; a weight sync's raise.
             expected = ([], error if weight_format == "vllm" else None)
             assert results[rank][kind, weight_format] == expected, (kind, weight_format, rank)
+
+
+_GROUP_TIMEOUT = 15
+
+
+def _interrupted(rank, stages, kind, weight_format):
+    """Error and seconds of an export that one rank leaves while the others are still in it."""
+    layout = stages.layout = _layout(rank, (2, 2, 2), 2)
+    model = _stage_model(_whole_model(), layout, rank % _EP)
+    _register(model)
+    if kind == "gather" and rank == 2:
+        calls, original = [], dist.all_gather
+
+        def fails_between_two_gathers(*args, **kwargs):
+            calls.append(None)
+            if len(calls) == 2:
+                raise RuntimeError("no memory for a shard")
+            return original(*args, **kwargs)
+
+        dist.all_gather = fails_between_two_gathers
+    started = time.monotonic()
+    try:
+        for name, _ in _stream(model, weight_format):
+            if kind in name:
+                raise RuntimeError("the sampler is gone")
+    except Exception as exc:
+        return str(exc), time.monotonic() - started
+    return None, time.monotonic() - started
+
+
+def _interrupted_entry(rank, world, worker, args, tmp, results):
+    try:
+        _entry(rank, world, worker, args, tmp, results, timeout=_GROUP_TIMEOUT)
+    except RuntimeError:
+        if rank not in results:  # else only the closing barrier failed, on the transfers the export left
+            raise
+
+
+@pytest.mark.parametrize("weight_format", ["vllm", "hf"])
+@pytest.mark.parametrize(
+    "kind, blocked, reason",
+    [
+        ("layers.0.", [1], "stage 0, layer 0: rank 0's caller stopped reading"),
+        ("layers.2.", [2, 3], "stage 1, layer 2: rank 0's caller stopped reading"),
+        ("gather", [3], "stage 1, layer 2: RuntimeError: no memory for a shard"),
+    ],
+    ids=["reader of its own stage", "reader of another stage", "master between two gathers"],
+)
+def test_a_rank_that_leaves_the_export_ends_it_on_every_rank(tmp_path, kind, blocked, reason, weight_format):
+    """``blocked`` ranks may sit in a CPU collective, which only the group's timeout ends."""
+    results = _run(_interrupted, tmp_path, 6, kind, weight_format, entry=_interrupted_entry)
+    for rank in range(6):
+        error, seconds = results[rank]
+        assert seconds < (2 * _GROUP_TIMEOUT if rank in blocked else _GROUP_TIMEOUT / 2), rank
+        if rank == 0:
+            assert (reason if kind == "gather" else "the sampler is gone") in error
+        elif weight_format == "hf":
+            assert error is None, rank  # a checkpoint's peers return, to reach the writer's status barrier
+        elif rank not in blocked and kind != "layers.2.":
+            assert reason in error, rank
+        elif rank not in blocked:  # tensors this small need no receiver: a rank may be through before rank 0 stops
+            assert error is None or reason in error, rank
+    if kind == "gather" and weight_format == "vllm":
+        assert reason in results[2][0]
+
+
+def test_a_wait_for_a_gpu_transfer_ends_on_a_failure_and_on_the_timeout(monkeypatch):
+    from arctic_platform.model.implementations.moe import stage_export
+    from arctic_platform.model.weight_export import CollectiveWeightExportError
+    from arctic_platform.model.weight_export import wait_for_export_collective
+
+    store = dist.HashStore()
+    monkeypatch.setattr(dist.distributed_c10d, "_get_default_store", lambda: store)
+    monkeypatch.setattr(stage_export, "_FAILURE_CHECK_SECONDS", 0.01)
+    synchronized, finished = [], []
+    stream = SimpleNamespace(query=lambda: bool(finished), synchronize=lambda: synchronized.append(True))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: stream)
+    tensor = SimpleNamespace(is_cuda=True, device="cuda:0")
+
+    wait_for_export_collective(tensor)
+    assert synchronized == [True]  # not a staged export: as before
+    failures = stage_export._Failures(1)
+    monkeypatch.setattr(stage_export, "_running", failures)
+    store.set_timeout(timedelta(seconds=0.05))
+    with pytest.raises(CollectiveWeightExportError, match="no answer within"):
+        wait_for_export_collective(tensor)
+    failures.publish("the first failure")
+    failures.publish("a later failure")
+    with pytest.raises(CollectiveWeightExportError, match="the first failure"):
+        wait_for_export_collective(tensor)
+    finished.append(True)
+    wait_for_export_collective(tensor)
+    assert synchronized == [True]
 
 
 def _dense_shards(rank, stages, cuts, sp):
