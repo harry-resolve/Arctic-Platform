@@ -901,7 +901,7 @@ class RouterReplayGroup:
                 logger.warning("router-replay: content NOT checked; ranks %s run without the check", without[:16])
             else:
                 # Every rank's token: after a gather that timed out, a rank can see rank 0's old manifest among new ones.
-                digest_key = f"router_replay/sha256/{hashlib.sha256(' '.join(tokens).encode()).hexdigest()}"
+                digest_key = "router_replay/sha256/" + hashlib.sha256(" ".join(tokens).encode()).hexdigest()
         return plan, missing, rounds, abort_key, digest_key
 
     # ------------------------------------------------------------------
