@@ -83,7 +83,7 @@ class _Failures:
             if now - checked >= _FAILURE_CHECK_SECONDS:
                 checked = now
                 self.check()
-                if now - started > self.store.timeout.total_seconds():
+                if now - started > self.store.timeout.total_seconds() and not done():
                     raise CollectiveWeightExportError(f"staged weight export: no answer within {self.store.timeout}")
             time.sleep(poll_seconds)
 

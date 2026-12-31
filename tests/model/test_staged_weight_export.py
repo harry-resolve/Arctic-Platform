@@ -17,6 +17,7 @@
 rank 0 yields the stream the unstaged model yields, or every rank raises."""
 
 import copy
+import itertools
 import os
 import time
 import traceback
@@ -489,6 +490,8 @@ def test_a_wait_for_a_gpu_transfer_ends_on_a_failure_and_on_the_timeout(monkeypa
     store.set_timeout(timedelta(seconds=0.05))
     with pytest.raises(CollectiveWeightExportError, match="no answer within"):
         wait_for_export_collective(tensor)
+    answers = itertools.chain([False, False], itertools.repeat(True))  # the last answer comes in as the time runs out
+    failures.wait(lambda: next(answers), poll_seconds=0.1)
     failures.publish("the first failure")
     failures.publish("a later failure")
     with pytest.raises(CollectiveWeightExportError, match="the first failure"):
