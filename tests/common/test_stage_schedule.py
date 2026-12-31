@@ -40,6 +40,7 @@ from arctic_platform.testing_utils import is_deepspeed_available
 from arctic_platform.testing_utils import reserve_free_port
 from arctic_platform.testing_utils import torch_assert_equal
 
+_DEADLINE_SECONDS = 90  # for all ranks together, several times what they need; below the groups' own timeout
 _WORLD, _LAYERS, _STREAMS, _HIDDEN, _VOCAB = 4, 8, 4, 16, 32
 _LENGTHS = (5, 9, 2, 7, 12, 1, 6)
 _SLOW = 3  # the pack whose forward takes longer on stage 0 in the timing test
@@ -547,23 +548,24 @@ def _rank_main(rank, port, root):
     else:
         dist.init_process_group("gloo", timeout=timedelta(seconds=120))
     results = {}
-    for name, (num_stages, sp_size) in _CASES.items():
-        results[name] = _plain_case(rank, num_stages, sp_size)
+
+    def run(name, case, *args, **kwargs):
+        with open(f"{root}/at{rank}", "w") as f:
+            f.write(str(name))
+        results[name] = case(rank, *args, **kwargs)
         _reset()
+
+    for name, (num_stages, sp_size) in _CASES.items():
+        run(name, _plain_case, num_stages, sp_size)
     if is_deepspeed_available():
         for name, once_per_request in _ZERO_CASES.items():
-            results[name] = _deepspeed_case(rank, once_per_request)
-            _reset()
-            results["late failure", name] = _late_failure_case(rank, once_per_request)
-            _reset()
-    results["phases"] = _phase_case(rank, slow=False)
-    results["slow"] = _phase_case(rank, slow=True)
-    _reset()
-    results["disagreement"] = _disagreement_cases(rank)
-    _reset()
-    results["absent"] = _absent_case(rank)
-    _reset()
-    results["failure"] = _failure_case(rank)
+            run(name, _deepspeed_case, once_per_request)
+            run(("late failure", name), _late_failure_case, once_per_request)
+    run("phases", _phase_case, slow=False)
+    run("slow", _phase_case, slow=True)
+    run("disagreement", _disagreement_cases)
+    run("absent", _absent_case)
+    run("failure", _failure_case)
     torch.save(results, f"{root}/rank{rank}.pt")
     dist.barrier()
     os._exit(0)  # transfers left by the failure cases hold gloo's threads
@@ -575,10 +577,12 @@ def ranks(tmp_path_factory):
     port = reserve_free_port(get_unique_port_number() + 1, span=7)
     with mock.patch.dict(os.environ, DS_ACCELERATOR="cpu", CUDA_VISIBLE_DEVICES=""):
         context = torch.multiprocessing.spawn(_rank_main, args=(port, str(root)), nprocs=_WORLD, join=False)
-        deadline = time.monotonic() + 240
+        deadline = time.monotonic() + _DEADLINE_SECONDS
         try:
             while not context.join(timeout=5):
-                assert time.monotonic() < deadline, "the ranks did not finish"
+                if time.monotonic() > deadline:
+                    at = [path.read_text() for path in sorted(root.glob("at*"))]
+                    pytest.fail(f"the ranks hang; rank by rank they are in the case {at}")
         finally:
             for process in context.processes:
                 if process.is_alive():
