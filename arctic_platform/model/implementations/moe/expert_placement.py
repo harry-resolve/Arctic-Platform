@@ -40,6 +40,7 @@ object: ``{"ep_size": ep, "gpus_per_node": g
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import socket
@@ -177,13 +178,58 @@ def _check_nodes(spec: dict, group, device: torch.device, logger) -> None:
         )
 
 
+def _slot_order(layer: int, row: list[int], num_experts: int, ep: int, spec: dict, virtual_hosts: int) -> list[int]:
+    """The logical expert of every slot of ``layer``, from its checked placement row."""
+    if sorted(row) != list(range(num_experts)):
+        raise ValueError(f"expert placement row of layer {layer} is not a permutation of {num_experts} experts")
+    if int(spec.get("ep_size", ep * virtual_hosts)) != ep * virtual_hosts:
+        raise ValueError(
+            f"the expert placement was fitted for EP {spec['ep_size']}, the job runs EP {ep * virtual_hosts}"
+        )
+    if virtual_hosts > 1:
+        # ``row`` is the reproduced group's placement; each rank here holds that of several of its ranks.
+        row = [row[slot] for slot in virtual_host_slots(num_experts, ep, virtual_hosts)]
+    return row
+
+
+def _agree_on_placement(value, moe_layers: dict[int, int], ep: int, virtual_hosts: int) -> None:
+    """Every rank of every stage checks the placement of the whole model, then all compare the result, before any row
+    moves: a rank that failed alone would leave the others in a collective, and copies of an expert placed by different
+    files would share a slot. ``moe_layers`` is ``{layer: experts}``. Collective over the world."""
+    digest, error = "", ""
+    try:
+        spec = read_placement(value) if value else {"layers": {}}
+        rows = {int(layer): row for layer, row in spec["layers"].items()}
+        if unknown := sorted(rows.keys() - moe_layers.keys()):
+            raise ValueError(f"the expert placement places layers {unknown}, which are not MoE layers of this model")
+        order = {
+            layer: _slot_order(layer, rows.get(layer, list(range(count))), count, ep, spec, virtual_hosts)
+            for layer, count in moe_layers.items()
+        }
+        digest = hashlib.sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
+    except Exception as failure:  # reported below, on every rank
+        error = f"{type(failure).__name__}: {failure}"
+    everywhere: list = [None] * dist.get_world_size()
+    dist.all_gather_object(everywhere, (digest, error))
+    if failures := [(rank, text) for rank, (_, text) in enumerate(everywhere) if text]:
+        raise ValueError(f"{len(failures)} ranks refuse the expert placement; rank {failures[0][0]}: {failures[0][1]}")
+    if differ := [rank for rank, (other, _) in enumerate(everywhere) if other != everywhere[0][0]]:
+        raise ValueError(f"the expert placement differs between rank 0 and ranks {differ[:8]}")
+
+
 @torch.no_grad()
-def apply_expert_placement(model: nn.Module, logger=None) -> int:
+def apply_expert_placement(model: nn.Module, logger=None, *, ep_size: int | None = None) -> int:
     """Install the job's placement (``placement_value``) on the loaded model; returns the number of MoE layers placed.
 
     Runs after the expert weights are loaded (contiguous, local tensors) and before PEFT adapters or the optimizer
-    exist, on every rank in lockstep (the weight moves are EP-group collectives)."""
+    exist, on every rank in lockstep (the weight moves are EP-group collectives). ``ep_size`` is needed with stages
+    only: a stage may hold no MoE layer that names it."""
     value, virtual_hosts = placement_value(), _virtual_hosts
+    layout = current_layout()
+    if layout is not None:
+        if ep_size is None:
+            raise ValueError("a stage needs ep_size to place its experts")
+        _agree_on_placement(value, model._whole_model_moe_layers, ep_size, virtual_hosts)
     if not value and virtual_hosts == 1:
         return 0
     from .distributed.expert_parallel import get_ep_group
@@ -192,9 +238,8 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
     spec = read_placement(value) if value else {"layers": {}}
     rows = {int(layer): row for layer, row in spec["layers"].items()}
     layers = _moe_layers(model)
-    layout = current_layout()
-    # A stage checks the whole placement, then places the layers it holds.
-    known = {layer for layer, _ in layers} if layout is None else model._whole_model_moe_layers
+    # A stage has checked the whole placement; it places the layers it holds.
+    known = {layer for layer, _ in layers} if layout is None else set(model._whole_model_moe_layers)
     unknown = sorted(set(rows) - known)
     if unknown:
         raise ValueError(f"the expert placement places layers {unknown}, which are not MoE layers of this model")
@@ -211,19 +256,12 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
             raise RuntimeError(f"layer {layer} is already placed; its rows are no longer in logical order")
         experts = _unwrap_experts(block.experts)
         num_experts = experts.num_experts
-        if sorted(row) != list(range(num_experts)):
-            raise ValueError(f"expert placement row of layer {layer} is not a permutation of {num_experts} experts")
         group = get_ep_group(experts)
         if group is None:
             raise ValueError(f"an expert placement needs expert parallelism; layer {layer} has no EP group")
         ep = dist.get_world_size(group)
-        if int(spec.get("ep_size", ep * virtual_hosts)) != ep * virtual_hosts:
-            raise ValueError(
-                f"the expert placement was fitted for EP {spec['ep_size']}, the job runs EP {ep * virtual_hosts}"
-            )
+        row = _slot_order(layer, row, num_experts, ep, spec, virtual_hosts)
         if virtual_hosts > 1:
-            # ``row`` is the reproduced group's placement; each rank here holds that of several of its ranks.
-            row = [row[slot] for slot in virtual_host_slots(num_experts, ep, virtual_hosts)]
             block.set_virtual_hosts(virtual_hosts, group)
         slot_expert = torch.tensor(row, dtype=torch.long)
         expert_slot = inverse(slot_expert)

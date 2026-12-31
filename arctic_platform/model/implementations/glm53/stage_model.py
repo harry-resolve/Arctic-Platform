@@ -21,6 +21,10 @@ only: vision input is refused) stay on the first stage, the final norm and the L
 
 The hyper-connection streams cross a cut, ``[1, tokens, hc_mult, hidden]`` in BF16. A later stage
 takes them as ``stage_input``, and every stage but the last returns ``{"stage_output": streams}``.
+
+Limits: the router statistics' gate drift is taken on global rank 0, so it covers the first stage's layers only. With
+virtual hosts and FP32 expert weight gradients, the copies of an expert add the same terms as one owner would, but in
+another FP32 order.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.glm5_next import modeling_glm5_next as hf
 
 from arctic_platform.model.implementations.moe.expert_placement import _moe_layers
+from arctic_platform.model.parallel.stages import LAYERS_ENV
 from arctic_platform.model.parallel.stages import StageLayout
 from arctic_platform.model.parallel.stages import requested_layers_per_stage
 from arctic_platform.model.parallel.stages import split_layers
@@ -44,6 +49,11 @@ def _check_cuts(config, layout: StageLayout) -> None:
     text = config.text_config
     if config.tie_word_embeddings or text.tie_word_embeddings:
         raise ValueError("stages need separate embedding and LM head weights; this model ties them")
+    if layout.num_layers != text.num_hidden_layers:  # the same answer on every rank
+        raise ValueError(
+            f"the stages were laid out with {layout.num_layers} layers, but the model has {text.num_hidden_layers}; "
+            f"set {LAYERS_ENV} for a truncated model"
+        )
     ranges = split_layers(text.num_hidden_layers, layout.num_stages, requested_layers_per_stage())
     if ranges[layout.stage] != layout.layers:
         raise ValueError(
@@ -70,7 +80,8 @@ def keep_stage(model: nn.Module, layout: StageLayout) -> None:
     if text._stage_dtype != torch.bfloat16:
         raise NotImplementedError(f"stages support a BF16 model only; got {text._stage_dtype}")
 
-    model._whole_model_moe_layers = {number for number, _ in _moe_layers(model)}  # for apply_expert_placement
+    # Every rank checks the placement of every layer (apply_expert_placement).
+    model._whole_model_moe_layers = {number: block.experts.num_experts for number, block in _moe_layers(model)}
     first_stage = ("model.language_model.embed_tokens.", "model.visual.")
     model._stage_of_end_tensor = {  # for the weight export: every parameter outside the layers
         name: 0 if name.startswith(first_stage) else layout.num_stages - 1

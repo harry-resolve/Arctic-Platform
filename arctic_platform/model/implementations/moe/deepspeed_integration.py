@@ -21,10 +21,12 @@ from arctic_platform.model.implementations.debug.token_combine import maybe_use_
 from arctic_platform.model.implementations.fp8 import carry_keep_fp32
 from arctic_platform.model.implementations.gpu.tiled_mlp import enable_tiled_mlp
 from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import VIRTUAL_OWNERS_ENV
 from arctic_platform.model.parallel.stages import StageLayout
 from arctic_platform.model.parallel.stages import current_layout
 from arctic_platform.model.parallel.stages import virtual_hosts
 
+from . import expert_grad_fp32
 from .config import DISPATCH_EP_BACKENDS
 from .distributed.ep_backend import uses_dispatch_ep
 from .distributed.expert_parallel import DeepEPExpertParallel
@@ -409,6 +411,12 @@ def _log_stage(model: nn.Module, layout: StageLayout, ep_size: int, logger) -> N
         ep_size,
         max(held, default=0),
     )
+    first_rank = layout.stage == layout.pipeline == layout.sp_rank == 0
+    if first_rank and virtual_hosts(ep_size) > 1 and not expert_grad_fp32.enabled():
+        logger.warning(
+            f"{expert_grad_fp32.ENV} is off: every copy of an expert rounds its weight gradient to BF16 on each call. "
+            f"One owner would round the sum of {virtual_hosts(ep_size)} copies once, so small gradients can be lost"
+        )
 
 
 def setup_model_local_no_train(
@@ -432,6 +440,11 @@ def setup_model_local_no_train(
     if layout is not None:
         if adapter.keep_stage is None:
             raise NotImplementedError(f"{STAGES_ENV} does not support {type(model).__name__}")
+        if virtual_hosts(config.ep) > 1 and config.ep_comm_backend != "uccl":
+            raise NotImplementedError(
+                f"{STAGES_ENV} reproduces a larger expert group ({VIRTUAL_OWNERS_ENV}) with the loader option "
+                f"ep_comm_backend='uccl' only; got {config.ep_comm_backend!r}"
+            )
         adapter.keep_stage(model, layout)  # on the meta device: the other stages' parameters are never allocated
     # Read by apply_expert_placement below; a load without stages must not inherit an earlier load's setting.
     configure_virtual_hosts(1 if layout is None else virtual_hosts(config.ep))
@@ -458,7 +471,7 @@ def setup_model_local_no_train(
     count = convert_dtensors_to_local(model)
     logger.info(f"Unwrapped {count} DTensor parameters into local tensors")
     # Before DeepSpeed partitions the experts: their rows, gradients and optimizer state are in placement slot order.
-    apply_expert_placement(model, logger)
+    apply_expert_placement(model, logger, ep_size=None if layout is None else config.ep)
     if layout is not None:
         _log_stage(model, layout, config.ep, logger)
     enable_tiled_mlp(
