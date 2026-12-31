@@ -20,8 +20,8 @@ happens inside a model call on every rank at about the same call, and the collec
 With :data:`ENV` set, the start-up heap is frozen out of the collector's scans, automatic full collections stop, and
 the worker runs one between requests instead: ``DeepSpeedWorker`` after each request (:func:`after_request`), and an
 engine from ``initialize_training_engine``, whoever drives it, after each optimizer step (:func:`install`). Younger
-generations are collected as before. Frozen start-up objects are never collected, so a cycle among them that later
-becomes unreachable keeps its memory until the process exits.
+generations are collected as before. Frozen start-up objects are not collected, so a dropped engine keeps its memory
+until the next engine with an optimizer is built (:func:`release`) or the process exits.
 """
 
 from __future__ import annotations
@@ -39,11 +39,24 @@ _FULL_THRESHOLD = 1 << 30
 
 logger = logging.getLogger(__name__)
 _ON = False
+_CONFIGURED = gc.get_threshold()  # the thresholds from before the policy, while it is on
+
+
+def release() -> None:
+    """Undoes the policy of an earlier engine in this process and collects that engine if its caller dropped it."""
+    global _ON
+    if not _ON:
+        return
+    _ON = False
+    gc.unfreeze()
+    gc.set_threshold(*_CONFIGURED)
+    gc.collect()
 
 
 def after_startup() -> None:
     """Applies the policy once the worker has built its model and engine."""
-    global _ON
+    global _ON, _CONFIGURED
+    release()
     value = os.environ.get(ENV, "0")
     if value not in ("0", "1"):
         raise ValueError(f"{ENV} must be 0 or 1, not {value!r}")
@@ -52,8 +65,8 @@ def after_startup() -> None:
         return
     gc.collect()
     gc.freeze()
-    young, middle, _ = gc.get_threshold()
-    gc.set_threshold(young, middle, _FULL_THRESHOLD)
+    _CONFIGURED = gc.get_threshold()
+    gc.set_threshold(*_CONFIGURED[:2], _FULL_THRESHOLD)
     if sys.version_info >= (3, 14):  # the incremental collector ignores the third threshold
         logger.warning("%s: this interpreter still runs full collections inside calls", ENV)
     logger.info("%s: froze %d start-up objects; full collections run after each request", ENV, gc.get_freeze_count())

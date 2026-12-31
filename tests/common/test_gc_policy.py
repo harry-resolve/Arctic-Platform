@@ -297,3 +297,41 @@ def test_only_the_step_that_ends_the_accumulation_collects(monkeypatch):
     monkeypatch.setenv(gc_policy.ENV, "1")
     engine = _initialize(monkeypatch, _Engine(micro_batches=3))
     assert [_full_collections(engine.step) for _ in range(6)] == [0, 0, 1, 0, 0, 1]
+
+
+def test_a_dropped_engine_is_freed_before_the_next_one_is_built(monkeypatch):
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    last, alive = [lambda: None], []
+
+    def build(**kwargs):
+        alive.append(last[0]() is not None)
+        engine = _Engine()
+        last[0] = weakref.ref(engine)
+        return engine, None, None, None
+
+    monkeypatch.setattr("deepspeed.initialize", build)
+    for _ in range(2):
+        initialize_training_engine(
+            torch.nn.Linear(1, 1),
+            {"train_micro_batch_size_per_gpu": 1},
+            optimizer=OptimizerSettings(name="torch_adamw", fused=False),
+            ep_size=1,
+            mpu=None,
+            model_path="unused",
+            rank=0,
+        )
+        gc.collect()
+        assert last[0]() is not None  # frozen, although nothing outside its own cycle holds it
+    assert alive == [False, False]
+
+
+def test_an_engine_built_with_the_policy_off_gets_the_configured_collector_back(monkeypatch):
+    threshold = gc.get_threshold()
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    for _ in range(2):  # the second one must not take the first one's threshold for the configured one
+        _initialize(monkeypatch, _Engine())
+    raised, frozen = gc.get_threshold(), gc.get_freeze_count()
+    monkeypatch.setenv(gc_policy.ENV, "0")
+    engine = _initialize(monkeypatch, _Engine())
+    assert "step" not in vars(engine) and gc.get_threshold() == threshold != raised
+    assert gc.get_freeze_count() < frozen / 10  # CPython 3.12 keeps its own immortal objects frozen
