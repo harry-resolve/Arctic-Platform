@@ -24,10 +24,21 @@ in the output's own dtype, which is also the dtype autograd gives the gradient. 
 output and receives an older pack's gradient in one paired exchange; after a backward it sends a gradient and receives
 the next pack's input in one. It waits for the whole exchange before it computes again. The exchanges of two
 neighbours match one to one, so no send has to be buffered and one 2-rank group per neighbour pair is enough.
+
+Before the first transfer all ranks of all pipelines compare what they are about to run, once per request. A rank that
+cannot run, or that has other calls than the rest, makes every rank raise the same :class:`StageAgreementError`.
+
+Limit: a failure after that point reaches only ranks that wait for a neighbour stage. It does not reach a rank that
+sits in a collective (of its sequence, expert or data-parallel group, or of the world), it does not cancel a transfer
+that is already posted, and a rank whose last transfer is done no longer looks for it. Such ranks wait until the
+timeout of the process group they wait in: the one given when the group was created, else PyTorch's default for the
+backend (10 minutes for NCCL, 30 for gloo). With NCCL's error handling on, that timeout ends the process. The caller
+must treat the engine as failed on every rank after any error raised here other than the agreement's.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 import time
@@ -55,9 +66,17 @@ _runs = 0
 _failure: str | None = None
 
 
+class StageAgreementError(RuntimeError):
+    """The ranks do not agree to run this request. Raised on every rank, before any transfer: the engine is unchanged
+    and a later schedule may run."""
+
+
 @dataclass
 class StageCall:
-    """One pack. Every stage gets the same calls in the same order.
+    """One pack. Every rank of a pipeline gets the same calls in the same order, and every pipeline as many.
+
+    ``key`` and ``tokens`` say which pack it is, alike on all ranks of the pipeline. They are compared before anything
+    runs, because a stage that ran another pack than its neighbours would not notice.
 
     ``forward_kwargs`` is called once, and this call's forward is the next computation after it: no other call's
     forward or backward runs in between. State that a forward reads, such as the flag that keeps padding out of the
@@ -65,6 +84,8 @@ class StageCall:
     """
 
     index: int
+    key: Any  # the pack's source, such as its number in the request's data; compared by its repr
+    tokens: int  # the pack's length over the whole sequence-parallel group, padding tokens included
     boundary: bool  # the last backward before the optimizer step
     padding: bool  # repeats a pack to keep ranks in step; its loss is scaled by zero, and it runs like any other
     forward_kwargs: Callable[[], dict]
@@ -188,6 +209,42 @@ def _pair_groups(layout: StageLayout) -> dict[tuple[int, int], Any]:
     return _groups
 
 
+def _digest(call: StageCall) -> int:
+    plan = repr((call.key, int(call.tokens), bool(call.padding), bool(call.boundary)))
+    return int.from_bytes(hashlib.blake2b(plan.encode(), digest_size=8).digest(), "big")
+
+
+def _agree(refusal: str | None, plan: list[int], layout: StageLayout) -> None:
+    """Raise the same error on every rank unless all ranks can run, and run matching calls. Collective over the world.
+
+    Every pipeline must run as many calls as the others, because gradients are reduced across pipelines, but only the
+    ranks of one pipeline run the same packs.
+    """
+    every: list = [None] * dist.get_world_size()
+    dist.all_gather_object(every, (refusal, plan))
+    refusals = [f"rank {rank}: {why}" for rank, (why, _) in enumerate(every) if why is not None]
+    if refusals:
+        more = f" (and {len(refusals) - 3} more)" if len(refusals) > 3 else ""
+        raise StageAgreementError(
+            f"{len(refusals)} rank(s) cannot run the stage schedule: {'; '.join(refusals[:3])}{more}"
+        )
+    ranks_by_count: dict[int, list[int]] = {}
+    for rank, (_, calls) in enumerate(every):
+        ranks_by_count.setdefault(len(calls), []).append(rank)
+    if len(ranks_by_count) > 1:
+        counts = "; ".join(f"{count} on ranks {ranks}" for count, ranks in sorted(ranks_by_count.items()))
+        raise StageAgreementError(f"the ranks run different numbers of calls: {counts}")
+    size = layout.num_stages * layout.sp_size
+    for rank, (_, calls) in enumerate(every):
+        first = rank // size * size
+        for position, (mine, wanted) in enumerate(zip(calls, every[first][1])):
+            if mine != wanted:
+                raise StageAgreementError(
+                    f"ranks {first} and {rank} of pipeline {rank // size} run different packs at position {position}: "
+                    "the key, tokens, padding or boundary differs"
+                )
+
+
 def _refuse_unsupported(engine) -> None:
     """Raise for what keeps the state of one forward at a time. Each would mix packs up or fail much later."""
     from arctic_platform.debug import training
@@ -218,6 +275,7 @@ class _Runner:
         self.rank = dist.get_rank() if dist.is_initialized() else 0
         self.groups = _pair_groups(layout) if layout.num_stages > 1 else {}
         self.store = dist.distributed_c10d._get_default_store() if self.groups else None
+        self.run_number = run
         self.failure_key = f"stage_schedule/{run}/failure"
         self.packs: dict[int, _Pack] = {}
         self.input_spec: tuple[torch.dtype, list[int]] | None = None
@@ -251,7 +309,7 @@ class _Runner:
         output, rows = pack.stage_output, pack.kwargs["input_ids"].shape[:2]
         spec = (output.dtype, list(output.shape[2:]))
         if self.output_spec is None:
-            header = [len(self.calls), _DTYPES.index(output.dtype), len(spec[1]), *spec[1]]
+            header = [_DTYPES.index(output.dtype), len(spec[1]), *spec[1]]
             header += [0] * (_HEADER_SIZE - len(header))
             header = torch.tensor(header, dtype=torch.int64, device=self.engine.device)
             self._exchange(self.layout.next_rank, header, None)
@@ -266,9 +324,7 @@ class _Runner:
         header = self._empty((_HEADER_SIZE,), torch.int64)
         self._exchange(self.layout.prev_rank, None, header)
         header = header.tolist()
-        if header[0] != len(self.calls):
-            raise RuntimeError(f"the previous stage runs {header[0]} calls, this stage {len(self.calls)}")
-        self.input_spec = (_DTYPES[header[1]], header[3 : 3 + header[2]])
+        self.input_spec = (_DTYPES[header[0]], header[2 : 2 + header[1]])
 
     # --- steps ---
 
@@ -284,7 +340,8 @@ class _Runner:
             pack = self._start(receive)
             dtype, trailing = self.input_spec
             stage_input = self._empty((*pack.kwargs["input_ids"].shape[:2], *trailing), dtype)
-        self._exchange(self.layout.prev_rank, gradient, stage_input)
+        with phase_timer.phase("previous"):
+            self._exchange(self.layout.prev_rank, gradient, stage_input)
         if receive is not None:
             pack.stage_input = stage_input.requires_grad_()
 
@@ -296,13 +353,38 @@ class _Runner:
             output, pack.stage_output = pack.stage_output, None
         if receive is not None:
             gradient = self._empty(*self.packs[receive].output_like)
-        self._exchange(self.layout.next_rank, output, gradient)
+        with phase_timer.phase("next"):
+            self._exchange(self.layout.next_rank, output, gradient)
         if receive is not None:
             self.packs[receive].received.append(gradient)
 
     def _start(self, position: int) -> _Pack:
-        self.packs[position] = _Pack(self.calls[position].forward_kwargs())
+        call = self.calls[position]
+        kwargs = call.forward_kwargs()
+        length = kwargs["input_ids"].shape[1]
+        if length * self.layout.sp_size != call.tokens:
+            raise RuntimeError(
+                f"input_ids has {length} tokens on each of {self.layout.sp_size} ranks; "
+                f"the call announced {call.tokens}"
+            )
+        self.packs[position] = _Pack(kwargs)
         return self.packs[position]
+
+    def _starts_line(self, kind: str, *packs: int | None) -> bool:
+        """Whether this step is the first for the next forward, or for the next backward when no forward is left."""
+        if kind == "forward":
+            return self.layout.stage == 0
+        if kind == "previous":
+            return packs[1] is not None
+        return kind == "next" and packs[0] is None
+
+    def _phase(self, kind: str, position: int | None):
+        """Names the step on the phase line, and for a forward or backward also its pack."""
+        if kind in ("previous", "next"):
+            return phase_timer.phase("transfer")
+        short, call = {"forward": "fwd", "backward": "bwd"}[kind], self.calls[position]
+        phase_timer.label_call(**{f"{short}_call": call.index, f"{short}_tokens": call.tokens})
+        return phase_timer.phase(short)
 
     def forward(self, position: int) -> None:
         if self.layout.stage == 0:
@@ -336,17 +418,19 @@ class _Runner:
 
     @phase_timer.aborts_call
     def run(self) -> None:
-        """With phase timers on, a line covers one forward and the backward that follows it, of an older pack."""
-        previous_kind = None
+        """With phase timers on, a line covers one cycle: the exchange with the previous stage that receives a pack's
+        input, that pack's forward, the exchange with the next stage and the backward of an older pack. The forward or
+        the backward is absent at the ends of the request. ``transfer`` splits into ``previous`` and ``next``; waiting
+        for a neighbour is inside. ``fwd_call`` and ``bwd_call`` name the packs, ``request`` counts the schedules.
+        """
         step: tuple = ("start",)
         try:
             for step in stage_steps(self.layout.num_stages, self.layout.stage, len(self.calls)):
                 kind, *arguments = step
-                if kind == "forward" or (kind, previous_kind) == ("backward", "backward"):
+                if self._starts_line(*step):
                     phase_timer.begin_call(self.engine)
-                if kind in ("forward", "backward"):
-                    previous_kind = kind
-                with phase_timer.phase({"forward": "fwd", "backward": "bwd"}.get(kind, "transfer")):
+                    phase_timer.label_call(request=self.run_number)
+                with self._phase(kind, arguments[0]):
                     getattr(self, kind)(*arguments)
             phase_timer.end_call()
         except Exception as error:
@@ -367,19 +451,30 @@ class _Runner:
 
 
 def run_stage_schedule(engine, calls: list[StageCall], layout: StageLayout) -> None:
-    """Forward and backward of all ``calls`` through the stages. Every rank calls this with the same calls.
+    """Forward and backward of all ``calls`` through the stages. Every rank calls this, also one without calls.
 
+    Raises :class:`StageAgreementError` on every rank, with nothing run, unless all ranks can run and their
+    calls match.
     Returns after this rank's last backward and the send of its gradient, without another collective: a caller that
     accumulates gradients over the request drains them next.
 
-    An error is raised here, so a caller cleans up around this call. It is also published, and ranks waiting for a
-    neighbour stage raise it too. Ranks blocked inside a collective of their own stage are not reached; the
-    collective's timeout ends those. Transfers may be left half done by an error, so later schedules are refused.
+    A later error is raised here, so a caller cleans up around this call. It is also published, and ranks waiting for
+    a neighbour stage raise it too; the module's docstring says which ranks it does not reach. It may leave transfers
+    half done, so later schedules are refused.
     """
     global _runs, _failure
-    if _failure is not None:
-        raise RuntimeError(f"an earlier stage schedule failed, and its transfers cannot be resumed: {_failure}")
-    _refuse_unsupported(engine)
+    if layout.num_stages == 1:
+        _refuse_unsupported(engine)
+    else:
+        refusal, plan = None, []
+        try:
+            if _failure is not None:
+                raise RuntimeError(f"an earlier schedule failed, and its transfers cannot be resumed: {_failure}")
+            _refuse_unsupported(engine)
+            plan = [_digest(call) for call in calls]
+        except Exception as error:
+            refusal = f"{type(error).__name__}: {error}"
+        _agree(refusal, plan, layout)
     _runs += 1
     try:
         _Runner(engine, calls, layout, _runs).run()

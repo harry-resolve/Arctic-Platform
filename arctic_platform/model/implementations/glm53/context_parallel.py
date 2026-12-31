@@ -100,7 +100,8 @@ def _normalize_cu_seqlens(
 ) -> torch.Tensor:
     if not torch.is_tensor(cu_seqlens) or cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
         raise ValueError("GLM-5.3 packed boundaries must be a one-dimensional tensor with at least two entries")
-    cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32)
+    # A copy: a caller that reuses its tensor for the next pack must not change what a recompute of this one reads.
+    cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32, copy=True)
     if int(cu_seqlens[0]) != 0:
         raise ValueError("GLM-5.3 packed boundaries must start at zero")
     if bool((cu_seqlens[1:] <= cu_seqlens[:-1]).any()):

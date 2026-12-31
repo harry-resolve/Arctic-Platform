@@ -146,12 +146,15 @@ def test_the_tracked_frame_replaces_a_failed_lookup(monkeypatch):
     import arctic_platform.model.implementations.moe.distributed.combine_replay as replay_mod
 
     replay_mod.require_checkpoint_frames()
-    monkeypatch.setattr(replay_mod, "_frame_of_top_hook", lambda: None)
+    monkeypatch.setattr(replay_mod, "_frame_of_top_hook", lambda: (None, True))
+    monkeypatch.setattr(replay_mod, "_frame_lookup_failed", False)
     replay_mod.require_checkpoint_frames()
     test_two_forwards_before_the_first_backward_replay_that_forward()
+    assert not replay_mod._frame_lookup_failed  # the tracked frame was found
     monkeypatch.setattr(replay_mod, "_checkpoint_context", lambda: None)
     with pytest.raises(RuntimeError, match="does not expose checkpoint frames"):
         replay_mod.require_checkpoint_frames()
+    assert replay_mod._frame_lookup_failed
 
 
 @pytest.mark.parametrize("private_lookup", [True, False])

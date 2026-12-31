@@ -79,10 +79,12 @@ def _checkpoint_frame() -> object | None:
     recompute of one call share it, and two calls get two frames, so interleaved forwards do not share a queue.
     When that lookup fails, the recompute detector names the frame.
     """
-    frame = _frame_of_top_hook()
+    frame, missed = _frame_of_top_hook()
     if frame is None:
         context = _checkpoint_context()
         frame = None if context is None else context[0]
+        if frame is None and missed:
+            _mark_frame_lookup_failed()
     return frame
 
 
@@ -106,22 +108,19 @@ def require_checkpoint_frames() -> None:
         )
 
 
-def _frame_of_top_hook() -> object | None:
+def _frame_of_top_hook() -> tuple[object | None, bool]:
+    """The frame in the innermost saved-tensor hook, and whether the lookup failed: a hook without one, or no API."""
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
     if top is None:
-        _mark_frame_lookup_failed()
-        return None
+        return None, True
     try:
         hooks = top(False)
     except (AttributeError, TypeError):
-        _mark_frame_lookup_failed()
-        return None
+        return None, True
     if not hooks:
-        return None
+        return None, False
     frame = _frame_in_closure(hooks[0], set())
-    if frame is None:
-        _mark_frame_lookup_failed()
-    return frame
+    return frame, frame is None
 
 
 def _frame_in_closure(fn: object, seen: set[int]) -> object | None:

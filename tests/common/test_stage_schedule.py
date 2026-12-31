@@ -42,9 +42,12 @@ from arctic_platform.testing_utils import torch_assert_equal
 
 _WORLD, _LAYERS, _STREAMS, _HIDDEN, _VOCAB = 4, 8, 4, 16, 32
 _LENGTHS = (5, 9, 2, 7, 12, 1, 6)
+_SLOW = 3  # the pack whose forward takes longer on stage 0 in the timing test
 _PADDING = 4  # the pack whose loss is scaled by zero
+_REQUESTS = (False, True, True)  # under DeepSpeed: whether a step follows the request
 _WEIGHT = 1e-12  # gradients far below fp16's range, so a narrower format on the way back changes bits
 _LOSS_SCALE = 3.0  # not a power of two, so a scale applied twice or dropped changes bits
+_ZERO_CASES = {"reduced every call": False, "drained every request": True}
 _CASES = {"4 stages": (4, 1), "2 stages, 2 pipelines": (2, 1), "2 stages, 2 ranks each": (2, 2), "1 stage": (1, 1)}
 
 
@@ -246,7 +249,7 @@ class _Engine:
         self.in_flight -= 1
 
 
-def _calls(row_rank: int, outputs: list) -> list[StageCall]:
+def _calls(row_rank: int, outputs: list, sp_size: int = 1) -> list[StageCall]:
     """Packs of ``_LENGTHS`` tokens. ``outputs`` receives the loss and logits of each."""
     calls = []
     for index, length in enumerate(_LENGTHS):
@@ -260,6 +263,8 @@ def _calls(row_rank: int, outputs: list) -> list[StageCall]:
         calls.append(
             StageCall(
                 index=index,
+                key=(row_rank // sp_size, index),  # pipelines run different packs
+                tokens=length * sp_size,
                 boundary=index == len(_LENGTHS) - 1,
                 padding=index == _PADDING,
                 forward_kwargs=lambda ids=ids: {"input_ids": ids[:, :-1]},
@@ -301,7 +306,7 @@ def _plain_case(rank, num_stages, sp_size) -> dict:
     for name, layers in (("whole", range(_LAYERS)), ("staged", _stage_layers(layout))):
         outputs: list = []
         engine = _Engine(_Model(layers))
-        calls = _calls(row_rank, outputs)
+        calls = _calls(row_rank, outputs, sp_size)
         if name == "whole":
             _without_stages(engine, calls)
         else:
@@ -319,11 +324,14 @@ def _plain_case(rank, num_stages, sp_size) -> dict:
     return result
 
 
-def _deepspeed_case(rank) -> dict:
-    """Two pipelines of two stages under a real ZeRO-2 engine with gradient accumulation; the data-parallel group is
-    the stage. The model without stages reduces over the same pairs of ranks."""
+def _deepspeed_case(rank, once_per_request: bool) -> dict:
+    """Two pipelines of two stages under a real ZeRO-2 engine with FP32 gradient accumulation, for three requests; the
+    data-parallel group is the stage. The model without stages reduces over the same pairs of ranks. With
+    ``once_per_request`` gradients are summed on their rank and drained after each request, across two hosts."""
     import deepspeed
     from deepspeed.utils import safe_get_full_grad
+
+    from arctic_platform.common import request_gradient_accumulator as accumulator
 
     layout = _layout(rank, 2, 1)
     pairs = [dist.new_group([stage, stage + 2]) for stage in range(2)]
@@ -340,6 +348,7 @@ def _deepspeed_case(rank) -> dict:
         "train_micro_batch_size_per_gpu": 1,
         "gradient_accumulation_steps": len(_LENGTHS),
         "bf16": {"enabled": True},
+        "data_types": {"grad_accum_dtype": "fp32"},
         # The norm over all stages is not part of the schedule; a clip by one stage's norm would change the step.
         "gradient_clipping": 0.0,
         "zero_optimization": {"stage": 2, "overlap_comm": False},
@@ -349,9 +358,15 @@ def _deepspeed_case(rank) -> dict:
     for name, layers in (("whole", range(_LAYERS)), ("staged", _stage_layers(layout))):
         outputs: list = []
         model = _Model(layers)
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1 / _WEIGHT)
         engine, *_ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
-        calls = _calls(layout.pipeline, outputs)
+        drain = None
+        if once_per_request:
+            with (
+                mock.patch.dict(os.environ, {accumulator.ENV: "host"}),
+                mock.patch.object(accumulator, "_host_name", lambda: f"host{layout.pipeline}"),
+            ):
+                drain = accumulator.install(engine.optimizer, auto_drain=False).drain
         seen, native = [], engine.backward
 
         def backward(loss, engine=engine, seen=seen, native=native, **kwargs):
@@ -359,18 +374,26 @@ def _deepspeed_case(rank) -> dict:
             native(loss, **kwargs)
 
         engine.backward = backward
-        if name == "whole":
-            _without_stages(engine, calls)
-        else:
-            run_stage_schedule(engine, calls, layout)
-        gradients = {n: safe_get_full_grad(p).clone() for n, p in engine.module.named_parameters()}
-        engine.step()
-        weights = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
+        gradients, weights = {}, {}
+        weights["start"] = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
+        for request, steps in enumerate(_REQUESTS):
+            calls = _calls(layout.pipeline + 2 * request, outputs)
+            if name == "whole":
+                _without_stages(engine, calls)
+            else:
+                run_stage_schedule(engine, calls, layout)
+            if drain is not None:
+                drain()
+            for n, p in engine.module.named_parameters():
+                gradients[f"{n} of request {request}"] = safe_get_full_grad(p).clone()
+            if steps:
+                engine.step()
+            weights[request] = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
         result[name] = dict(outputs=outputs, gradients=gradients, weights=weights, seen=seen)
     return result
 
 
-def _phase_case(rank) -> list[dict]:
+def _phase_case(rank, slow: bool) -> list[dict]:
     layout, lines = _layout(rank, 4, 1), []
 
     class Lines(logging.Handler):
@@ -380,8 +403,14 @@ def _phase_case(rank) -> list[dict]:
     logger, handler = logging.getLogger("arctic_platform.debug.phase_timer"), Lines()
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
-    with mock.patch.dict(os.environ, ARCTIC_PHASE_PROFILE="1"):
-        run_stage_schedule(_Engine(_Model(_stage_layers(layout))), _calls(0, []), layout)
+    with mock.patch.dict(os.environ, ARCTIC_PHASE_PROFILE="all"):
+        model = _Model(_stage_layers(layout))
+        if slow and layout.stage == 0:
+            model.register_forward_pre_hook(
+                lambda _module, _args, kwargs: time.sleep(kwargs["input_ids"].shape[1] == _LENGTHS[_SLOW]),
+                with_kwargs=True,
+            )
+        run_stage_schedule(_Engine(model), _calls(0, []), layout)
     logger.removeHandler(handler)
     return lines
 
@@ -391,7 +420,7 @@ def _refusal(engine, calls, layout) -> tuple[str, float]:
     try:
         run_stage_schedule(engine, calls, layout)
     except RuntimeError as error:
-        return str(error), time.monotonic() - start
+        return f"{type(error).__name__}: {error}", time.monotonic() - start
     return "", time.monotonic() - start
 
 
@@ -402,13 +431,59 @@ def _failure_case(rank) -> dict:
     model.failing_length = _LENGTHS[3] if layout.stage == 2 else None
     first = _refusal(_Engine(model), _calls(0, []), layout)
     model.failing_length = None
+    if rank == 0:
+        stage_schedule._failure = None  # as on a rank that was done before the failure and never heard of it
     return {"first": first, "again": _refusal(_Engine(model), _calls(0, []), layout)}
 
 
-def _mismatch_case(rank) -> dict:
-    layout = _layout(rank, 2, 1)
+def _disagreement_cases(rank) -> dict:
+    """Requests that some ranks cannot run or that differ between ranks, then one that is fine, without a reset."""
+    from arctic_platform.model.implementations.moe.distributed import combine_replay
+
+    layout, second = _layout(rank, 2, 1), rank % 2 == 1
+
+    def swapped(calls):
+        calls[0], calls[1] = calls[1], calls[0]
+
+    def other(**fields):
+        return lambda calls: [setattr(calls[1], name, value) for name, value in fields.items()]
+
+    def shorter(count):
+        return lambda calls: calls.__delitem__(slice(count, None))
+
+    # name -> (the ranks that differ, their change to the calls)
+    changes = {
+        "no calls": ({1}, shorter(0)),
+        "fewer calls": ({1, 3}, shorter(4)),
+        "fewer calls in a pipeline": ({2, 3}, shorter(4)),
+        "other order": ({1}, swapped),
+        "other pack": ({3}, other(key="another")),
+        "other width": ({2}, other(tokens=1000)),
+        "padding": ({1}, other(padding=True)),
+        "boundary": ({1}, other(boundary=True)),
+        "evaluation": ({3}, None),
+        "no frames": ({2}, None),
+    }
+    results = {}
+    for name, (ranks, change) in changes.items():
+        calls, model = _calls(0, []), _Model(_stage_layers(layout))
+        model.combine_replay = combine_replay.CombineReplay()
+        if rank in ranks and change is not None:
+            change(calls)
+        model.train(not (name == "evaluation" and rank in ranks))
+        lost = name == "no frames" and rank in ranks
+        with mock.patch.object(
+            combine_replay, "_checkpoint_frame", (lambda: None) if lost else combine_replay._checkpoint_frame
+        ):
+            engine = _Engine(model)
+            results[name] = (*_refusal(engine, calls, layout), len(stage_schedule._groups), len(engine.events))
+    results["then"] = _refusal(_Engine(_Model(_stage_layers(layout))), _calls(0, []), layout)[0]
+    _reset()
     calls = _calls(0, [])
-    return {"first": _refusal(_Engine(_Model(_stage_layers(layout))), calls[: 5 - layout.stage], layout)}
+    if second:  # the same announcement, but another tensor
+        calls[2].forward_kwargs = calls[3].forward_kwargs
+    results["not what was announced"] = _refusal(_Engine(_Model(_stage_layers(layout))), calls, layout)[0]
+    return results
 
 
 def _reset() -> None:
@@ -433,11 +508,13 @@ def _rank_main(rank, port, root):
         results[name] = _plain_case(rank, num_stages, sp_size)
         _reset()
     if is_deepspeed_available():
-        results["deepspeed"] = _deepspeed_case(rank)
-        _reset()
-    results["phases"] = _phase_case(rank)
+        for name, once_per_request in _ZERO_CASES.items():
+            results[name] = _deepspeed_case(rank, once_per_request)
+            _reset()
+    results["phases"] = _phase_case(rank, slow=False)
+    results["slow"] = _phase_case(rank, slow=True)
     _reset()
-    results["mismatch"] = _mismatch_case(rank)
+    results["disagreement"] = _disagreement_cases(rank)
     _reset()
     results["failure"] = _failure_case(rank)
     torch.save(results, f"{root}/rank{rank}.pt")
@@ -465,17 +542,17 @@ def ranks(tmp_path_factory):
 def _assert_same_bits(result) -> None:
     layout, whole, staged = result["layout"], result["whole"], result["staged"]
     last = layout.stage == layout.num_stages - 1
-    assert len(staged["outputs"]) == (len(_LENGTHS) if last else 0)
+    assert len(staged["outputs"]) == (len(whole["outputs"]) if last else 0) and len(whole["outputs"]) >= len(_LENGTHS)
     for (loss, logits), (want_loss, want_logits) in zip(staged["outputs"], whole["outputs"]):
         torch_assert_equal(loss, want_loss)
         torch_assert_equal(logits, want_logits)
     # The parameters of this stage's layers, plus the embedding or the head.
     ends = (layout.stage == 0) + last
-    assert len(staged["gradients"]) == 2 * len(_stage_layers(layout)) + ends
-    for kind in ("gradients", "weights"):
-        for name, tensor in staged.get(kind, {}).items():
-            assert tensor.dtype == whole[kind][name].dtype
-            torch_assert_equal(tensor, whole[kind][name], msg=f"{kind} {name}")
+    requests = len(whole["outputs"]) // len(_LENGTHS)
+    assert len(staged["gradients"]) == (2 * len(_stage_layers(layout)) + ends) * requests
+    for name, tensor in staged["gradients"].items():
+        assert tensor.dtype == whole["gradients"][name].dtype
+        torch_assert_equal(tensor, whole["gradients"][name], msg=f"gradient {name}")
     assert any(gradient.any() for gradient in staged["gradients"].values())
 
 
@@ -494,12 +571,21 @@ def test_boundary_flag_and_packs_in_flight(ranks, case):
 
 
 @pytest.mark.skipif(not is_deepspeed_available(), reason="test requires deepspeed")
-def test_stages_give_the_same_bits_under_zero2(ranks):
+@pytest.mark.parametrize("case", _ZERO_CASES)
+def test_stages_give_the_same_bits_under_zero2(ranks, case):
     for result in ranks:
-        _assert_same_bits(result["deepspeed"])
+        _assert_same_bits(result[case])
+        whole, staged = result[case]["whole"], result[case]["staged"]
         # DeepSpeed sees every backward as the first after a forward, as it does without stages.
-        for name in ("whole", "staged"):
-            assert result["deepspeed"][name]["seen"] == [False] * len(_LENGTHS)
+        assert whole["seen"] == staged["seen"] == [False] * len(_LENGTHS) * len(_REQUESTS)
+        # The sums need more than bf16's bits: they were accumulated in FP32.
+        assert any((g.bfloat16().float() != g).any() for g in staged["gradients"].values())
+        previous = "start"
+        for request, steps in enumerate(_REQUESTS):
+            for name, weight in staged["weights"][request].items():
+                torch_assert_equal(weight, whole["weights"][request][name], msg=f"weight {name}")
+                assert torch.equal(weight, staged["weights"][previous][name]) != steps, name
+            previous = request
 
 
 @pytest.mark.parametrize("case", _CASES)
@@ -515,14 +601,31 @@ def test_a_forward_follows_its_own_kwargs(ranks, case):
 
 
 def test_phase_lines(ranks):
-    """Rank 0 logs a line per forward with the backward after it, then a line per backward that is left."""
-    layout = ranks[0]["4 stages"]["layout"]
-    lines = ranks[0]["phases"]
-    assert layout.stage == 0 and len(lines) == len(_LENGTHS) + 3
-    for number, line in enumerate(lines):
-        assert ("fwd_s" in line) == (number < len(_LENGTHS))
-        assert ("bwd_s" in line) == (number >= 3)
-        assert ("transfer_s" in line) == (number < len(lines) - 1)  # stage 0 sends no gradient on
+    """A line per cycle: a forward, the backward after it, and the exchanges that brought both what they waited for."""
+    for stage, result in enumerate(ranks):
+        lines, ahead, count = result["phases"], 3 - stage, len(_LENGTHS)
+        assert len(lines) == count + ahead
+        assert len({line["request"] for line in lines}) == 1
+        for number, line in enumerate(lines):
+            assert {"call_s", "idle_s", "transfer_s"} <= line.keys()
+            assert ("fwd_s" in line) == (number < count)
+            assert ("bwd_s" in line) == (number >= ahead)
+            forward, backward = line.get("fwd_call"), line.get("bwd_call")
+            assert forward == (number if number < count else None)
+            assert backward == (number - ahead if number >= ahead else None)
+            assert line.get("fwd_tokens") == (None if forward is None else _LENGTHS[forward])
+            assert line.get("bwd_tokens") == (None if backward is None else _LENGTHS[backward])
+            # The previous stage's side: this forward's input, and the gradient that the backward before it left. The
+            # next stage's: this forward's output, and this backward's gradient.
+            assert ("previous" in line["transfer"]) == (stage > 0)
+            assert ("next" in line["transfer"]) == (stage < 3)
+
+
+def test_the_slow_pack_is_on_its_own_line(ranks):
+    """Stage 0 is slow in the forward of one pack: stage 1 waits for it in that pack's line."""
+    waits = [line["transfer"]["previous"] for line in ranks[1]["slow"]]
+    assert waits.index(max(waits)) == _SLOW and max(waits) > 0.5
+    assert ranks[0]["slow"][_SLOW]["fwd_s"] > 0.5
 
 
 def _refused(match, module=None):
@@ -563,9 +666,38 @@ def test_a_failure_reaches_every_rank(ranks):
         assert "failed in forward of call 3, stage 2, rank 2: ValueError: injected failure" in message
         assert (f"stage {rank}, rank {rank}, because another rank failed" in message) == (rank != 2)
         assert seconds < 30
-        assert "an earlier stage schedule failed" in result["failure"]["again"][0]
+        again = result["failure"]["again"][0]  # also on the rank that did not hear of the failure
+        assert "StageAgreementError: 3 rank(s) cannot run" in again and "an earlier schedule failed" in again
 
 
-def test_stages_with_different_numbers_of_calls_are_refused(ranks):
+_DISAGREEMENTS = {
+    "no calls": "different numbers of calls: 0 on ranks [1]; 7 on ranks [0, 2, 3]",
+    "fewer calls": "different numbers of calls: 4 on ranks [1, 3]; 7 on ranks [0, 2]",
+    "fewer calls in a pipeline": "different numbers of calls: 4 on ranks [2, 3]; 7 on ranks [0, 1]",
+    "other order": "ranks 0 and 1 of pipeline 0 run different packs at position 0",
+    "other pack": "ranks 2 and 3 of pipeline 1 run different packs at position 1",
+    "other width": "ranks 2 and 3 of pipeline 1 run different packs at position 1",
+    "padding": "ranks 0 and 1 of pipeline 0 run different packs at position 1",
+    "boundary": "ranks 0 and 1 of pipeline 0 run different packs at position 1",
+    "evaluation": "1 rank(s) cannot run the stage schedule: rank 3: NotImplementedError: stages do not support",
+    "no frames": "1 rank(s) cannot run the stage schedule: rank 2: RuntimeError: combine replay: this PyTorch",
+}
+
+
+@pytest.mark.parametrize("name", _DISAGREEMENTS)
+def test_all_ranks_refuse_a_request_they_do_not_agree_on(ranks, name):
+    messages = {result["disagreement"][name][0] for result in ranks}
+    assert len(messages) == 1 and messages.pop().startswith("StageAgreementError: ")
     for result in ranks:
-        assert "the previous stage runs 5 calls, this stage 4" in result["mismatch"]["first"][0]
+        message, seconds, groups, computed = result["disagreement"][name]
+        assert _DISAGREEMENTS[name] in message and seconds < 30
+        assert groups == computed == 0  # no group was created and nothing ran
+
+
+def test_a_disagreement_does_not_end_the_engine(ranks):
+    assert all(result["disagreement"]["then"] == "" for result in ranks)
+
+
+def test_a_pack_must_have_the_width_it_announced(ranks):
+    for result in ranks:
+        assert "tokens on each of 1 ranks; the call announced 2" in result["disagreement"]["not what was announced"]
