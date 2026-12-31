@@ -10,6 +10,8 @@ same fold in backward.
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import torch
 import torch.nn.functional as F
 
@@ -109,42 +111,10 @@ def gather_token_rows(hidden_states: torch.Tensor, token_indices: torch.Tensor) 
     return _GatherTokenRows.apply(hidden_states, token_indices)
 
 
-def _fold_in_order(parts) -> torch.Tensor:
-    """The parts' sum from zero, in order, in FP32, rounded once to their dtype: a combine kernel's last level."""
+def fold_hosts(parts: Sequence[torch.Tensor]) -> torch.Tensor:
+    """The sums of a token's rows on each virtual host onto one row: the last level of a combine across hosts, which
+    adds from zero, in host order, in FP32 and rounds once to the parts' dtype."""
     total = torch.zeros(parts[0].shape, dtype=torch.float32, device=parts[0].device)
     for part in parts:
         total.add_(part)
     return total.to(parts[0].dtype)
-
-
-class _FanOutHosts(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, hidden_states: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
-        return tuple(hidden_states.view_as(hidden_states) for _ in range(hosts))
-
-    @staticmethod
-    def backward(ctx, *grads: torch.Tensor):
-        return _fold_in_order(grads), None
-
-
-class _FoldHosts(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, *combined: torch.Tensor) -> torch.Tensor:
-        ctx.hosts = len(combined)
-        return _fold_in_order(combined)
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):
-        return (grad,) * ctx.hosts
-
-
-def fan_out_hosts(hidden_states: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
-    """``hidden_states`` once per virtual host. Its gradient is the hosts' gradients folded as ``fold_hosts`` does;
-    autograd would add them in ``hidden_states``' own dtype, in the order they arrive."""
-    return _FanOutHosts.apply(hidden_states, hosts)
-
-
-def fold_hosts(combined: list[torch.Tensor]) -> torch.Tensor:
-    """The virtual hosts' combined rows onto one output: the last level of a combine across hosts, which adds the
-    hosts' sums from zero, in host order, in FP32 and rounds once. Each host's rows have the output's gradient."""
-    return _FoldHosts.apply(*combined)

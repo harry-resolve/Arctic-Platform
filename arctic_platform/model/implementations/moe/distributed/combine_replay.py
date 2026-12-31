@@ -177,5 +177,7 @@ class CombineReplay:
             queue = self._queue(reading=False)
             if queue is None:
                 raise RuntimeError("combine replay: run() before start() on a graph-building forward")
-            queue.append((combined, combined._version))
+            # Detached: the output's graph leads back to this queue's weak key, the checkpoint frame, and would keep
+            # both alive when a recompute fails. The version counter is shared.
+            queue.append((combined.detach(), combined._version))
         return combined

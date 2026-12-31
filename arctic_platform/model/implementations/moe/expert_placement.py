@@ -219,7 +219,7 @@ def apply_expert_placement(model: nn.Module, logger=None) -> int:
         if virtual_hosts > 1:
             # ``row`` is the reproduced group's placement; each rank here holds that of several of its ranks.
             row = [row[slot] for slot in virtual_host_slots(num_experts, ep, virtual_hosts)]
-            block.set_virtual_hosts(virtual_hosts)
+            block.set_virtual_hosts(virtual_hosts, group)
         slot_expert = torch.tensor(row, dtype=torch.long)
         expert_slot = inverse(slot_expert)
         tensors = _expert_tensors(experts, num_experts // ep)

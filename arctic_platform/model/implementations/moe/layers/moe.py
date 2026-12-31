@@ -30,8 +30,6 @@ from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
 from ..routing_weights import apply_routing_weights
 from ..routing_weights import weighted_down_projection
-from ..token_combine import fan_out_hosts
-from ..token_combine import fold_hosts
 from ..ultraep_replicas import frozen_quantized
 
 if TYPE_CHECKING:
@@ -105,6 +103,9 @@ class _SplitHosts(torch.autograd.Function):
     def backward(ctx, *grads):
         return torch.cat(grads), None
 
+
+# Ranks of a host in the expert group that virtual hosts reproduce: its combine rounds once per host of this many.
+HOST_RANKS = 8
 
 # On every weight a virtual host's experts are called with: ``(the rank's Parameter, its first expert here)``. The
 # tensor is ``parameter[first : first + len(tensor)]``.
@@ -1239,12 +1240,12 @@ class MoE(nn.Module):
     def set_use_sonicmoe(self, enabled: bool) -> None:
         self.use_sonicmoe = enabled
 
-    def set_virtual_hosts(self, virtual_hosts: int) -> None:
+    def set_virtual_hosts(self, virtual_hosts: int, group) -> None:
         """Set with the matching slot order: ``expert_placement.configure_virtual_hosts`` does both."""
         self.virtual_hosts = virtual_hosts
-        self._check_virtual_hosts()
+        self._check_virtual_hosts(self.experts.num_experts, group)
 
-    def _check_virtual_hosts(self) -> None:
+    def _check_virtual_hosts(self, num_experts: int, group) -> None:
         from ..expert_replicas import replica_spares
         from ..ultraep_replicas import ultraep_spares
 
@@ -1258,6 +1259,12 @@ class MoE(nn.Module):
             raise NotImplementedError("virtual hosts fix each expert's owner: no expert_replicas or ultraep_spares")
         if self.experts is not _unwrap_experts(self.experts) or frozen_quantized(self.experts):
             raise NotImplementedError("virtual hosts need plain BF16 expert weights: no expert LoRA, FP8 or MXFP4")
+        ranks = group.size()
+        if ranks != HOST_RANKS or num_experts % (ranks * self.virtual_hosts):
+            raise ValueError(
+                f"{num_experts} experts over {self.virtual_hosts} virtual hosts of {HOST_RANKS} ranks do not fit an "
+                f"expert group of {ranks}"
+            )
 
     def _run_local_routed_experts(
         self,
@@ -1299,7 +1306,10 @@ class MoE(nn.Module):
         ``tokens_per_expert`` stay in logical ids."""
         if self.expert_slot is None:
             return selected_experts_indices, num_tokens_per_expert
-        return self.expert_slot[selected_experts_indices], num_tokens_per_expert[self.slot_expert]
+        slots = self.expert_slot[selected_experts_indices]
+        if self.virtual_hosts != 1:
+            slots = slots.masked_fill(selected_experts_indices < 0, -1)  # no expert, not the last one
+        return slots, num_tokens_per_expert[self.slot_expert]
 
     def _run_deepep_routed_experts(
         self,
@@ -1469,17 +1479,18 @@ class MoE(nn.Module):
         host's ranks, the hosts. Rank ``g`` here holds, in order, the experts of the V ranks with its GPU index
         (``expert_placement.virtual_host_slots``). Each virtual host is one ordinary exchange of its own experts,
         which does the first two levels; the token's home folds the V results. In backward the V dispatch gradients
-        fold the same way. A token without experts on a virtual host is not sent there, and adds a zero.
+        fold the same way, and two nodes launch all exchanges in host order (``ucclep.HostExchanges``). A token without
+        experts on a virtual host is not sent there, and adds a zero.
         """
         from ..distributed import ucclep
 
-        self._check_virtual_hosts()
-        hosts, ranks, num_experts = self.virtual_hosts, group.size(), self.experts.num_experts
-        if ranks > 8 or num_experts % (ranks * hosts):
-            raise ValueError(f"{num_experts} experts over {hosts} virtual hosts do not fit an expert group of {ranks}")
-        per_host = num_experts // (ranks * hosts)
-        # The slot's virtual host, and its place among the experts of that host.
-        host_of = slots % (hosts * per_host) // per_host
+        hosts, num_experts = self.virtual_hosts, self.experts.num_experts
+        self._check_virtual_hosts(num_experts, group)
+        if x.dtype != torch.bfloat16:
+            raise NotImplementedError(f"virtual hosts exchange BF16 rows, got {x.dtype}")
+        per_host = num_experts // (group.size() * hosts)
+        # The slot's virtual host (none for -1), and its place among the experts of that host (-1 stays -1).
+        host_of = (slots % (hosts * per_host) // per_host).masked_fill(slots < 0, -1)
         slots = slots // (hosts * per_host) * per_host + slots % per_host
 
         chunk_size = self.deepep_token_chunk_size or x.shape[0]
@@ -1505,21 +1516,23 @@ class MoE(nn.Module):
         if self.combine_replay is not None:
             self.combine_replay.start()
 
-        def run_chunk(hidden, chunk_slots, chunk_hosts, scores):
-            host_inputs = fan_out_hosts(hidden, hosts)
+        def exchange_chunk(hidden, chunk_slots, chunk_hosts, scores):
+            exchanges = ucclep.HostExchanges(hosts)
+            host_inputs, host_scores, tie = ucclep.fan_out_hosts(hidden, scores, exchanges)
 
             def dispatch(host):
                 # A zero weight sends nothing; every weight keeps its top-k column, so its gradient has one source.
                 return ucclep.dispatch_tokens_async(
                     host_inputs[host],
                     chunk_slots,
-                    scores.masked_fill(chunk_hosts != host, 0),
+                    host_scores[host].masked_fill(chunk_hosts != host, 0),
                     num_experts=num_experts // hosts,
                     group=group,
                     score_before_experts=self.score_before_experts,
+                    host_exchange=(exchanges, host),
                 )
 
-            outputs = []
+            edges = [tie]
             pending = dispatch(0)
             for host in range(hosts):
                 following = dispatch(host + 1) if host + 1 < hosts else None
@@ -1529,16 +1542,23 @@ class MoE(nn.Module):
                 rows = (
                     call_experts(*args) if checkpoint_chunks else self._run_local_routed_experts(*args, call_experts)
                 )
-                send = ucclep.release_tokens if replaying else ucclep.combine_tokens
-                outputs.append(send(rows, replace(state, permuted_scores=None)))
+                send = ucclep.release_host_rows if replaying else ucclep.combine_host_rows
+                edges.append(send(rows, replace(state, permuted_scores=None), exchanges, host))
                 pending = following
-            ucclep.sync_combine()
             if self.combine_replay is None:
-                return fold_hosts(outputs)
+                return ucclep.fold_combined_hosts(exchanges, edges)
             # Only the folded rows are kept for the recompute.
             return self.combine_replay.run(
-                lambda: fold_hosts(outputs), lambda combined: ucclep.replayed_fold(combined, outputs)
+                lambda: ucclep.fold_combined_hosts(exchanges, edges),
+                lambda combined: ucclep.replayed_fold(combined, edges),
             )
+
+        def run_chunk(*args):
+            try:
+                return exchange_chunk(*args)
+            except BaseException:
+                ucclep.sync_combine()  # the combines already launched hold tensors until they are waited for
+                raise
 
         folded = []
         for start, end in chunk_bounds:
