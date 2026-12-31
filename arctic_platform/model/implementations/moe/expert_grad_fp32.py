@@ -23,19 +23,31 @@ expert with FP32 output and adds it to ``param._arctic_fp32_grad`` (the paramete
 - Every contribution is added in a node that the backward runs before the weight's gradient node, so the tensor is
   complete when the parameter's hooks and its ``AccumulateGrad`` run. The forward stores nothing on the parameter, so
   a checkpoint's recompute adds nothing.
-- The consumer deletes the attribute. One left by an earlier backward raises at the next contribution.
+- The consumer deletes the attribute. One left by an earlier backward raises at the next contribution. A backward that
+  fails can leave some: whoever catches the error and goes on with the same parameters, as a restore in place does,
+  calls ``discard`` on them first.
+- The consumer takes the tensor in place of the whole gradient, so a tensor hook on the weight (``register_hook``),
+  which could change that gradient, raises. Post-accumulate hooks may be there: ZeRO's are.
 - A recompute that gives the experts other row counts than the forward did raises before anything is stored.
 - A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises.
 
 Limits. Only the accumulation of the products is FP32: their operands are the BF16 rows autograd uses, among them the
 down projection's output gradient times the routing weight, rounded to BF16. A backward for inputs alone
 (``torch.autograd.grad`` of ``x``) runs these nodes without the parameters' hooks, so it leaves the attribute behind
-and the next backward raises.
+and the next backward raises. Only the experts' products are recorded: a loss term that uses an expert weight in
+another way (a penalty on the weight) reaches ``param.grad`` but not the FP32 tensor, and nothing detects it. The same
+holds for a hook on the weight's gradient node that changes the gradient.
+
+Memory. A tensor lives from its weight's first contribution until its consumer deletes it. ZeRO's consumer does so when
+the weight's bucket is reduced, so at most these exist at once: the weights that wait in the bucket and the three of the
+expert layer in backward, four bytes per element. That is four weights if a bucket has room for one of them but not for
+two. The FP32 totals of a call with several dispatch chunks come on top.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from collections.abc import Sequence
 
 import torch
@@ -75,6 +87,13 @@ def _source(weight: torch.Tensor) -> tuple[nn.Parameter, int]:
             f"{tuple(param.shape)} parameter"
         )
     return param, first
+
+
+def discard(params: Iterable[nn.Parameter]) -> None:
+    """Drop the FP32 gradients that a failed backward left on ``params``, so that the next backward can run."""
+    for param in params:
+        if hasattr(param, GRAD_ATTR):
+            delattr(param, GRAD_ATTR)
 
 
 def refuse(what: str) -> None:
@@ -149,6 +168,11 @@ class Fp32GradSink:
                 f"{ENV}=1: a recompute gave the experts {saved_counts.tolist()} rows, the forward "
                 f"{list(self.counts)}: its rows belong to other experts than the gradients do (the recompute must "
                 "replay the routing)"
+            )
+        if self.param._backward_hooks:  # looked up here: a hook may be registered after the forward
+            raise RuntimeError(
+                f"{ENV}=1: a {tuple(self.param.shape)} expert parameter has a tensor hook, which can change its "
+                f"gradient, but {GRAD_ATTR} is used in place of that gradient: remove the hook or unset the switch"
             )
         total = self._total(grad_out.device)
         start = 0

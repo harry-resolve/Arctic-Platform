@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 
-if TYPE_CHECKING:
-    from .expert_grad_fp32 import Fp32GradSink
+from .expert_grad_fp32 import Fp32GradSink
 
 try:
     import triton
