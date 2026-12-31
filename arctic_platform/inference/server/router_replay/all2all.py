@@ -172,6 +172,12 @@ class _TransferOp:
         return (*self.transfer_shape[:-1], self.transfer_shape[-1] * self.dtype.itemsize)
 
 
+def _clipped(token_range: tuple[int, int], length: int) -> tuple[int, int]:
+    """The part of a requested ``[start, end)`` that a capture of ``length`` positions has."""
+    start = min(max(int(token_range[0]), 0), length)
+    return start, min(max(int(token_range[1]), start), length)
+
+
 def _compute_plan(
     manifests: Sequence[_PerRankManifest],
 ) -> tuple[list[_TransferOp], set[str]]:
@@ -235,8 +241,7 @@ def _compute_plan(
             shape = shape_by_sid[sid]
             token_range = None
             if slicing and m.token_ranges is not None and sid in m.token_ranges:
-                start = min(max(int(m.token_ranges[sid][0]), 0), shape[0])
-                token_range = (start, min(max(int(m.token_ranges[sid][1]), start), shape[0]))
+                token_range = _clipped(m.token_ranges[sid], shape[0])
             plan.append(
                 _TransferOp(
                     sender_rank=sender_rank,
@@ -701,7 +706,7 @@ class RouterReplayGroup:
 
         def run() -> int:
             n = self._run_data_exchange_recv(rounds, cache_rx)
-            self._require_whole_arrivals(plan, cache_rx, token_ranges or {})
+            self._require_whole_arrivals(plan, cache_rx, manifest.token_ranges or {})
             return n
 
         n_recv = self._bounded(abort_key, plan, run)
@@ -1136,8 +1141,8 @@ class RouterReplayGroup:
             if op.recv_rank != self.rank:
                 continue
             whole = op.shape[0]
-            start, end = (0, whole) if op.token_range is None else asked.get(op.sample_id, (0, whole))
-            want = max(min(end, whole) - max(start, 0), 0)
+            start, end = (0, whole) if op.token_range is None else _clipped(asked[op.sample_id], whole)
+            want = end - start
             entry = cache_rx.peek(op.sample_id)
             held = 0 if entry is None else entry["shape"][0]
             if held != want:
