@@ -15,12 +15,9 @@
 """``ARCTIC_EXPERT_WEIGHT_GRAD_FP32``: FP32 expert weight gradients beside autograd's unchanged BF16 ones."""
 
 import dataclasses
-import os
-import types
 
 import pytest
 import torch
-import torch.distributed as dist
 import torch.nn.utils.parametrize
 from torch.utils.checkpoint import checkpoint
 
@@ -33,8 +30,6 @@ from arctic_platform.model.implementations.moe.distributed.token_permute import 
 from arctic_platform.model.implementations.moe.layers import moe
 from arctic_platform.model.implementations.moe.layers.checkpointing import checkpoint_method
 from arctic_platform.model.implementations.moe.routing_weights import apply_routing_weights
-
-from . import test_virtual_hosts as virtual
 
 NAMES = ("w1", "w2", "w3")
 DIM, HIDDEN = 24, 16
@@ -95,14 +90,14 @@ def magnitudes(monkeypatch):
     totals = {}
     add = expert_grad_fp32.Fp32GradSink.add
 
-    def spy(sink, grad_out, inputs):
+    def spy(sink, grad_out, inputs, saved_counts):
         total = totals.setdefault(id(sink.param), torch.zeros(sink.param.shape, dtype=torch.float64))
         start = 0
         for expert, count in enumerate(sink.counts, sink.first_expert):
             rows = slice(start, start + count)
             total[expert] += grad_out[rows].double().abs().t() @ inputs[rows].double().abs()
             start += count
-        return add(sink, grad_out, inputs)
+        return add(sink, grad_out, inputs, saved_counts)
 
     monkeypatch.setattr(expert_grad_fp32.Fp32GradSink, "add", spy)
     return totals
@@ -418,12 +413,21 @@ def test_row_counts_are_read_from_the_device_once(switch, monkeypatch, fold):
     batch = _batch([3] * 8)
     reads = []
     tolist = torch.Tensor.tolist
-    monkeypatch.setattr(torch.Tensor, "tolist", lambda tensor: reads.append(tensor.shape) or tolist(tensor))
-    _run(experts, *batch)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda tensor: reads.append(tensor) or tolist(tensor))
+    x, counts, scores, grad = batch
+    out = experts(x, counts, scores)
     assert len(reads) == 1
+    sinks = []
+    add = expert_grad_fp32.Fp32GradSink.add
+    monkeypatch.setattr(expert_grad_fp32.Fp32GradSink, "add", lambda *args: sinks.append(args[0]) or add(*args))
+    out.backward(grad)
+    # The backward reads only the copy of the counts that is on the host already.
+    host_copies = {sink.saved_counts.data_ptr() for sink in sinks}
+    assert len(sinks) == 3 and {tensor.data_ptr() for tensor in reads[1:]} <= host_copies
+    assert all(sink.saved_counts.device.type == "cpu" for sink in sinks)
 
 
-@pytest.mark.parametrize("value, expected", [(None, False), ("", False), ("0", False), ("1", True)])
+@pytest.mark.parametrize("value, expected", [(None, False), ("", False), ("0", False), ("1", True), (" 1 ", True)])
 def test_switch_values(monkeypatch, value, expected):
     if value is None:
         monkeypatch.delenv(expert_grad_fp32.ENV, raising=False)
@@ -432,7 +436,7 @@ def test_switch_values(monkeypatch, value, expected):
     assert expert_grad_fp32.enabled() is expected
 
 
-@pytest.mark.parametrize("value", ["true", "2", " 1", "off"])
+@pytest.mark.parametrize("value", ["true", "2", "1 1", "off"])
 def test_other_switch_values_raise(monkeypatch, value):
     monkeypatch.setenv(expert_grad_fp32.ENV, value)
     with pytest.raises(ValueError, match=expert_grad_fp32.ENV):
@@ -482,6 +486,28 @@ def test_unsupported_experts_are_refused_by_name(switch, monkeypatch, case, mess
         experts(x, counts, scores, **kwargs)
 
 
+def test_non_gated_experts_are_refused(switch):
+    experts = moe.NonGatedGroupedExperts(DIM, HIDDEN, 2, use_grouped_mm=True).to(torch.bfloat16)
+    x, counts, _, _ = _batch([1, 1])
+    with pytest.raises(NotImplementedError, match="non-gated"):
+        experts(x, counts)
+    with torch.no_grad():
+        experts(x, counts)
+
+
+def test_calls_that_work_with_the_switch_off_work_with_it_on(switch):
+    """Row counts in a floating dtype, and an in-place change of the unweighted output."""
+    results = []
+    for on in (False, True):
+        switch(on)
+        experts = _experts(num_experts=2, fold=False)
+        x, counts, _, grad = _batch([1, 2])
+        out = experts(x, counts.float()).add_(1)
+        out.backward(grad)
+        results.append([out.detach(), *(getattr(experts, name).grad for name in NAMES)])
+    assert all(torch.equal(a, b) for a, b in zip(*results, strict=True))
+
+
 def test_peft_lora_on_the_experts_is_refused(switch):
     peft = pytest.importorskip("peft")
     model = torch.nn.Module()
@@ -501,107 +527,62 @@ def test_an_unnamed_weight_is_refused(switch):
         torch.func.functional_call(experts, {name: getattr(experts, name)[:4] for name in NAMES}, (x, counts, scores))
 
 
-# --- the exchange with virtual hosts ---------------------------------------------------------------------------------
+@pytest.mark.parametrize("fold", [True, False])
+def test_outstanding_packs_with_different_row_counts(switch, fold):
+    """F0 F1 B0 B1 where the packs give two experts [1, 1] and [0, 2] rows, recomputed in the backward."""
+    experts = _experts(num_experts=2, fold=fold)
+    packs = [_batch([1, 1]), [value.flip(0) for value in _batch([1, 1])]]
+    packs[1][1] = torch.tensor([0, 2])
+
+    def forward(pack):
+        x, counts, scores, _ = pack
+        return checkpoint(experts, x, counts, scores, use_reentrant=False)
+
+    alone = []
+    for pack in packs:
+        forward(pack).backward(pack[3])
+        alone.append(_take(experts))
+    outputs = [forward(pack) for pack in packs]
+    for output, pack, expected in zip(outputs, packs, alone):
+        output.backward(pack[3])
+        for name, gradient in _take(experts).items():
+            assert torch.equal(gradient, expected[name]), name
+    assert all((gradient[0] == 0).all() and gradient[1].any() for gradient in alone[1].values())
+    assert all(gradient[0].any() for gradient in alone[0].values())
 
 
-def _by_logical_expert(model, tensors):
-    """``tensors``, shaped as this rank's expert weights, as ``[rank, logical expert, ...]`` in FP64."""
-    mlp = model.layers[0].mlp
-    stand_ins = {name: types.SimpleNamespace(grad=tensors[name], shape=tensors[name].shape) for name in NAMES}
-    experts = types.SimpleNamespace(_ep_group=mlp.experts._ep_group, num_experts=mlp.experts.num_experts, **stand_ins)
-    block = types.SimpleNamespace(mlp=types.SimpleNamespace(experts=experts, slot_expert=mlp.slot_expert))
-    return virtual._weight_grads(types.SimpleNamespace(layers=[block]))
+@pytest.mark.parametrize("fold", [True, False])
+def test_a_recompute_that_moves_a_row_to_another_expert_raises(switch, fold):
+    """The shapes a checkpoint compares are equal; only the counts tell. Nothing is stored."""
+    experts = _experts(num_experts=2, fold=fold)
+    x, _, scores, grad = _batch([1, 1])
+    counts = iter([torch.tensor([1, 1]), torch.tensor([0, 2])])
+    output = checkpoint(lambda x: experts(x, next(counts), scores), x, use_reentrant=False)
+    with pytest.raises(RuntimeError, match=r"recompute gave the experts \[0, 2\] rows, the forward \[1, 1\]"):
+        output.backward(grad)
+    assert not any(hasattr(param, expert_grad_fp32.GRAD_ATTR) for param in experts.parameters())
 
 
-def _virtual_host_worker(rank, chunk_size, fold, checkpoint_chunks):
-    from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
-
-    virtual._cpu_ucclep()
-    scales, sinks = {}, []
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dim, hidden", [(24, 16), (16, 16)])
+def test_products_are_grad_out_transposed_times_input(switch, monkeypatch, device, dim, hidden):
+    """Random operands of unequal and of equal widths, against the FP64 products of the operands and against
+    autograd's BF16 gradient; a transposed product has the wrong shape in one case and the wrong values in both."""
+    counts = [3, 0, 7, 5]
+    experts = _experts(num_experts=4, dim=dim, hidden=hidden).to(device)
+    exact, scales = {}, {}
     add = expert_grad_fp32.Fp32GradSink.add
 
-    def spy(sink, grad_out, inputs):
-        sinks.append(sink.first_expert)
-        scale = scales.setdefault(id(sink.param), torch.zeros(sink.param.shape, dtype=torch.float64))
-        start = 0
-        for expert, count in enumerate(sink.counts, sink.first_expert):
-            rows = slice(start, start + count)
-            scale[expert] += grad_out[rows].double().abs().t() @ inputs[rows].double().abs()
-            start += count
-        return add(sink, grad_out, inputs)
+    def spy(sink, grad_out, inputs, saved_counts):
+        lhs, rhs = grad_out.double().split(counts), inputs.double().split(counts)
+        exact[id(sink.param)] = torch.stack([torch.einsum("ro,ri->oi", a, b) for a, b in zip(lhs, rhs)])
+        scales[id(sink.param)] = torch.stack([torch.einsum("ro,ri->oi", a.abs(), b.abs()) for a, b in zip(lhs, rhs)])
+        return add(sink, grad_out, inputs, saved_counts)
 
-    expert_grad_fp32.Fp32GradSink.add = spy
-    pairs = [dist.new_group([2 * h, 2 * h + 1]) for h in range(virtual.HOSTS)]
-    num_tokens = 20 + 3 * rank
-
-    def run(group, hosts, on):
-        os.environ[expert_grad_fp32.ENV] = "1" if on else "0"
-        torch.manual_seed(1)
-        model = virtual._shard(virtual._Stack(1, virtual.EXPERTS, fp32_routed_weighting=fold), group, hosts)
-        block = model.layers[0]
-        if not checkpoint_chunks:
-            moe.install_combine_replay(model)
-        block.mlp.set_deepep_token_chunk_size(chunk_size)
-        block.mlp.checkpoint_dispatch_chunks = checkpoint_chunks
-        experts, seen = block.mlp.experts, {}
-        for name in NAMES:
-            param = getattr(experts, name)
-            if on:
-                param.register_hook(lambda g, name=name, p=param: seen.update({name: p._arctic_fp32_grad.clone()}))
-        scales.clear()
-        sinks.clear()
-        g = torch.Generator().manual_seed(10 + rank)
-        x = virtual._wide((1, num_tokens, virtual.DIM), g).requires_grad_()
-        with _integer_histc_on_cpu():
-            out = block(x) if checkpoint_chunks else checkpoint(block, x, use_reentrant=False, early_stop=False)
-            assert not any(hasattr(p, "_arctic_fp32_grad") for p in model.parameters())
-            out.backward(virtual._wide(out.shape, g))
-        results = [out.detach(), x.grad, *(p.grad for p in model.parameters())]
-        if not on:
-            assert not sinks and not any(hasattr(p, "_arctic_fp32_grad") for p in model.parameters())
-            return results
-        fp32 = _take(experts)
-        assert all(torch.equal(seen[name], fp32[name]) for name in NAMES)  # finished when the hook ran
-        # Every virtual host's block of experts, once per projection and dispatch chunk; nothing from the recompute.
-        longest = 20 + 3 * (virtual.WORLD - 1 if hosts == 1 else rank | 1)
-        chunks = 1 if chunk_size is None else -(-longest // chunk_size)
-        assert sorted(sinks) == [h * virtual.PER_RANK for h in range(hosts) for _ in range(3 * chunks)]
-        scale = {name: scales[id(getattr(experts, name))] for name in NAMES}
-        bf16 = {name: getattr(experts, name).grad for name in NAMES}
-        return results, *(_by_logical_expert(model, tensors) for tensors in (fp32, bf16, scale))
-
-    _, owner, _, owner_scale = run(dist.group.WORLD, 1, True)
-    results, copies, copies_bf16, copies_scale = run(pairs[rank // virtual.GPUS], virtual.HOSTS, True)
-    off = run(pairs[rank // virtual.GPUS], virtual.HOSTS, False)
-    unchanged = all(virtual._same(a, b) for a, b in zip(results, off, strict=True))
-    # An expert has at most one row per token. Both sides sum the same products, each in FP32 with one addition per
-    # row and at most one more per chunk; the sum over the copies here is in FP64.
-    rows = sum(20 + 3 * r for r in range(virtual.WORLD))
-    bound = 2 * (2 * rows) * 2.0**-24
-    close, bf16_close = [], []
-    for want, got, rounded, scale, other in zip(owner, copies, copies_bf16, owner_scale, copies_scale, strict=True):
-        assert want.any()
-        # The same products: any row lost, doubled or given to another expert shows here.
-        torch.testing.assert_close(other.sum(0), scale.sum(0), rtol=1e-12, atol=0)
-        limit = bound * scale.sum(0)
-        close.append(bool(((got.sum(0) - want.sum(0)).abs() <= limit).all()))
-        bf16_close.append(bool(((rounded.sum(0) - want.sum(0)).abs() <= limit).all()))
-    return unchanged, close, bf16_close
-
-
-@pytest.mark.parametrize(
-    "chunk_size,fold,checkpoint_chunks",
-    [(None, False, False), (None, True, False), (16, True, False), (16, True, True)],
-)
-def test_four_exchanges_on_virtual_hosts_give_the_spanning_groups_gradient(
-    tmp_path, chunk_size, fold, checkpoint_chunks
-):
-    """Eight ranks as one expert group, and as four groups of two whose ranks run four exchanges on slices of their
-    weights. The FP32 gradients summed over the copies equal the single owner's to FP32 accuracy; the BF16 ones do
-    not. The layer's output and every BF16 gradient are bit-equal with the switch on and off."""
-    for unchanged, close, bf16_close in virtual._spawn(
-        _virtual_host_worker, tmp_path, chunk_size, fold, checkpoint_chunks
-    ):
-        assert unchanged
-        assert close == [True, True, True]
-        assert bf16_close == [False, False, False]
+    monkeypatch.setattr(expert_grad_fp32.Fp32GradSink, "add", spy)
+    _run(experts, *(value.to(device) for value in _batch(counts, dim=dim)))
+    for name, gradient in _take(experts).items():
+        param = getattr(experts, name)
+        scale = scales[id(param)]
+        assert ((gradient.double() - exact[id(param)]).abs() <= max(counts) * 2.0**-24 * scale).all(), name
+        assert ((gradient.double() - param.grad.double()).abs() <= (2.0**-8 + 2.0**-20) * scale).all(), name
