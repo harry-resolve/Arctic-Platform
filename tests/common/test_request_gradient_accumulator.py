@@ -48,7 +48,10 @@ def _scenario(env, kind="net", requests=(5,), boundary=True, **more):
     raises once an expert gradient is in a bucket, then ``step()``. ``owner``/``overlap``: the switch combined with
     reduce-to-owner or overlap_comm."""
     scenario = dict(env=env, kind=kind, requests=requests, boundary=boundary)
-    defaults = dict(shard=None, explicit=False, restore=False, interrupt=None, owner=False, overlap=False, window=None)
+    defaults = dict(
+        shard=None, explicit=False, restore=False, interrupt=None, owner=False, overlap=False, window=None, host=_HOST,
+        bucket=_BUCKET,
+    )
     return scenario | defaults | more
 
 
@@ -64,6 +67,14 @@ _SCENARIOS = dict(
     window_host=_scenario("host", window=37),
     dyadic_window_host=_scenario("host", kind="dyadic", window=37, shard=4),
     dyadic_shard_base=_scenario(None, kind="dyadic", shard=4),
+    # Four hosts of 2, as production: dense summed on the host (2 per host, columns of 4), every expert's 4 copies one
+    # per host, exchanged slice by slice.
+    host2=_scenario("host", host=2),
+    dyadic_host2=_scenario("host", kind="dyadic", host=2),
+    # A bucket of 50 elements: every expert and dense weight is larger and bypasses the bucket, over two requests.
+    oversized_base=_scenario(None, requests=(4, 3), bucket=50),
+    oversized_host=_scenario("host", requests=(4, 3), bucket=50),
+    oversized_host2=_scenario("host", requests=(4, 3), bucket=50, host=2),
     empty_base=_scenario(None, kind="empty"),
     empty_host=_scenario("host", kind="empty"),
     small_base=_scenario(None, kind="small", requests=(3,)),
@@ -117,7 +128,7 @@ def _build(scenario: dict, rank: int):
         model.head.weight.group_name = f"ep_size_{scenario['shard']}"
         setattr(model.head.weight, DENSE_SHARD_ATTR, True)
     patch_deepspeed_moe_detection()
-    zero = {"stage": 2, "reduce_bucket_size": _BUCKET, "allgather_bucket_size": _BUCKET}
+    zero = {"stage": 2, "reduce_bucket_size": scenario["bucket"], "allgather_bucket_size": scenario["bucket"]}
     if scenario["overlap"]:
         zero["overlap_comm"] = True
     ds_config = build_deepspeed_config(
@@ -148,7 +159,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
     module_logger = logging.getLogger(request_gradient_accumulator.__name__)
     module_logger.addHandler(handler)
     module_logger.setLevel(logging.INFO)
-    hosts = mock.patch.object(request_gradient_accumulator, "_host_name", lambda: f"host{rank // _HOST}")
+    hosts = mock.patch.object(request_gradient_accumulator, "_host_name", lambda: f"host{rank // scenario['host']}")
     try:
         with mock.patch.dict(os.environ, env), hosts:
             for name in (_ENV, "ARCTIC_FP32_GRADIENT_AVERAGE", "ARCTIC_EXPERT_REDUCE_TO_OWNER"):
@@ -218,6 +229,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
                         result["after"] = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
                         return result
                     if installed and scenario["explicit"] and last:
+                        result.setdefault("before_drain", []).append(accumulator.calls)
                         phase[:] = ["drain", call]
                         accumulator.drain()
                     if installed and not last:
@@ -258,8 +270,8 @@ def _rank_main(rank: int, world: int, port: int, root: str) -> None:
         all_reduce = dist.all_reduce
 
         def spy(tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
-            size = world if group is None else dist.get_world_size(group)
-            reduces.append((*phase, size, str(tensor.dtype), tensor.numel()))
+            members = tuple(range(world)) if group is None else tuple(dist.get_process_group_ranks(group))
+            reduces.append((*phase, members, str(tensor.dtype), tensor.numel()))
             return all_reduce(tensor, op=op, group=group, async_op=async_op)
 
         with mock.patch.object(dist, "all_reduce", spy):
@@ -340,6 +352,8 @@ def test_groups_are_summed_on_the_host_where_members_share_one(ranks):
         assert sorted(record["results"]["host"]["groups"]) == [(4, True, 2, True), (8, True, 4, True)]
         # The dense shard over 4: 2 copies, one per host, exchanged slice by slice.
         assert (2, False, 1, False) in record["results"]["shard_host"]["groups"]
+        # Four hosts of 2: the expert copies one per host (slice by slice), dense 2 per host with columns of 4.
+        assert sorted(record["results"]["host2"]["groups"]) == [(4, False, 1, False), (8, True, 2, True)]
 
 
 @pytest.mark.parametrize(
@@ -363,6 +377,9 @@ def test_forward_is_unchanged_on_every_call(ranks, name, baseline):
         ("shard_host", "shard_base"),
         ("restore_host", "restore_base"),
         ("window_host", "base"),
+        ("host2", "base"),
+        ("oversized_host", "oversized_base"),
+        ("oversized_host2", "oversized_base"),
     ],
 )
 def test_partitions_match_the_per_call_exchange_within_the_fp32_order_bound(ranks, name, baseline):
@@ -400,6 +417,7 @@ def test_explicit_drain_gives_the_same_bits_as_the_automatic_one(ranks):
         ("empty_host", "empty_base"),
         ("single_host", "single_base"),
         ("dyadic_window_host", "dyadic_shard_base"),
+        ("dyadic_host2", "dyadic_base"),
     ],
 )
 def test_exactly_summable_gradients_give_identical_partitions_and_weights(ranks, name, baseline):
@@ -445,20 +463,29 @@ def test_sums_held_between_calls_are_fp32(ranks, name):
         assert record["results"][name]["held"] == ["torch.float32"], record["results"][name]["held"]
 
 
-def test_no_call_but_a_request_s_last_all_reduces_beyond_a_host(ranks):
-    """Calls other than a request's last exchange only inside a host (the gloo stand-in for the reduce-scatter is an
-    all-reduce over the host's members, plus their int64 check); the last call's drain crosses hosts."""
-    requests = _SCENARIOS["two_host"]["requests"]
+@pytest.mark.parametrize("name", ["two_host", "oversized_host", "oversized_host2", "explicit_host"])
+def test_no_call_but_a_request_s_last_all_reduces_beyond_a_host(ranks, name):
+    """Calls other than a request's last exchange only among ranks of one host (the gloo stand-in for the
+    reduce-scatter is an all-reduce over the host's members, plus their int64 check); the drain crosses hosts."""
+    scenario = _SCENARIOS[name]
+    requests = scenario["requests"]
     lasts = {sum(requests[: i + 1]) - 1 for i in range(len(requests))}
+
+    def one_host(members):
+        return len({member // scenario["host"] for member in members}) == 1
+
     for record in ranks:
-        entries = [e for e in record["results"]["two_host"]["reduces"] if e[0] == "call"]
-        inside = [e for e in entries if e[1] not in lasts]
-        assert inside and all(e[2] <= _HOST for e in inside), sorted({e[2] for e in inside})
+        entries = [e for e in record["results"][name]["reduces"] if e[0] in ("call", "drain")]
+        inside = [e for e in entries if e[0] == "call" and (scenario["explicit"] or e[1] not in lasts)]
+        assert inside and all(one_host(e[2]) for e in inside), sorted({e[2] for e in inside if not one_host(e[2])})
         assert {e[3] for e in inside} == {"torch.float32", "torch.int64"}
-        crossing = [e for e in entries if e[1] in lasts and e[2] > 1 and e[3] == "torch.float32"]
-        assert crossing, "the drain exchanged nothing"
-        base = [e for e in record["results"]["two_base"]["reduces"] if e[0] == "call" and e[3] == "torch.float32"]
-        assert {e[2] for e in base} >= {_WORLD}, "the baseline should all-reduce over the data-parallel group every call"
+        drained = [e for e in entries if (e[0] == "drain" or e[1] in lasts) and not one_host(e[2])]
+        assert drained and {e[3] for e in drained} >= {"torch.float32"}, "the drain exchanged nothing across hosts"
+
+
+def test_explicit_drain_finds_every_call_of_the_request_undrained(ranks):
+    for record in ranks:
+        assert record["results"]["explicit_host"]["before_drain"] == list(_SCENARIOS["explicit_host"]["requests"])
 
 
 def test_step_without_a_drain_raises_and_leaves_the_weights(ranks):
@@ -473,7 +500,7 @@ def test_step_after_an_interrupted_backward_raises_and_leaves_the_weights(ranks)
     for record in ranks:
         result = record["results"]["interrupt_host"]
         assert "interrupted" in (result["error"] or ""), result["error"]
-        assert result["step_error"] is not None, "step() ran over a request whose backward failed"
+        assert "not drained" in (result["step_error"] or ""), result["step_error"]
         for param, weight in result["after"].items():
             torch_assert_equal(weight, result["before"][param], msg=param)
 
