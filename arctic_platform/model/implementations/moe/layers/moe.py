@@ -18,6 +18,7 @@ from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.debug import phase_timer
 
+from .. import expert_grad_fp32
 from ..config import DISPATCH_EP_BACKENDS
 from ..config import EPCommBackend
 from ..distributed.combine_replay import CombineReplay
@@ -108,7 +109,7 @@ class _SplitHosts(torch.autograd.Function):
 
 # On every weight a virtual host's experts are called with: ``(the rank's Parameter, its first expert here)``. The
 # tensor is ``parameter[first : first + len(tensor)]``.
-_EXPERT_SLICE_ATTR = "_arctic_expert_slice"
+_EXPERT_SLICE_ATTR = expert_grad_fp32.EXPERT_SLICE_ATTR
 
 
 def _split_hosts(param: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
@@ -143,6 +144,9 @@ def _experts_per_chunk(experts: nn.Module, num_chunks: int, weights: dict[str, t
             for name, view in views.items():
                 setattr(view, _EXPERT_SLICE_ATTR, getattr(weights[name], _EXPERT_SLICE_ATTR))
             views = weights | views
+        elif expert_grad_fp32.recording():
+            for name, view in views.items():
+                setattr(view, _EXPERT_SLICE_ATTR, (trainable[name], 0))
         return lambda *args, **kwargs: torch.func.functional_call(experts, views, args, kwargs)
 
     return chunk_experts
@@ -454,6 +458,10 @@ def _run_experts_grouped_mm_impl(
 
     gate = torch._grouped_mm(x.bfloat16(), w1.bfloat16().transpose(-2, -1), offs=offsets)
     up = torch._grouped_mm(x.bfloat16(), w3.bfloat16().transpose(-2, -1), offs=offsets)
+    down_sink = None
+    if expert_grad_fp32.recording():
+        gate_sink, up_sink, down_sink = expert_grad_fp32.open_sinks((w1, w3, w2), num_tokens_per_expert)
+        gate, up = expert_grad_fp32.record(gate, x, gate_sink), expert_grad_fp32.record(up, x, up_sink)
     if gate.is_cuda:
         from arctic_platform.model.implementations.kernels.fused_swiglu import fused_swiglu
 
@@ -462,10 +470,11 @@ def _run_experts_grouped_mm_impl(
     else:
         h = _apply_swiglu(gate, up, swiglu_limit)
     if scores is not None:
-        return weighted_down_projection(h, w2.bfloat16(), offsets, scores).type_as(x)
-    out = torch._grouped_mm(h, w2.bfloat16().transpose(-2, -1), offs=offsets).type_as(x)
-
-    return out
+        return weighted_down_projection(h, w2.bfloat16(), offsets, scores, down_sink).type_as(x)
+    out = torch._grouped_mm(h, w2.bfloat16().transpose(-2, -1), offs=offsets)
+    if down_sink is not None:
+        out = expert_grad_fp32.record(out, h, down_sink)
+    return out.type_as(x)
 
 
 class _AddIntoRows(torch.autograd.Function):
@@ -894,6 +903,8 @@ class GroupedExperts(nn.Module):
         top_k]`` local expert ids, ``-1`` elsewhere, and their scores), run through SonicMoE. Called through the PEFT
         wrappers, so LoRA-trained experts see their merged weights here.
         """
+        if expert_grad_fp32.recording():
+            expert_grad_fp32.check_supported(self, sonic=expert_indices is not None)
         span = phase_timer.open_detail("experts") if phase_timer.DETAIL_ON else None
         if expert_indices is not None:
             out = sonic_routed_experts(self, x, expert_indices, scores)
