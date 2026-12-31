@@ -471,7 +471,9 @@ def begin_packed_call(
     if meta.get("zorro_train_enable", False):
         raise ValueError("a packed call cannot run with zorro_train_enable")
     batch = dict(batch)
-    meta = _without_unused_entropy(_normalize_meta_fwd_scalars(batch, meta))
+    meta = _normalize_meta_fwd_scalars(batch, meta)
+    _require_loss_fn(processing, backward="loss_only")
+    meta = _without_unused_entropy(meta)
     fwd_kwargs, output_keys = _forward_inputs(
         batch, meta, processing.get("config", {}), loss_object, validate_loss_callback
     )
@@ -482,13 +484,13 @@ def finish_packed_call(outputs, call: PackedCall, processing: dict, device: str,
     """Post-processors and loss for a call's model outputs. The caller times it, scales ``loss_tensor``
     and runs the backward."""
     model_outputs = _select_outputs(outputs, call.output_keys)
-    _, post_meta = _run_posts(processing.get("post", []), model_outputs, call.batch, call.meta, device)
+    post_outputs, post_meta = _run_posts(processing.get("post", []), model_outputs, call.batch, call.meta, device)
     loss, metrics = loss_object.loss(model_outputs, call.batch, post_meta, processing.get("config", {}), device)
     loss_object.output_callback(model_outputs)
     return {
         "avg_loss": loss.detach().cpu().item(),
         "metrics": detensorize(dict(metrics)),
-        "batch": dict(model_outputs),
+        "batch": dict(model_outputs) or post_outputs,  # as run_pipeline when the callback leaves nothing
         "loss_tensor": loss,
     }
 

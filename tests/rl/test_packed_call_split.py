@@ -27,6 +27,8 @@ from arctic_platform.rl.processors import packed_reduction
 
 LOSS = "_packed_call_split_loss"
 POST = "_packed_call_split_post"
+LOGITS_POST = "_packed_call_split_logits_post"
+LOGITS_LOSS = "_packed_call_split_logits_loss"
 
 
 @processors.register_post_processor(POST)
@@ -41,6 +43,19 @@ def _post(outputs, batch, meta, device):
 def _loss(outputs, batch, meta, config, device):
     loss = -(outputs["logprobs"].squeeze(0) * meta["loss_mask"] * meta["logprobs"].detach().squeeze(0)).sum()
     return loss * config["weight"], {"tokens": meta["loss_mask"].sum()}
+
+
+@processors.register_post_processor(LOGITS_POST)
+def _logits_post(outputs, batch, meta, device):
+    return {"logits": outputs["logits"] * 2}
+
+
+@processors.register_loss_fn(
+    LOGITS_LOSS,
+    packed_loss_reduction=lambda mbs, _config, _name: packed_reduction.local_mean_packed_loss_reduction([1.0]),
+)
+def _logits_loss(outputs, batch, meta, config, device):
+    return outputs["logits"].sum() * config["weight"], {}
 
 
 class _Engine:
@@ -69,10 +84,12 @@ def _inputs():
     return batch, meta, {"loss_fn": LOSS, "post": [POST], "config": {"weight": 0.37}}
 
 
-def test_the_split_call_matches_run_pipeline_bit_for_bit():
+@pytest.mark.parametrize("loss, post", [(LOSS, POST), (LOGITS_LOSS, LOGITS_POST)])  # the second returns only logits
+def test_the_split_call_matches_run_pipeline_bit_for_bit(loss, post):
     weight = torch.randn(4, 7, generator=torch.Generator().manual_seed(0))
     batch, meta, processing = _inputs()
-    loss_object = processors.resolve_loss(LOSS)
+    processing.update(loss_fn=loss, post=[post])
+    loss_object = processors.resolve_loss(loss)
 
     whole = _Engine(weight)
     expected = processors.run_pipeline(
@@ -92,7 +109,7 @@ def test_the_split_call_matches_run_pipeline_bit_for_bit():
     assert all(split.seen[key] is whole.seen[key] or split.seen[key] == whole.seen[key] for key in whole.seen)
     assert torch.equal(result["loss_tensor"], expected["loss_tensor"])
     assert result["avg_loss"] == expected["avg_loss"] and result["metrics"] == expected["metrics"]
-    assert result["batch"].keys() == expected["batch"].keys()
+    assert result["batch"].keys() == expected["batch"].keys() != set()
     assert all(torch.equal(result["batch"][key], expected["batch"][key]) for key in expected["batch"])
     assert torch.equal(split.weight.grad, whole.weight.grad)
 
@@ -102,6 +119,23 @@ def test_a_window_that_is_not_packed_is_refused():
     del meta["cu_seqlens"]
     with pytest.raises(ValueError, match="cu_seqlens"):
         processors.begin_packed_call(batch, meta, processing, loss_object=processors.resolve_loss(LOSS))
+
+
+@pytest.mark.parametrize("change", [lambda p: p.pop("loss_fn"), lambda p: p.update(loss_fn=None)])
+def test_the_split_call_names_a_missing_loss_like_run_pipeline(change):
+    batch, meta, processing = _inputs()
+    loss_object = processors.resolve_loss(LOSS)
+    change(processing)
+    messages = []
+    engine, kwargs = _Engine(torch.ones(4, 7)), dict(backward="loss_only", pack=False, loss_object=loss_object)
+    for call in (
+        lambda: processors.run_pipeline(engine, (), batch, meta, processing, "cpu", **kwargs),
+        lambda: processors.begin_packed_call(batch, meta, processing, loss_object=loss_object),
+    ):
+        with pytest.raises(ValueError, match="loss_fn") as error:
+            call()
+        messages.append(str(error.value))
+    assert messages[0] == messages[1]
 
 
 def _loss_rank(rank, store):

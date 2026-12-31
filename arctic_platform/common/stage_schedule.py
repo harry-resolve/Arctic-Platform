@@ -31,7 +31,8 @@ cannot run, or that has other calls than the rest, makes every rank raise the sa
 After its last call a rank waits until every rank has completed its own, so a caller may enter a collective over the
 request, such as the exchange of accumulated gradients, when the schedule returns. A failure on any rank before that
 makes every rank raise :class:`StageRequestError`: the failing one at once, the others when they next look for it, in
-an exchange with a neighbour stage or in that last wait. Both use the store, not a collective.
+an exchange with a neighbour stage or in that last wait. Both use the store, not a collective. The first outcome that
+is published, completion or a failure, holds on every rank, also on one that gave up waiting in the meantime.
 
 Limit: a failure does not reach a rank that sits in a collective (of its sequence, expert or data-parallel group, or
 of the world), and it does not cancel a transfer that is already posted. Such ranks wait until the timeout of the
@@ -84,7 +85,8 @@ class StageRequestError(RuntimeError):
 
 @dataclass
 class StageCall:
-    """One pack. Every rank of a pipeline gets the same calls in the same order, and every pipeline as many.
+    """One pack. Every rank of a pipeline gets the same calls in the same order, and every pipeline as many, whose last
+    has the same ``boundary``.
 
     ``key`` and ``tokens`` say which pack it is, alike on all ranks of the pipeline. They are compared before anything
     runs, because a stage that ran another pack than its neighbours would not notice.
@@ -225,28 +227,29 @@ def _digest(call: StageCall) -> int:
     return int.from_bytes(hashlib.blake2b(plan.encode(), digest_size=8).digest(), "big")
 
 
-def _agree(refusal: str | None, plan: list[int], layout: StageLayout) -> None:
+def _agree(refusal: str | None, plan: list[int], step_follows: bool, layout: StageLayout) -> None:
     """Raise the same error on every rank unless all ranks can run, and run matching calls. Collective over the world.
 
-    Every pipeline must run as many calls as the others, because gradients are reduced across pipelines, but only the
-    ranks of one pipeline run the same packs.
+    Every pipeline must run as many calls as the others, and must end at an optimizer step or not as they do
+    (``step_follows``), because gradients are reduced across pipelines. But only the ranks of one pipeline run the
+    same packs.
     """
     every: list = [None] * dist.get_world_size()
-    dist.all_gather_object(every, (refusal, plan))
-    refusals = [f"rank {rank}: {why}" for rank, (why, _) in enumerate(every) if why is not None]
+    dist.all_gather_object(every, (refusal, plan, step_follows))
+    refusals = [f"rank {rank}: {why}" for rank, (why, *_) in enumerate(every) if why is not None]
     if refusals:
         more = f" (and {len(refusals) - 3} more)" if len(refusals) > 3 else ""
         raise StageAgreementError(
             f"{len(refusals)} rank(s) cannot run the stage schedule: {'; '.join(refusals[:3])}{more}"
         )
     ranks_by_count: dict[int, list[int]] = {}
-    for rank, (_, calls) in enumerate(every):
+    for rank, (_, calls, _) in enumerate(every):
         ranks_by_count.setdefault(len(calls), []).append(rank)
     if len(ranks_by_count) > 1:
         counts = "; ".join(f"{count} on ranks {ranks}" for count, ranks in sorted(ranks_by_count.items()))
         raise StageAgreementError(f"the ranks run different numbers of calls: {counts}")
     size = layout.num_stages * layout.sp_size
-    for rank, (_, calls) in enumerate(every):
+    for rank, (_, calls, _) in enumerate(every):
         first = rank // size * size
         for position, (mine, wanted) in enumerate(zip(calls, every[first][1])):
             if mine != wanted:
@@ -254,6 +257,12 @@ def _agree(refusal: str | None, plan: list[int], layout: StageLayout) -> None:
                     f"ranks {first} and {rank} of pipeline {rank // size} run different packs at position {position}: "
                     "the key, tokens, padding or boundary differs"
                 )
+    stepping = [rank for rank, (*_, steps) in enumerate(every) if steps]
+    if len(stepping) not in (0, len(every)):
+        others = sorted(set(range(len(every))) - set(stepping))
+        raise StageAgreementError(
+            f"the boundary of the last call differs: a step follows on ranks {stepping} but not on ranks {others}"
+        )
 
 
 def _refuse_unsupported(engine) -> None:
@@ -319,6 +328,13 @@ class _Runner:
         if outcome != _COMPLETED:
             raise _PeerFailed(outcome.decode())
         return True
+
+    def _finish_host_adds(self) -> None:
+        """Raise when this rank's sums of the request are incomplete. The exchange that the caller starts next checks
+        that too, but tells only this stage, and the others would step without it."""
+        accumulator = getattr(self.engine.optimizer, "request_gradient_accumulator", None)
+        if accumulator is not None:
+            accumulator.adder.wait()
 
     def _wait_for_all(self) -> None:
         """Return when every rank has completed its calls. The first outcome written stays, so all ranks see one."""
@@ -467,12 +483,17 @@ class _Runner:
             phase_timer.end_call()
             if self.store is not None:
                 step = ("end",)
+                self._finish_host_adds()
                 self._wait_for_all()
         except Exception as error:
-            raise StageRequestError(self._report(step, error)) from error
+            message = self._report(step, error)
+            if message is not None:
+                raise StageRequestError(message) from error
 
-    def _report(self, step: tuple, error: Exception) -> str:
-        """Describe the failure, and publish it unless it came from another rank."""
+    def _report(self, step: tuple, error: Exception) -> str | None:
+        """Describe the failure, and publish it unless it came from another rank. The first outcome published holds on
+        every rank: returns None when that is the completion of all ranks, as after a last wait that gave up too
+        early."""
         kind, *positions = step
         names = " and ".join(str(self.calls[position].index) for position in positions if position is not None)
         if not positions:
@@ -485,8 +506,8 @@ class _Runner:
         if isinstance(error, _PeerFailed):
             return f"stage schedule stopped in {where}, because another rank failed: {error}"
         message = f"stage schedule failed in {where}: {type(error).__name__}: {error}"
-        if self.store is not None:
-            self.store.compare_set(self.outcome_key, "", message)
+        if self.store is not None and self.store.compare_set(self.outcome_key, "", message) == _COMPLETED:
+            return None
         return message
 
 
@@ -495,8 +516,9 @@ def run_stage_schedule(engine, calls: list[StageCall], layout: StageLayout) -> N
 
     Raises :class:`StageAgreementError` on every rank, with nothing run, unless all ranks can run and their
     calls match.
-    Returns when every rank has completed its last backward, that call's ``completed`` and the send of its gradient: a
-    caller that accumulates gradients over the request drains them next.
+    Returns when every rank has completed its last backward, that call's ``completed``, the send of its gradient and
+    the host's part of the request's gradient sums. A caller that accumulates gradients over the request drains them
+    next.
 
     A later error on any rank raises :class:`StageRequestError` here on every rank it reaches (the module's docstring
     says which it does not), so a caller cleans up around this call. It may leave transfers half done, so later
@@ -506,15 +528,16 @@ def run_stage_schedule(engine, calls: list[StageCall], layout: StageLayout) -> N
     if layout.num_stages == 1:
         _refuse_unsupported(engine)
     else:
-        refusal, plan = None, []
+        refusal, plan, step_follows = None, [], False
         try:
             if _failure is not None:
                 raise RuntimeError(f"an earlier schedule failed, and its transfers cannot be resumed: {_failure}")
             _refuse_unsupported(engine)
             plan = [_digest(call) for call in calls]
+            step_follows = bool(calls and calls[-1].boundary)
         except Exception as error:
             refusal = f"{type(error).__name__}: {error}"
-        _agree(refusal, plan, layout)
+        _agree(refusal, plan, step_follows, layout)
     _runs += 1
     try:
         _Runner(engine, calls, layout, _runs).run()
