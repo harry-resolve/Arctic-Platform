@@ -23,7 +23,6 @@ so a failure the masters can see raises on every rank instead of leaving some in
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable
 from collections.abc import Iterator
 
@@ -33,20 +32,14 @@ import torch.nn as nn
 
 
 _PIECE_BYTES = 64 * 1024 * 1024
-_STAGES_MODULE = "arctic_platform.model.parallel.stages"
 Named = list[tuple[str, torch.Tensor]]
 
 
 def stage_layout():
     """This rank's ``StageLayout``, or None when the model is not split into stages."""
-    try:
-        from arctic_platform.model.parallel.stages import current_layout
-    except ModuleNotFoundError as exc:
-        if exc.name != _STAGES_MODULE:
-            raise
-        return None
-    layout = current_layout()
-    return layout if layout is not None and layout.num_stages > 1 else None
+    from arctic_platform.model.parallel.stages import current_layout
+
+    return current_layout()
 
 
 def export_master_rank() -> int:
@@ -57,28 +50,33 @@ def export_master_rank() -> int:
 
 def _agree_on_units(model: nn.Module, layout, by_layer: dict[int, Named]) -> list[tuple[int, int]]:
     """``(layer index, stage)`` of every export unit in stream order (-1: a stage's tensors outside the layers).
-    Raises on every rank when a layer or an end of the model is missing, or a name is held twice."""
+    Raises on every rank unless each stage holds exactly its part of the model, listed alike on all its ranks."""
     from arctic_platform.model.weight_export import CollectiveWeightExportError
 
-    config = getattr(model, "config", None)
-    num_layers = getattr(getattr(config, "text_config", config), "num_hidden_layers", 0)
+    rank, master = dist.get_rank(), export_master_rank()
     held = {index: [name for name, _ in tensors] for index, tensors in by_layer.items()}
     problems, stages = [], []
     for stage in range(layout.num_stages):
-        inventory = [(held, max(num_layers, layout.layers.stop))]
+        inventory = [(held, layout.layers)]
         dist.broadcast_object_list(inventory, src=stage * layout.sp_size)
-        stages.append(inventory[0])
-    units = sorted((index, stage) for stage, (names, _) in enumerate(stages) for index in names)
-    missing = sorted(set(range(max(count for _, count in stages))) - {index for index, _ in units})
+        names, layers = inventory[0]
+        stages.append(names)
+        if stray := sorted(index for index in names if index >= 0 and index not in layers):
+            problems.append(f"stage {stage} holds layers {stray} outside its cut")
+        ends = {name for name, owner in model._stage_of_end_tensor.items() if owner == stage}
+        if lacking := sorted(ends.difference(names.get(-1, ()))):
+            problems.append(f"stage {stage} lacks {lacking}")
+        if stray := sorted(set(names.get(-1, ())) - ends):
+            problems.append(f"stage {stage} holds {stray} outside its cut")
+    units = sorted((index, stage) for stage, names in enumerate(stages) for index in names)
+    missing = sorted(set(range(model.config.text_config.num_hidden_layers)) - {index for index, _ in units})
     if missing:
         problems.append(f"no stage holds layers {missing}")
-    for end, stage in (("first", 0), ("last", layout.num_stages - 1)):
-        if (-1, stage) not in units:
-            problems.append(f"the {end} stage holds no tensor outside the layers")
-    counts = Counter(name for names, _ in stages for tensors in names.values() for name in tensors)
-    repeated = sorted(name for name, count in counts.items() if count > 1)
-    if repeated:
-        problems.append(f"held by more than one stage: {repeated}")
+    # The gathers match tensors by position, so the ranks of a stage must list the same names in the same order.
+    differs: list[str | None] = [None] * dist.get_world_size()
+    same = held == stages[layout.stage]
+    dist.all_gather_object(differs, None if same else f"rank {rank} lists other tensors than rank {master}")
+    problems.extend(filter(None, differs))
     if problems:
         raise CollectiveWeightExportError("staged weight export: " + "; ".join(problems))
     return units
