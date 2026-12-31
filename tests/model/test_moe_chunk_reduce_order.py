@@ -172,14 +172,15 @@ def _mark(layer, name, copy):
 
 def _zero2_worker(rank, root, layers, bucket):
     import deepspeed
+    from deepspeed.utils import groups
+    from deepspeed.utils import safe_get_full_grad
+
     from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
     from arctic_platform.common.deepspeed_engine import build_deepspeed_config
     from arctic_platform.common.deepspeed_engine import initialize_training_engine
     from arctic_platform.common.optimizer import OptimizerSettings
     from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
     from arctic_platform.model.implementations.moe.deepspeed_integration import patch_deepspeed_moe_detection
-    from deepspeed.utils import groups
-    from deepspeed.utils import safe_get_full_grad
 
     torch.set_num_threads(1)
     moe.get_ep_comm_module = lambda backend: _exchange()
