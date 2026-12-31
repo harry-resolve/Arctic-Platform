@@ -54,6 +54,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 import torch
 
 from arctic_platform.inference.server.router_replay.cache import (
@@ -454,7 +455,7 @@ def _digest(capture: ChunkedCapture, start: int, end: int) -> str:
     """SHA-256 of the dtype, shape and bytes of positions ``[start, end)``, however they are chunked."""
     digest = hashlib.sha256(f"{capture.dtype} {[end - start, *capture.shape[1:]]}".encode())
     for piece in capture.rows(start, end):
-        digest.update(piece.reshape(-1).view(torch.uint8).cpu().numpy())
+        digest.update(np.ascontiguousarray(piece.cpu().numpy()))
     return digest.hexdigest()
 
 
@@ -899,7 +900,8 @@ class RouterReplayGroup:
             if without or abort_key is None:
                 logger.warning("router-replay: content NOT checked; ranks %s run without the check", without[:16])
             else:
-                digest_key = f"{abort_key}/sha256"
+                # Every rank's token: after a gather that timed out, a rank can see rank 0's old manifest among new ones.
+                digest_key = f"router_replay/sha256/{hashlib.sha256(' '.join(tokens).encode()).hexdigest()}"
         return plan, missing, rounds, abort_key, digest_key
 
     # ------------------------------------------------------------------
@@ -1203,7 +1205,7 @@ class RouterReplayGroup:
         Every sender waits for every receiver of the exchange, so none discards while another's captures can still
         turn out wrong. A receiver that finds a difference fails the exchange, and this rank raises.
         A failed exchange leaves its keys: deleting one could block a receiver between its check and its get, and no
-        later exchange reads them, as ``key`` holds rank 0's random ``exchange_token``.
+        later exchange reads them, as ``key`` depends on the random ``exchange_token`` of every rank.
         """
         start = time.perf_counter()
         digests: dict[int, dict[str, str]] = {}
@@ -1214,6 +1216,7 @@ class RouterReplayGroup:
                 token_range = op.token_range or (0, op.shape[0])
                 digests.setdefault(op.recv_rank, {})[op.sample_id] = _digest(snapshot[op.sample_id], *token_range)
                 nbytes += op.nbytes
+        self._raise_if_aborted()
         for rank, by_id in digests.items():
             self.pg.store.set(f"{key}/{self.rank}/{rank}", json.dumps(by_id))
         receivers = len({op.recv_rank for op in plan})

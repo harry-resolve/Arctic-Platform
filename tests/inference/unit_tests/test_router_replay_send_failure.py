@@ -399,6 +399,21 @@ def test_a_retry_after_a_failed_content_check_does_not_read_the_failed_exchanges
     assert not any(groups[0].pg.store.check([key]) for key in keys)
 
 
+def test_digest_keys_differ_when_only_rank_0s_manifest_is_left_from_an_earlier_exchange():
+    """As a rank sees it whose earlier gather timed out."""
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=30)
+    for group in groups:
+        group.check_content = True
+    old = groups[0]._build_recv_manifest(["rr1:a"])
+
+    def digest_key():
+        mine = groups[1]._build_send_manifest(_tx(a=1).snapshot())
+        groups[1].pg = SimpleNamespace(all_gather_obj=lambda obj: [old, obj], store=None)
+        return groups[1]._exchange_manifest(mine)[-1]
+
+    assert digest_key() != digest_key()
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_the_content_check_waits_for_the_copies_into_a_host_cache(monkeypatch, corrupt):
     """Before the stream is synchronized the cache still shows other bytes than it will hold."""
@@ -481,6 +496,9 @@ def test_the_content_check_passes_slices_of_chunked_captures(caplog, dtype):
 def test_a_digest_depends_on_the_bytes_and_not_on_chunks_or_strides():
     whole = torch.arange(12).to(torch.uint16).reshape(6, 2, 1)
     odd = whole.as_strided((6, 2, 1), (2, 1, 2))  # contiguous, though its last stride is not 1
+    single = torch.tensor([[[7]]], dtype=torch.uint16)
+    assert all2all._digest(ChunkedCapture((single,)), 0, 1) == all2all._digest(
+        ChunkedCapture((single.as_strided((1, 1, 1), (1, 4, 4)),)), 0, 1)
 
     digests = {
         all2all._digest(ChunkedCapture(chunks), 1, 5) for chunks in ((whole,), (odd,), (whole[:2], whole[2:]))
