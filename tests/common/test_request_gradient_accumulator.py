@@ -90,6 +90,8 @@ _SCENARIOS = dict(
     precise_fp32=_scenario("host", kind="precise", requests=(4,), fp32grad=True),
     precise_fp32_oversized=_scenario("host", kind="precise", requests=(4,), fp32grad=True, bucket=50, host=2),
     fp32_without_accumulator=_scenario(None, requests=(), fp32grad=True),
+    # The FP32 switch on rank 0 only: refused on every rank at build, not mixed silently.
+    fp32_one_rank=_scenario("host", requests=(), fp32grad="rank0"),
     # A bucket of 50 elements: every expert and dense weight is larger and bypasses the bucket, over two requests.
     oversized_base=_scenario(None, requests=(4, 3), bucket=50),
     oversized_host=_scenario("host", requests=(4, 3), bucket=50),
@@ -204,7 +206,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
     env = {"ARCTIC_FP32_GRADIENT_AVERAGE": "1"} if scenario["env"] is None else {_ENV: scenario["env"]}
     if scenario["owner"]:
         env["ARCTIC_EXPERT_REDUCE_TO_OWNER"] = "1"
-    if scenario["fp32grad"]:
+    if scenario["fp32grad"] is True or (scenario["fp32grad"] == "rank0" and rank == 0):
         env[request_gradient_accumulator.FP32_GRAD_ENV] = "1"
     handler = logging.Handler()
     handler.emit = lambda record: result["log"].append(record.getMessage())
@@ -234,7 +236,7 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             if installed and scenario["explicit"]:
                 accumulator.auto_drain = False
             current = {}
-            if scenario["fp32grad"] and scenario["stub"]:
+            if scenario["fp32grad"] is True and scenario["stub"]:
                 # The FP32 backward's stand-in: the exact gradient (the loss's coefficient), set before DeepSpeed's hook.
                 for name, param in engine.module.named_parameters():
                     if ".experts." in name:
@@ -665,3 +667,10 @@ def test_fp32_expert_gradients_are_refused_without_the_accumulator_or_the_tensor
         assert not without["built"] and "ARCTIC_REQUEST_GRADIENT_ACCUMULATE=host" in (without["error"] or "")
         missing = record["results"]["fp32_missing"]
         assert "without its FP32 gradient" in (missing["error"] or ""), missing["error"]
+
+
+def test_the_fp32_switch_set_on_some_ranks_only_is_refused_on_every_rank(ranks):
+    for record in ranks:
+        result = record["results"]["fp32_one_rank"]
+        assert not result["built"], "an engine built with the FP32 switch on one rank only"
+        assert "set alike on every rank; it is 1 on ranks [0] only" in (result["error"] or ""), result["error"]
