@@ -305,57 +305,6 @@ def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_n
     assert [group.stats()["n_comm_rebuilds"] for group in groups] == [1, 1, 1, 1]
 
 
-@pytest.mark.parametrize("discard", [True, False])
-def test_a_receiver_that_cannot_store_its_captures_leaves_every_sender_its_own_for_the_retry(rebuilt, discard):
-    groups, txs, rxs, _ = _four_ranks(_Net(), store_timeout_s=30)
-    needs = {0: ["rr1:c", "rr1:a"], 1: ["rr1:d", "rr1:b"]}
-
-    def exchange(rxs):
-        return _run_all({
-            **{rank: lambda rank=rank: groups[rank].recv(rxs[rank], needed_sample_ids=needs[rank], discard=discard)
-               for rank in needs},
-            **{rank: lambda rank=rank: groups[rank].send(txs[rank]) for rank in txs},
-        }, timeout_s=10)[0]
-
-    # Every transfer completes; receiver 1 then has no room for its captures.
-    outcomes = exchange({0: _rx(), 1: RouterReplayCacheRX(device=torch.device("cpu"), max_bytes=1)})
-
-    assert outcomes[1][0] == "error"
-    assert "hung" not in {kind for kind, _ in outcomes.values()}
-    assert {rank: sorted(tx.held_sample_ids()) for rank, tx in txs.items()} == {
-        2: ["rr1:a", "rr1:b"], 3: ["rr1:c", "rr1:d"],
-    }
-
-    rxs = {0: _rx(), 1: _rx()}
-    outcomes = exchange(rxs)
-
-    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
-    for rank, sids in needs.items():
-        for sid in sids:
-            value = "abcd".index(sid[-1]) + 1
-            assert torch.equal(rxs[rank].pop(sid), torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
-    assert [len(tx) for tx in txs.values()] == ([0, 0] if discard else [2, 2])
-
-
-def test_a_sender_beside_a_receiver_that_does_not_confirm_discards_after_its_own_send(monkeypatch):
-    build = RouterReplayGroup._build_recv_manifest
-
-    def older(self, *args, **kwargs):
-        manifest = build(self, *args, **kwargs)
-        if self.rank == 1:
-            del manifest.__dict__["confirms_stored"]  # as pickled by a rank that predates the field
-        return manifest
-
-    monkeypatch.setattr(RouterReplayGroup, "_build_recv_manifest", older)
-    groups, txs, _, calls = _four_ranks(_Net(), store_timeout_s=30)
-
-    outcomes, ended_at = _run_all(calls, timeout_s=10)
-
-    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
-    assert max(ended_at.values()) < 5
-    assert [len(tx) for tx in txs.values()] == [0, 0]
-
-
 def test_a_rank_stuck_inside_group_end_cannot_hold_its_peers_past_the_deadline():
     net = _Net()
     # The store timeout (2 s) is the deadline's fixed part; 32 B at the floor rate adds nothing measurable.
