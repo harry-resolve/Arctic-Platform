@@ -261,7 +261,9 @@ def split_expert_param_groups(param_groups: list) -> list:
 
 
 def _refuse_stage_checkpoint(*_args, **_kwargs):
-    raise NotImplementedError(f"{stages.STAGES_ENV} does not support resumable checkpoints")
+    raise NotImplementedError(
+        f"{stages.STAGES_ENV} does not support the engine's own checkpoints: each stage holds a part of the model"
+    )
 
 
 @maybe_cleanup_router_replay_on_failure(runtime=True)
@@ -342,7 +344,7 @@ def initialize_training_engine(
 
         stage_optimizer.install(engine.optimizer, layout)
         # A checkpoint of one stage holds a part of the model under file names that every stage would share.
-        engine.save_checkpoint = engine.load_checkpoint = _refuse_stage_checkpoint
+        engine.save_checkpoint = engine.load_checkpoint = engine.save_16bit_model = _refuse_stage_checkpoint
     if fp32_average:
         fp32_gradient_average.install(engine.optimizer)
     # Refuses with the three expert-reduce switches below: it replaces them.

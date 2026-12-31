@@ -784,7 +784,7 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
     later = [step(nonfinite), step()] if num_stages > 1 else []
     cancelled = _step_with_cancelling_rows(step, model, layout, case) if num_stages > 1 else []
     refusals = []
-    for method in (engine.save_checkpoint, engine.load_checkpoint) if num_stages > 1 else ():
+    for method in (engine.save_checkpoint, engine.load_checkpoint, engine.save_16bit_model) if num_stages > 1 else ():
         with pytest.raises(NotImplementedError) as refusal:
             method("unused")
         refusals.append(str(refusal.value))
@@ -1119,8 +1119,8 @@ def test_a_small_gradient_beside_two_that_cancel_reaches_the_partition(runs):
     assert seen == copies * stages_with_experts * (case.owners // _EP)
 
 
-def test_resumable_checkpoints_are_refused(runs):
+def test_the_engines_own_checkpoints_are_refused(runs):
     _, staged, _, case = runs
     for parts in staged.values():
         for part in parts:
-            assert len(part["refusals"]) == 2
+            assert len(part["refusals"]) == 3
