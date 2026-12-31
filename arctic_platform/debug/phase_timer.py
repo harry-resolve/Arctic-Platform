@@ -33,6 +33,7 @@ import time
 
 import torch
 
+from arctic_platform.debug import exchange_arrivals
 from arctic_platform.debug.phase_detail import BackwardParts
 from arctic_platform.debug.phase_detail import CallDetail
 from arctic_platform.debug.phase_detail import Span
@@ -129,11 +130,12 @@ def _rank() -> int:
 def begin_call(engine=None) -> None:
     """Starts a model call's timers when :data:`PROFILE_ENV` selects this rank."""
     global _ON
+    exchange_arrivals.begin_call()
     if _ON and _CALL["merge"]:
         _CALL["calls"] += 1
         return
     overlaps = _ON or len(_CALL["open"]) > 0
-    end_call()
+    _end_timers()
     mode = os.environ.get(PROFILE_ENV)
     if mode != "all" and (mode != "1" or _rank() != 0):
         return
@@ -188,8 +190,9 @@ def backward_parts() -> BackwardParts | None:
 def merge_calls(merge: bool) -> None:
     """While set, each :func:`begin_call` continues the open call (its line counts them in ``calls``): for forwards
     whose losses are summed into one backward."""
+    exchange_arrivals.merge_calls(merge)
     if merge:
-        end_call()
+        _end_timers()
     _CALL["merge"] = merge
 
 
@@ -246,6 +249,7 @@ def aborts_call(fn):
         try:
             return fn(*args, **kwargs)
         except BaseException:
+            exchange_arrivals.abort_call()
             if _ON:
                 detail = _close()
                 if detail is not None:
@@ -281,6 +285,11 @@ def end_call() -> None:
     CUDA events; ``call_s`` (the call) and ``idle_s`` (since the previous call ended) on the host clock; the forwards
     it merged (``calls``), their packed ``tokens`` and ``rows`` in total and the longest row (``max_row``); with
     :data:`PROFILE_GC_ENV`, the garbage collector's runs (``gc``, ``gc_idle``)."""
+    _end_timers()
+    exchange_arrivals.end_call()  # after the timers, whose call must not include this log
+
+
+def _end_timers() -> None:
     if not _ON:
         return
     detail = _close()

@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from arctic_platform.debug import exchange_arrivals
 from arctic_platform.debug import phase_timer
 
 from ..routing_weights import apply_routing_weights
@@ -56,7 +57,8 @@ def _configure_backward_barrier(group: ProcessGroup) -> None:
 
 
 def _finish_backward_event(after_event: EventOverlap) -> None:
-    after_event.current_stream_wait()
+    with exchange_arrivals.at("moe_grad_wait", lambda: _buffer.group):
+        after_event.current_stream_wait()
     if _backward_barrier_group is None:
         return
     torch.cuda.current_stream().synchronize()
@@ -96,18 +98,19 @@ def _dispatch_op_impl(
     assert _buffer is not None, "UCCL-EP buffer must be initialized before dispatch."
 
     previous_event = _new_event_overlap()
-    recv_x, recv_indices, recv_scores, recv_num_tokens_per_expert_list, handle, after_event = _buffer.dispatch(
-        x=x,
-        topk_idx=topk_idx,
-        topk_weights=topk_weights.to(torch.float32),
-        num_tokens_per_rank=num_tokens_per_rank,
-        num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
-        is_token_in_rank=is_token_in_rank,
-        num_tokens_per_expert=num_tokens_per_expert,
-        previous_event=previous_event,
-        async_finish=True,
-        allocate_on_comm_stream=True,
-    )
+    with exchange_arrivals.at("moe_dispatch", lambda: _buffer.group):
+        recv_x, recv_indices, recv_scores, recv_num_tokens_per_expert_list, handle, after_event = _buffer.dispatch(
+            x=x,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights.to(torch.float32),
+            num_tokens_per_rank=num_tokens_per_rank,
+            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+            is_token_in_rank=is_token_in_rank,
+            num_tokens_per_expert=num_tokens_per_expert,
+            previous_event=previous_event,
+            async_finish=True,
+            allocate_on_comm_stream=True,
+        )
     handle_id = _get_next_handle_id()
     _handle_cache[handle_id.item()] = handle
     _pending_dispatch_events[handle_id.item()] = after_event
@@ -141,14 +144,15 @@ def _dispatch_backward(
     assert handle is not None
 
     previous_event = _new_event_overlap()
-    grad_x, grad_scores, after_event = _buffer.combine(
-        x=grad_recv_x,
-        handle=handle,
-        topk_weights=grad_recv_scores.float() if grad_recv_scores is not None else None,
-        previous_event=previous_event,
-        async_finish=True,
-        allocate_on_comm_stream=True,
-    )
+    with exchange_arrivals.at("moe_dispatch_grad", lambda: _buffer.group):
+        grad_x, grad_scores, after_event = _buffer.combine(
+            x=grad_recv_x,
+            handle=handle,
+            topk_weights=grad_recv_scores.float() if grad_recv_scores is not None else None,
+            previous_event=previous_event,
+            async_finish=True,
+            allocate_on_comm_stream=True,
+        )
     _finish_backward_event(after_event)
 
     grad_x = grad_x.to(ctx.input_dtype)
@@ -163,13 +167,14 @@ class _UcclEPCombine(torch.autograd.Function):
         assert handle is not None, f"Handle not found for handle_id={handle_id.item()}"
 
         previous_event = _new_event_overlap()
-        combined, _, after_event = _buffer.combine(
-            x=x,
-            handle=handle,
-            previous_event=previous_event,
-            async_finish=True,
-            allocate_on_comm_stream=True,
-        )
+        with exchange_arrivals.at("moe_combine", lambda: _buffer.group):
+            combined, _, after_event = _buffer.combine(
+                x=x,
+                handle=handle,
+                previous_event=previous_event,
+                async_finish=True,
+                allocate_on_comm_stream=True,
+            )
         # Keep every outstanding event alive until sync_combine(). Besides
         # deferring the stream wait like DeepEP, retaining all EventOverlap
         # objects preserves their event handles and extra tensor references
@@ -186,19 +191,20 @@ class _UcclEPCombine(torch.autograd.Function):
         assert handle is not None, "Handle not found in UCCL-EP combine backward."
 
         previous_event = _new_event_overlap()
-        grad_x, _, _, _, _, after_event = _buffer.dispatch(
-            x=grad_combined,
-            topk_idx=None,
-            topk_weights=None,
-            num_tokens_per_rank=None,
-            num_tokens_per_rdma_rank=None,
-            is_token_in_rank=None,
-            num_tokens_per_expert=None,
-            handle=handle,
-            previous_event=previous_event,
-            async_finish=True,
-            allocate_on_comm_stream=True,
-        )
+        with exchange_arrivals.at("moe_combine_grad", lambda: _buffer.group):
+            grad_x, _, _, _, _, after_event = _buffer.dispatch(
+                x=grad_combined,
+                topk_idx=None,
+                topk_weights=None,
+                num_tokens_per_rank=None,
+                num_tokens_per_rdma_rank=None,
+                is_token_in_rank=None,
+                num_tokens_per_expert=None,
+                handle=handle,
+                previous_event=previous_event,
+                async_finish=True,
+                allocate_on_comm_stream=True,
+            )
         _finish_backward_event(after_event)
         return grad_x, None
 
@@ -222,7 +228,8 @@ class _UcclEPReplayedCombine(torch.autograd.Function):
 @torch.compiler.disable()
 def sync_combine() -> None:
     for pending_event in _pending_combine_events:
-        pending_event.current_stream_wait()
+        with exchange_arrivals.at("moe_combine_wait", lambda: _buffer.group):
+            pending_event.current_stream_wait()
     _pending_combine_events.clear()
 
 
@@ -231,11 +238,15 @@ def _sync_dispatch(handle_id: torch.Tensor | int) -> None:
     handle_key = handle_id if isinstance(handle_id, int) else handle_id.item()
     pending_event = _pending_dispatch_events.pop(handle_key, None)
     if pending_event is not None:
-        pending_event.current_stream_wait()
+        with exchange_arrivals.at("moe_dispatch_wait", lambda: _buffer.group):
+            pending_event.current_stream_wait()
 
 
 def _release_dispatch_handle(handle_key: int) -> None:
-    _sync_dispatch(handle_key)
+    # Not _sync_dispatch: a finalizer can run at any allocation, also while exchange_arrivals holds its lock.
+    pending_event = _pending_dispatch_events.pop(handle_key, None)
+    if pending_event is not None:
+        pending_event.current_stream_wait()
     _handle_cache.pop(handle_key, None)
 
 

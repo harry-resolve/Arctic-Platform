@@ -310,7 +310,9 @@ def initialize_training_engine(
     from arctic_platform.common import expert_reduce_to_owner
     from arctic_platform.common import fp32_gradient_average
     from arctic_platform.common import request_gradient_accumulator
+    from arctic_platform.debug import exchange_arrivals
 
+    arrivals = exchange_arrivals.calls_from_env()
     fp32_average = fp32_gradient_average.enabled_from_env()
     accumulate = request_gradient_accumulator.enabled_from_env()
     expert_reduce_interval = deferred_expert_reduce.interval_from_env()
@@ -340,6 +342,8 @@ def initialize_training_engine(
         expert_reduce_to_owner.install(engine.optimizer)
     if steps:
         gc_policy.install(engine)
+    if arrivals:
+        exchange_arrivals.install(arrivals, rank, engine.optimizer)
     return engine, built, choice
 
 
