@@ -48,6 +48,7 @@ def apply_required_vllm_patches() -> None:
     from arctic_platform.inference.vllm.flashmla_sparse_dcp import ensure_flashmla_sparse_bf16_dcp
     from arctic_platform.inference.vllm.gdn_batch_invariance import ensure_gdn_batch_invariance
     from arctic_platform.inference.vllm.glm5_batch_invariance import ensure_glm5_batch_invariance
+    from arctic_platform.inference.vllm.exact_spec_residual import ensure_exact_spec_residual_patch
     from arctic_platform.inference.vllm.glm5next_lora import ensure_glm5next_lora
     from arctic_platform.inference.vllm.glm5next_mhc_post_pre import ensure_glm5next_mhc_post_pre
     from arctic_platform.inference.vllm.hybrid_state_fixes import apply_hybrid_state_fixes
@@ -100,6 +101,7 @@ def apply_required_vllm_patches() -> None:
         ensure_prefill_chunk_report,
         ensure_layer_digest,
         ensure_sampler_profile,
+        ensure_exact_spec_residual_patch,
     )
     for patch in patches:
         patch()
