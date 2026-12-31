@@ -490,8 +490,13 @@ def test_a_wait_for_a_gpu_transfer_ends_on_a_failure_and_on_the_timeout(monkeypa
     store.set_timeout(timedelta(seconds=0.05))
     with pytest.raises(CollectiveWeightExportError, match="no answer within"):
         wait_for_export_collective(tensor)
-    answers = itertools.chain([False, False], itertools.repeat(True))  # the last answer comes in as the time runs out
-    failures.wait(lambda: next(answers), poll_seconds=0.1)
+    with monkeypatch.context() as patch:
+        clock = itertools.count()  # every look at the clock is past the timeout
+        patch.setattr(
+            stage_export, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _seconds: None)
+        )
+        answers = iter([False, True])  # the answer comes in as the time runs out, and is not asked for again
+        failures.wait(lambda: next(answers), poll_seconds=0.1)
     failures.publish("the first failure")
     failures.publish("a later failure")
     with pytest.raises(CollectiveWeightExportError, match="the first failure"):
@@ -499,6 +504,26 @@ def test_a_wait_for_a_gpu_transfer_ends_on_a_failure_and_on_the_timeout(monkeypa
     finished.append(True)
     wait_for_export_collective(tensor)
     assert synchronized == [True]
+
+
+@pytest.mark.parametrize("own", ["no answer in time", "no memory"])
+@pytest.mark.parametrize("peer_first", [True, False])
+def test_a_rank_that_fails_later_reports_the_first_failure(monkeypatch, own, peer_first):
+    from arctic_platform.model.implementations.moe import stage_export
+    from arctic_platform.model.weight_export import CollectiveWeightExportError
+
+    store = dist.HashStore()
+    monkeypatch.setattr(dist.distributed_c10d, "_get_default_store", lambda: store)
+    monkeypatch.setattr(stage_export, "_agree_on_units", lambda *_args: [])
+
+    def finish(failures):
+        if peer_first:
+            failures.publish("a peer's failure")
+        raise CollectiveWeightExportError(own) if own == "no answer in time" else MemoryError(own)
+
+    monkeypatch.setattr(stage_export._Failures, "finish", finish)
+    with pytest.raises(CollectiveWeightExportError, match="a peer's failure" if peer_first else own):
+        list(stage_export.iter_staged_export(None, None, {}, None))
 
 
 def _dense_shards(rank, stages, cuts, sp):

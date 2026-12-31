@@ -55,8 +55,9 @@ class _Failures:
         self.key = f"stage_export/{export}/failure"
         self.finished = f"stage_export/{export}/finished"
 
-    def publish(self, message: str) -> None:
-        self.store.compare_set(self.key, "", message)
+    def publish(self, message: str) -> str:
+        """The first failure published: ``message``, unless a rank was earlier."""
+        return self.store.compare_set(self.key, "", message).decode()
 
     def check(self) -> None:
         from arctic_platform.model.weight_export import CollectiveWeightExportError
@@ -83,7 +84,9 @@ class _Failures:
             if now - checked >= _FAILURE_CHECK_SECONDS:
                 checked = now
                 self.check()
-                if now - started > self.store.timeout.total_seconds() and not done():
+                if now - started > self.store.timeout.total_seconds():
+                    if done():
+                        return
                     raise CollectiveWeightExportError(f"staged weight export: no answer within {self.store.timeout}")
             time.sleep(poll_seconds)
 
@@ -198,12 +201,13 @@ def iter_staged_export(
         failures.publish(f"staged weight export: {where}: rank 0's caller stopped reading")
         raise
     except CollectiveWeightExportError as exc:
-        failures.publish(str(exc))
+        first = failures.publish(str(exc))
+        if first != str(exc):
+            raise CollectiveWeightExportError(first) from exc
         raise
     except Exception as exc:
         message = f"staged weight export: {where}: {type(exc).__name__}: {exc}"
-        failures.publish(message)
-        raise CollectiveWeightExportError(message) from exc
+        raise CollectiveWeightExportError(failures.publish(message)) from exc
     finally:
         _running = None
 
