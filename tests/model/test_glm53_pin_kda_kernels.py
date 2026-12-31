@@ -68,10 +68,13 @@ def test_the_switch_refuses_other_values(monkeypatch):
 # fla it is on an H200, with the kernels and the timer replaced.
 _ON_AN_H200 = """
 import importlib, sys
+import torch
 import fla.utils
-fla.utils.get_all_max_shared_mem = lambda: [232448]
+# fla 0.5.2 defines these in fla/utils/_device.py, where check_shared_mem reads them; 0.5.0 in fla/utils.py itself.
+for module in {fla.utils, sys.modules.get("fla.utils._device", fla.utils)}:
+    module.get_all_max_shared_mem = lambda: [232448]
+    module.IS_NVIDIA_HOPPER = True
 fla.utils.check_shared_mem.cache_clear()
-fla.utils.IS_NVIDIA_HOPPER = True
 from arctic_platform.model.implementations.glm53 import kda_kernel_configs as configs
 for module in dict.fromkeys(name.rsplit(".", 1)[0] for name in configs._CHOICES):
     importlib.reload(importlib.import_module(module))
@@ -112,7 +115,7 @@ assert used(HEADS, dict(BH=8, num_warps=4), HV=2)["BH"] == 2
 assert used(CUMSUM, slow, REVERSE=False)["BS"] == 64
 assert used(CUMSUM, slow, REVERSE=True)["BS"] == 32
 assert used(WU, slow, qg=None)["num_stages"] == 2
-assert used(WU, dict(num_warps=8), qg=fla.utils.torch.zeros(1))["num_stages"] == 4
+assert used(WU, dict(num_warps=8), qg=torch.zeros(1))["num_stages"] == 4
 """,
     "a_call_without_an_entry_is_still_timed": """
 configs.pin_kda_kernels()
