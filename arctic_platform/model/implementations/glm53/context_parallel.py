@@ -50,6 +50,7 @@ from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _packed
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _shard_convolution_parameter
 from arctic_platform.model.implementations.moe.logging_utils import get_logger
 from arctic_platform.model.implementations.moe.vlm import get_language_model
+from arctic_platform.model.parallel.stages import current_layout
 
 from . import kda_state_chain
 
@@ -1258,7 +1259,7 @@ def apply_context_parallelism(
             )
             linear_layers += 1
 
-    if not sparse_layers:
+    if not sparse_layers and current_layout() is None:  # one stage may hold KDA layers only
         raise TypeError("GLM-5.3 model exposes no sparse-attention layers")
     _wrap_backbone_forward(backbone)
     get_logger().info(
