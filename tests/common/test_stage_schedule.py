@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import weakref
 from dataclasses import dataclass
@@ -364,7 +365,9 @@ def _deepspeed_builder(rank, layout, once_per_request: bool):
             mock.patch.dict(os.environ, {accumulator.ENV: "host"}),
             mock.patch.object(accumulator, "_host_name", lambda: f"host{layout.pipeline}"),
         ):
-            return engine, accumulator.install(engine.optimizer, auto_drain=False).drain
+            installed = accumulator.install(engine.optimizer, auto_drain=False)
+            engine.optimizer.request_gradient_accumulator = installed
+            return engine, installed.drain
 
     return build
 
@@ -421,6 +424,70 @@ def _late_failure_case(rank, once_per_request: bool) -> dict:
     message, seconds = _refusal(engine, calls, layout)
     # Not entered here when the schedule returned by mistake: it would wait for rank 0 until the timeout.
     return dict(message=message, seconds=seconds, latched=stage_schedule._failure is not None)
+
+
+def _host_add_case(rank) -> dict:
+    """Rank 0 cannot add the last pack's gradients to its sums on the host. A thread adds them, so the backward returns
+    before."""
+    from arctic_platform.common import request_gradient_accumulator as accumulator
+
+    layout = _layout(rank, 2, 1)
+    engine, _drain = _deepspeed_builder(rank, layout, True)(_stage_layers(layout))
+    calls = _calls(layout.pipeline, [])
+    kwargs, native, broken = calls[-1].forward_kwargs, accumulator._accumulate, threading.Event()
+
+    def last_kwargs():
+        if rank == 0:
+            engine.optimizer.request_gradient_accumulator.adder.wait()
+            broken.set()
+        return kwargs()
+
+    def accumulate(*args):
+        if broken.is_set():
+            time.sleep(1)
+            raise ValueError("injected failure")
+        native(*args)
+
+    calls[-1].forward_kwargs = last_kwargs
+    with mock.patch.object(accumulator, "_accumulate", accumulate):
+        message, seconds = _refusal(engine, calls, layout)
+    return dict(message=message, seconds=seconds, latched=stage_schedule._failure is not None)
+
+
+class _SlowToLook:
+    """The store of a rank that is at its deadline, and that others overtake while it asks how many are missing."""
+
+    def __init__(self, store, outcome_key):
+        self.store, self.outcome_key = store, outcome_key
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    def add(self, key, value):
+        while value == 0 and not self.store.check([self.outcome_key]):
+            time.sleep(0.01)
+        return self.store.add(key, value)
+
+
+def _deadline_case(rank, overtaken: bool) -> tuple[str, float, bool]:
+    """Rank 3 completes its calls after rank 0's deadline: before rank 0 publishes that (``overtaken``), or after."""
+    layout, wait = _layout(rank, 2, 1), stage_schedule._Runner._wait_for_all
+    store = dist.distributed_c10d._get_default_store()
+    before = store.timeout
+
+    def wait_for_all(runner):
+        if rank == 3:
+            time.sleep(3)
+        if rank == 0:
+            store.set_timeout(timedelta(seconds=1))
+            if overtaken:
+                runner.store = _SlowToLook(store, runner.outcome_key)
+        wait(runner)
+
+    with mock.patch.object(stage_schedule._Runner, "_wait_for_all", wait_for_all):
+        result = _refusal(_Engine(_Model(_stage_layers(layout))), _calls(0, []), layout)
+    store.set_timeout(before)
+    return (*result, stage_schedule._failure is not None)
 
 
 def _absent_case(rank) -> tuple[str, float]:
@@ -505,6 +572,7 @@ def _disagreement_cases(rank) -> dict:
         "other width": ({2}, other(tokens=1000)),
         "padding": ({1}, other(padding=True)),
         "boundary": ({1}, other(boundary=True)),
+        "no step in a pipeline": ({2, 3}, lambda calls: setattr(calls[-1], "boundary", False)),
         "evaluation": ({3}, None),
         "no frames": ({2}, None),
     }
@@ -561,6 +629,9 @@ def _rank_main(rank, port, root):
         for name, once_per_request in _ZERO_CASES.items():
             run(name, _deepspeed_case, once_per_request)
             run(("late failure", name), _late_failure_case, once_per_request)
+        run("host add", _host_add_case)
+    for overtaken in (True, False):
+        run(("deadline", overtaken), _deadline_case, overtaken)
     run("phases", _phase_case, slow=False)
     run("slow", _phase_case, slow=True)
     run("disagreement", _disagreement_cases)
@@ -732,6 +803,24 @@ def test_no_rank_returns_when_the_last_call_fails_elsewhere(ranks, case):
         assert failure["seconds"] < 30 and failure["latched"]
 
 
+@pytest.mark.skipif(not is_deepspeed_available(), reason="test requires deepspeed")
+def test_a_failed_add_on_the_host_reaches_every_stage(ranks):
+    """The exchange after the schedule tells only the ranks of one stage; the others would then wait in the step."""
+    for result in ranks:
+        failure = result["host add"]
+        assert "failed in the end of the request, stage 0, rank 0: RuntimeError: " in failure["message"]
+        assert "a host gradient add failed" in failure["message"]
+        assert failure["seconds"] < 30 and failure["latched"]
+
+
+def test_ranks_agree_on_a_request_that_ends_at_the_deadline(ranks):
+    """The outcome published first holds on every rank, also on the one that gave up."""
+    for result in ranks:
+        assert result["deadline", True][::2] == ("", False)
+        message, _, latched = result["deadline", False]
+        assert "TimeoutError: 1 of 4 ranks have neither completed their calls nor failed" in message and latched
+
+
 def test_the_last_wait_ends_when_a_rank_never_reports(ranks):
     for rank, result in enumerate(ranks):
         message, seconds = result["absent"]
@@ -748,6 +837,7 @@ _DISAGREEMENTS = {
     "other width": "ranks 2 and 3 of pipeline 1 run different packs at position 1",
     "padding": "ranks 0 and 1 of pipeline 0 run different packs at position 1",
     "boundary": "ranks 0 and 1 of pipeline 0 run different packs at position 1",
+    "no step in a pipeline": "a step follows on ranks [0, 1] but not on ranks [2, 3]",
     "evaluation": "1 rank(s) cannot run the stage schedule: rank 3: NotImplementedError: stages do not support",
     "no frames": "1 rank(s) cannot run the stage schedule: rank 2: RuntimeError: combine replay: this PyTorch",
 }
