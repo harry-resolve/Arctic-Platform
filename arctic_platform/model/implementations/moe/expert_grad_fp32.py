@@ -24,7 +24,13 @@ expert with FP32 output and adds it to ``param._arctic_fp32_grad`` (the paramete
   complete when the parameter's hooks and its ``AccumulateGrad`` run. The forward stores nothing on the parameter, so
   a checkpoint's recompute adds nothing.
 - The consumer deletes the attribute. One left by an earlier backward raises at the next contribution.
+- A recompute that gives the experts other row counts than the forward did raises before anything is stored.
 - A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises.
+
+Limits. Only the accumulation of the products is FP32: their operands are the BF16 rows autograd uses, among them the
+down projection's output gradient times the routing weight, rounded to BF16. A backward for inputs alone
+(``torch.autograd.grad`` of ``x``) runs these nodes without the parameters' hooks, so it leaves the attribute behind
+and the next backward raises.
 """
 
 from __future__ import annotations
@@ -43,7 +49,7 @@ _BACKWARD_ATTR = "_arctic_backward_id"  # on the FP32 gradient: the backward tha
 
 
 def enabled() -> bool:
-    value = os.environ.get(ENV, "")
+    value = os.environ.get(ENV, "").strip()
     if value not in ("", "0", "1"):
         raise ValueError(f'{ENV} must be unset, "0" or "1"; got {value!r}')
     return value == "1"
@@ -69,6 +75,10 @@ def _source(weight: torch.Tensor) -> tuple[nn.Parameter, int]:
             f"{tuple(param.shape)} parameter"
         )
     return param, first
+
+
+def refuse(what: str) -> None:
+    raise NotImplementedError(f"{ENV}=1 does not support {what}")
 
 
 def check_supported(experts: nn.Module, *, sonic: bool) -> None:
@@ -99,7 +109,7 @@ def check_supported(experts: nn.Module, *, sonic: bool) -> None:
     elif not all(getattr(experts, name).requires_grad for name in ("w1", "w2", "w3")):
         reason = "frozen experts"
     if reason is not None:
-        raise NotImplementedError(f"{ENV}=1 does not support {reason}")
+        refuse(reason)
 
 
 class Fp32GradSink:
@@ -108,6 +118,8 @@ class Fp32GradSink:
     def __init__(self, weight: torch.Tensor, counts: Sequence[int]):
         self.param, self.first_expert = _source(weight)
         self.counts = counts
+        # On the host, for the backward node to save: a checkpoint gives the node its recompute's counts instead.
+        self.saved_counts = torch.tensor(counts, dtype=torch.int64, device="cpu")
         if len(counts) != weight.shape[0]:
             raise ValueError(f"{len(counts)} expert row counts for a weight of {weight.shape[0]} experts")
 
@@ -126,11 +138,17 @@ class Fp32GradSink:
         return total
 
     @torch.no_grad()
-    def add(self, grad_out: torch.Tensor, inputs: torch.Tensor) -> None:
+    def add(self, grad_out: torch.Tensor, inputs: torch.Tensor, saved_counts: torch.Tensor) -> None:
         """Add ``grad_out_e.T @ inputs_e``, the gradient of ``w[e]`` in ``out_e = inputs_e @ w[e].T``, per expert.
 
         Rows are packed by expert; rows past the counts are padding. One expert's FP32 product exists at a time.
+        ``saved_counts`` belongs to ``inputs``: after a checkpoint, both are the recompute's.
         """
+        if saved_counts.tolist() != list(self.counts):
+            raise RuntimeError(
+                f"{ENV}=1: a recompute gave the experts {saved_counts.tolist()} rows, the forward "
+                f"{list(self.counts)}: its rows belong to other experts than the gradients do (the recompute must replay the routing)"
+            )
         total = self._total(grad_out.device)
         start = 0
         with torch.autocast(device_type=grad_out.device.type, enabled=False):
@@ -148,7 +166,7 @@ class Fp32GradSink:
 
 def open_sinks(weights: Sequence[torch.Tensor], num_tokens_per_expert: torch.Tensor) -> list[Fp32GradSink]:
     """One sink per weight of an expert call, sharing one device-to-host read of the row counts."""
-    counts = num_tokens_per_expert.tolist()
+    counts = num_tokens_per_expert.long().tolist()
     return [Fp32GradSink(weight, counts) for weight in weights]
 
 
@@ -156,8 +174,9 @@ class _Record(torch.autograd.Function):
     @staticmethod
     def forward(ctx, out: torch.Tensor, inputs: torch.Tensor, sink: Fp32GradSink) -> torch.Tensor:
         ctx.sink = sink
-        ctx.save_for_backward(inputs)
-        return out.view_as(out)
+        ctx.save_for_backward(inputs, sink.saved_counts)
+        ctx.mark_dirty(out)  # returned as it is; a view made here could not be changed in place
+        return out
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):

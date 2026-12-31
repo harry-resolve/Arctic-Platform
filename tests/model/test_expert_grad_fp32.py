@@ -95,14 +95,14 @@ def magnitudes(monkeypatch):
     totals = {}
     add = expert_grad_fp32.Fp32GradSink.add
 
-    def spy(sink, grad_out, inputs):
+    def spy(sink, grad_out, inputs, saved_counts):
         total = totals.setdefault(id(sink.param), torch.zeros(sink.param.shape, dtype=torch.float64))
         start = 0
         for expert, count in enumerate(sink.counts, sink.first_expert):
             rows = slice(start, start + count)
             total[expert] += grad_out[rows].double().abs().t() @ inputs[rows].double().abs()
             start += count
-        return add(sink, grad_out, inputs)
+        return add(sink, grad_out, inputs, saved_counts)
 
     monkeypatch.setattr(expert_grad_fp32.Fp32GradSink, "add", spy)
     return totals
@@ -418,12 +418,21 @@ def test_row_counts_are_read_from_the_device_once(switch, monkeypatch, fold):
     batch = _batch([3] * 8)
     reads = []
     tolist = torch.Tensor.tolist
-    monkeypatch.setattr(torch.Tensor, "tolist", lambda tensor: reads.append(tensor.shape) or tolist(tensor))
-    _run(experts, *batch)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda tensor: reads.append(tensor) or tolist(tensor))
+    x, counts, scores, grad = batch
+    out = experts(x, counts, scores)
     assert len(reads) == 1
+    sinks = []
+    add = expert_grad_fp32.Fp32GradSink.add
+    monkeypatch.setattr(expert_grad_fp32.Fp32GradSink, "add", lambda *args: sinks.append(args[0]) or add(*args))
+    out.backward(grad)
+    # The backward reads only the copy of the counts that is on the host already.
+    host_copies = {sink.saved_counts.data_ptr() for sink in sinks}
+    assert len(sinks) == 3 and {tensor.data_ptr() for tensor in reads[1:]} <= host_copies
+    assert all(sink.saved_counts.device.type == "cpu" for sink in sinks)
 
 
-@pytest.mark.parametrize("value, expected", [(None, False), ("", False), ("0", False), ("1", True)])
+@pytest.mark.parametrize("value, expected", [(None, False), ("", False), ("0", False), ("1", True), (" 1 ", True)])
 def test_switch_values(monkeypatch, value, expected):
     if value is None:
         monkeypatch.delenv(expert_grad_fp32.ENV, raising=False)
@@ -432,7 +441,7 @@ def test_switch_values(monkeypatch, value, expected):
     assert expert_grad_fp32.enabled() is expected
 
 
-@pytest.mark.parametrize("value", ["true", "2", " 1", "off"])
+@pytest.mark.parametrize("value", ["true", "2", "1 1", "off"])
 def test_other_switch_values_raise(monkeypatch, value):
     monkeypatch.setenv(expert_grad_fp32.ENV, value)
     with pytest.raises(ValueError, match=expert_grad_fp32.ENV):
@@ -482,6 +491,28 @@ def test_unsupported_experts_are_refused_by_name(switch, monkeypatch, case, mess
         experts(x, counts, scores, **kwargs)
 
 
+def test_non_gated_experts_are_refused(switch):
+    experts = moe.NonGatedGroupedExperts(DIM, HIDDEN, 2, use_grouped_mm=True).to(torch.bfloat16)
+    x, counts, _, _ = _batch([1, 1])
+    with pytest.raises(NotImplementedError, match="non-gated"):
+        experts(x, counts)
+    with torch.no_grad():
+        experts(x, counts)
+
+
+def test_calls_that_work_with_the_switch_off_work_with_it_on(switch):
+    """Row counts in a floating dtype, and an in-place change of the unweighted output."""
+    results = []
+    for on in (False, True):
+        switch(on)
+        experts = _experts(num_experts=2, fold=False)
+        x, counts, _, grad = _batch([1, 2])
+        out = experts(x, counts.float()).add_(1)
+        out.backward(grad)
+        results.append([out.detach(), *(getattr(experts, name).grad for name in NAMES)])
+    assert all(torch.equal(a, b) for a, b in zip(*results, strict=True))
+
+
 def test_peft_lora_on_the_experts_is_refused(switch):
     peft = pytest.importorskip("peft")
     model = torch.nn.Module()
@@ -520,7 +551,7 @@ def _virtual_host_worker(rank, chunk_size, fold, checkpoint_chunks):
     scales, sinks = {}, []
     add = expert_grad_fp32.Fp32GradSink.add
 
-    def spy(sink, grad_out, inputs):
+    def spy(sink, grad_out, inputs, saved_counts):
         sinks.append(sink.first_expert)
         scale = scales.setdefault(id(sink.param), torch.zeros(sink.param.shape, dtype=torch.float64))
         start = 0
@@ -528,7 +559,7 @@ def _virtual_host_worker(rank, chunk_size, fold, checkpoint_chunks):
             rows = slice(start, start + count)
             scale[expert] += grad_out[rows].double().abs().t() @ inputs[rows].double().abs()
             start += count
-        return add(sink, grad_out, inputs)
+        return add(sink, grad_out, inputs, saved_counts)
 
     expert_grad_fp32.Fp32GradSink.add = spy
     pairs = [dist.new_group([2 * h, 2 * h + 1]) for h in range(virtual.HOSTS)]
