@@ -575,6 +575,60 @@ def test_the_fan_out_folds_its_gradients():
     assert _same(x.grad, token_combine.fold_hosts(grads.unbind(1)))
 
 
+def _one_host_worker(rank):
+    import arctic_platform.model.implementations.moe.layers.moe as moe_layers
+    from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
+
+    _cpu_ucclep()
+    trace, routed = [], []
+
+    def refused(*args, **kwargs):
+        raise AssertionError("one virtual host took the virtual hosts' path")
+
+    for owner, name in (
+        (moe_layers.MoE, "_run_virtual_host_experts"),
+        (moe_layers, "fan_out_hosts"),
+        (moe_layers, "fold_hosts"),
+        (moe_layers, "_split_hosts"),
+        (token_combine, "_fold_in_order"),
+    ):
+        assert hasattr(owner, name)
+        setattr(owner, name, refused)
+    for name in ("get_dispatch_layout", "dispatch", "combine"):
+        original = getattr(_HostBuffer, name)
+
+        def traced(self, *args, _name=name, _original=original, **kwargs):
+            trace.append(_name + ("_cached" if _name == "dispatch" and kwargs.get("handle") is not None else ""))
+            if _name == "get_dispatch_layout":
+                routed.append(kwargs["topk_idx"].clone())
+            return _original(self, *args, **kwargs)
+
+        setattr(_HostBuffer, name, traced)
+
+    model = _shard(_Stack(1, EXPERTS), dist.group.WORLD, 1)  # as configured: configure_virtual_hosts(1), then placed
+    moe = model.layers[0].mlp
+    assert moe.virtual_hosts == 1 and moe.expert_slot is None and moe.slot_expert is None
+    natural = _Stack(1, EXPERTS).layers[0].mlp.experts.w1[rank * EXPERTS // 2 : (rank + 1) * EXPERTS // 2]
+    assert torch.equal(moe.experts.w1, natural.to(BF16))
+    moe_layers.install_combine_replay(model)
+    chosen = []
+    moe.router.register_forward_hook(lambda module, args, out: chosen.append(out[1].clone()))
+    x = _wide((1, 20, DIM), torch.Generator().manual_seed(rank)).requires_grad_()
+    with _integer_histc_on_cpu():
+        out = checkpoint(model.layers[0], x, use_reentrant=False, early_stop=False)
+        out.backward(torch.ones_like(out))
+    assert all(torch.equal(sent, picked) for sent, picked in zip(routed, chosen, strict=True))
+    return trace
+
+
+def test_one_virtual_host_is_the_ordinary_exchange(tmp_path):
+    """One exchange on the router's own choices and the natural placement; nothing masked, split or folded."""
+    forward, recompute = ["get_dispatch_layout", "dispatch", "combine"], ["get_dispatch_layout", "dispatch"]
+    backward = ["dispatch_cached", "combine"]
+    for trace in _spawn(_one_host_worker, tmp_path, world=2):
+        assert trace == forward + recompute + backward
+
+
 def _aborted_worker(rank):
     from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
     from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
