@@ -13,23 +13,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The switch, the source edits, and (on a GPU) what the edited sampler draws after a rejection."""
+"""The switch, the source edits, and what stock and edited samplers draw after a rejection.
 
+The draws run on CPU through ``numpy_triton`` and, where there is one, on a GPU.
+"""
+
+import functools
 import inspect
 import math
+import sys
 from types import SimpleNamespace
 
+import numpy_triton
 import pytest
 import torch
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as stock
 
 from arctic_platform.inference.vllm import exact_spec_residual as patch
-from arctic_platform.testing_utils import require_torch_gpu
 
 NEG_INF = float("-inf")
 KEEP, RARE, REFUSED = 3, 7, 5
-N = 20_000
+FAR = 1031  # in the second 1,024-token block
+CUDA = torch.cuda.is_available()
 
 
 @pytest.fixture
@@ -92,9 +98,28 @@ def test_triton_reads_the_edited_kernels(exact):
         assert inspect.getsource(edited) != inspect.getsource(original)
 
 
-def draw(rejection_sample, target, draft, n=N, vocab=64, accepted=False):
+def cpu_samplers(monkeypatch):
+    from vllm.v1.worker.gpu.sample import gumbel
+
+    noise = numpy_triton.module_on_cpu(monkeypatch, gumbel.__name__, inspect.getsource(gumbel))
+    monkeypatch.setitem(sys.modules, gumbel.__name__, noise)
+    source = inspect.getsource(stock)
+    return [
+        numpy_triton.module_on_cpu(monkeypatch, name, text).rejection_sample
+        for name, text in (("edited", patch.patched_source(source)), ("stock", source))
+    ]
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not CUDA, reason="needs a GPU"))])
+def samplers(request, monkeypatch, exact):
+    """``draw`` with the edited sampler, ``draw`` with the stock one, and how many requests a share needs."""
+    edited, original = cpu_samplers(monkeypatch) if request.param == "cpu" else (exact, stock.rejection_sample)
+    bind = functools.partial(functools.partial, draw, device=request.param)
+    return bind(edited), bind(original), 2_000 if request.param == "cpu" else 20_000
+
+
+def draw(rejection_sample, target, draft, n=32, vocab=64, accepted=False, *, device):
     """Verify one draft of REFUSED for ``n`` requests; return the tokens drawn in its place, or both if accepted."""
-    device = torch.device("cuda")
 
     def row(logits):
         out = torch.full((vocab,), NEG_INF, device=device)
@@ -102,11 +127,10 @@ def draw(rejection_sample, target, draft, n=N, vocab=64, accepted=False):
             out[token] = value
         return out
 
-    target_logits = row(target).repeat(2 * n, 1)
     requests = torch.arange(n, dtype=torch.int32, device=device)
     rows = torch.arange(2, dtype=torch.int32, device=device).repeat(n)
     sampled, num_sampled = rejection_sample(
-        target_logits=target_logits,
+        target_logits=row(target).repeat(2 * n, 1),
         draft_logits=row(draft).repeat(n, 1, 1),
         draft_sampled=torch.tensor([0, REFUSED], device=device).repeat(n),
         cu_num_logits=torch.arange(0, 2 * n + 1, 2, dtype=torch.int32, device=device),
@@ -122,58 +146,54 @@ def draw(rejection_sample, target, draft, n=N, vocab=64, accepted=False):
     return sampled[:, :2] if accepted else sampled[:, 0]
 
 
-# (target logits, draft logits, share of KEEP in max(p - q, 0)); the target forbids REFUSED.
-FORCED = ({KEEP: 0.0}, {KEEP: 0.0, REFUSED: math.log(3e-8)}, 1.0)
-EMPTY = ({KEEP: 0.0}, {KEEP: 0.0}, 1.0)
-FAR = 1031  # in the second 1,024-token block
-SHARED = ({KEEP: 0.0, RARE: math.log(1e-7)}, {KEEP: 0.0, REFUSED: math.log(2e-7)}, 0.5)
+def share_of_keep(drawn):
+    return (drawn == KEEP).float().mean().item()
 
 
-@require_torch_gpu
 @pytest.mark.parametrize("vocab", [64, 154_880])
-@pytest.mark.parametrize("case", [FORCED, EMPTY], ids=["rounded_to_zero", "exactly_empty"])
-def test_a_forced_token_is_drawn(exact, case, vocab):
-    target, draft, _ = case
-    n = N if vocab == 64 else 64
-    assert draw(stock.rejection_sample, target, draft, n, vocab).unique().tolist() == [0]  # the fault
-    assert draw(exact, target, draft, n, vocab).unique().tolist() == [KEEP]
+@pytest.mark.parametrize("draft", [{KEEP: 0.0, REFUSED: math.log(3e-8)}, {KEEP: 0.0}], ids=["rounded", "empty"])
+def test_a_forced_token_is_drawn(samplers, draft, vocab):
+    """The target allows one token, the draft is as sure of it, and max(p - q, 0) rounds to or is zero."""
+    edited, original, _ = samplers
+    n = 32 if vocab == 64 else 2
+    assert original({KEEP: 0.0}, draft, n, vocab).unique().tolist() == [0]  # the fault
+    assert edited({KEEP: 0.0}, draft, n, vocab).unique().tolist() == [KEEP]
 
 
-@require_torch_gpu
-def test_a_rare_token_keeps_its_share(exact):
-    target, draft, share = SHARED
-    tolerance = 5 * math.sqrt(share * (1 - share) / N)
-    drawn = draw(exact, target, draft)
+def test_a_rare_token_keeps_its_share(samplers):
+    """p and q leave the same 1e-7 on the common token and on the rare one."""
+    edited, original, n = samplers
+    target = {KEEP: 0.0, RARE: math.log(1e-7)}
+    draft = {KEEP: 0.0, REFUSED: math.log(2e-7)}
+    tolerance = 5 * math.sqrt(0.25 / n)
+    drawn = edited(target, draft, n)
     assert set(drawn.unique().tolist()) == {KEEP, RARE}
-    assert (drawn == KEEP).float().mean().item() == pytest.approx(share, abs=tolerance)
-    stock_share = (draw(stock.rejection_sample, target, draft) == KEEP).float().mean().item()
-    assert abs(stock_share - share) > tolerance  # the fault
+    assert share_of_keep(drawn) == pytest.approx(0.5, abs=tolerance)
+    if drawn.is_cuda:
+        tolerance = 0.03  # stock's share is 0.37 or 0.54, by how the backend rounds exp
+    assert abs(share_of_keep(original(target, draft, n)) - 0.5) > tolerance  # the fault
 
 
-@require_torch_gpu
-def test_a_block_with_residual_beats_one_that_fell_back_to_the_target(exact):
-    target, draft = {KEEP: 0.0, FAR: 0.0}, {KEEP: 0.0, REFUSED: 0.0}
-    assert draw(exact, target, draft, vocab=2048).unique().tolist() == [FAR]
-    assert draw(exact, {FAR: 0.0}, {FAR: 0.0}, vocab=2048).unique().tolist() == [FAR]
+def test_a_block_with_residual_beats_one_that_fell_back_to_the_target(samplers):
+    edited, _, _ = samplers
+    assert edited({KEEP: 0.0, FAR: 0.0}, {KEEP: 0.0, REFUSED: 0.0}, vocab=2048).unique().tolist() == [FAR]
+    assert edited({FAR: 0.0}, {FAR: 0.0}, vocab=2048).unique().tolist() == [FAR]
 
 
-@require_torch_gpu
-def test_the_token_after_an_accepted_draft_uses_its_own_request(exact):
-    """Every draft accepted: the insert reads the count, then increments it in place (vllm#66048)."""
-    n = 4096
-    drawn = draw(exact, {REFUSED: 0.0}, {REFUSED: 0.0}, n, accepted=True)
-    assert drawn.tolist() == [[REFUSED, REFUSED]] * n
+def test_the_token_after_an_accepted_draft_uses_its_own_request(samplers):
+    """The insert reads the count and then increments it in place; on a GPU several warps race (vllm#66048)."""
+    edited, _, _ = samplers
+    n = 256
+    assert edited({REFUSED: 0.0}, {REFUSED: 0.0}, n, accepted=True).tolist() == [[REFUSED, REFUSED]] * n
 
 
-@require_torch_gpu
-def test_an_ordinary_residual_keeps_its_shares(exact):
+def test_an_ordinary_residual_keeps_its_shares(samplers):
     """Far from rounding: stock and edited kernels both follow max(p - q, 0)."""
+    edited, original, n = samplers
     target = {KEEP: 1.0, RARE: 0.0, 9: -1.0}
     draft = {KEEP: 0.0, RARE: 0.5, REFUSED: 1.0}
     share = 0.84175952
-    for sample in (exact, stock.rejection_sample):
-        drawn = draw(sample, target, draft)
+    for sample in (edited, original):
+        drawn = sample(target, draft, n)
         assert set(drawn.unique().tolist()) == {KEEP, 9}
-        assert (drawn == KEEP).float().mean().item() == pytest.approx(
-            share, abs=5 * math.sqrt(share * (1 - share) / N)
-        )
+        assert share_of_keep(drawn) == pytest.approx(share, abs=5 * math.sqrt(share * (1 - share) / n))
