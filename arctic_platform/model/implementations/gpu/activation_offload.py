@@ -52,6 +52,8 @@ from arctic_platform.model.implementations.gpu.pinned_staging_cache import PoolK
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import _PinnedCacheStats
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import _PinnedEntry
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import _PinnedStagingCache
+from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import requested_stages
 
 logger = logging.getLogger(__name__)
 
@@ -558,6 +560,9 @@ def install_activation_offload(
     if tensor_size_threshold is not None:
         config_values["tensor_size_threshold"] = tensor_size_threshold
     resolved = config or ActivationOffloadConfig(**config_values)
+    if requested_stages() > 1:
+        # The manager keeps one forward's slots and expects its backward next; stages run forwards ahead.
+        raise ValueError(f"activation offload is not supported with {STAGES_ENV}")
     attached_manager: Optional[ActivationOffloadManager] = getattr(model, _MANAGER_ATTR, None)
     if manager is not None and attached_manager is not None and manager is not attached_manager:
         raise ValueError(
