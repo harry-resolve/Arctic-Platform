@@ -27,10 +27,11 @@ expert with FP32 output and adds it to ``param._arctic_fp32_grad`` (the paramete
   fails can leave some: whoever catches the error and goes on with the same parameters calls ``discard`` on them
   first. That is not enough to retry with the same ZeRO optimizer: a bucket that the failed
   backward queued stays queued. Build a new engine.
-- The consumer takes the tensor in place of the whole gradient, so a tensor hook on the weight or on a view of it
-  (``register_hook``), which could change that gradient, raises. One post-accumulate hook may
+- The consumer takes the tensor in place of the whole gradient, so a tensor hook (``register_hook``) on the parameter
+  or on the view that the experts compute with, which could change that gradient, raises. One post-accumulate hook may
   be there, ZeRO's; a second one raises.
-- A recompute that gives the experts other row counts than the forward did raises before anything is stored.
+- A recompute that gives the experts other row counts than the forward did raises before anything is stored. Equal
+  counts of other rows are not detected: the routing must be replayed.
 - A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises.
 
 Limits. Only the accumulation of the products is FP32: their operands are the BF16 rows autograd uses, among them the
@@ -38,7 +39,8 @@ down projection's output gradient times the routing weight, rounded to BF16. A b
 (``torch.autograd.grad`` of ``x``) runs these nodes without the parameters' hooks, so it leaves the attribute behind
 and the next backward raises. Only the experts' products are recorded: a loss term that uses an expert weight in
 another way (a penalty on the weight) reaches ``param.grad`` but not the FP32 tensor, and nothing detects it. The same
-holds for a hook on the weight's gradient node that changes the gradient.
+holds for a gradient changed on the way from the experts to the weight: by a hook on the weight's gradient node, or by
+a tensor hook on a view between the parameter and the view that the experts compute with.
 
 Memory. A tensor lives from its weight's first contribution until its consumer deletes it. ZeRO's consumer does so when
 the weight's bucket is reduced, so at most these exist at once: the weights that wait in the bucket and the three of the
