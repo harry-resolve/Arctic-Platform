@@ -110,7 +110,8 @@ def enabled_from_env() -> bool:
 
 
 def _host_name() -> str:
-    return socket.gethostname()
+    """The host a rank runs on: the DSS server names it per rank (a container's own host name may not be unique)."""
+    return os.environ.get("DSS_RANK_HOST") or socket.gethostname()
 
 
 def _digest(items: Any) -> int:
@@ -286,7 +287,8 @@ class RequestGradientAccumulator:
         layout = tuple((buf.numel(), output is not None) for buf, output in zip(small_bucket, output_bucket, strict=True))
         total = sum(numel for numel, _ in layout)
         if not group.sealed and group.position == len(group.chunks):
-            sums = [None] * (len(layout) if group.host is None else len(self._windows(total, group.host_size)))
+            windows = len(self._windows(total, group.host_size, self.window))
+            sums = [None] * (len(layout) if group.host is None else windows)
             group.chunks.append(_Chunk(layout, total, sums))
         if group.position >= len(group.chunks) or group.chunks[group.position].layout != layout:
             known = group.chunks[group.position].layout if group.position < len(group.chunks) else None
@@ -318,16 +320,25 @@ class RequestGradientAccumulator:
         host memory. A tiny check first, so members that disagree raise together instead of waiting for each other."""
         import torch.distributed as dist
 
-        flat = torch.cat([fp32_gradient_average.to_fp32(self.optimizer, buf).reshape(-1) for buf in small_bucket])
-        if divisor != 1.0 and getattr(self.optimizer, fp32_gradient_average._PENDING, None) is None:
-            flat.div_(divisor)
         mine = [_digest(group.ranks), group.position - 1, chunk.total]
         self._agree(mine, group.host, ("process group", "chunk position", "chunk elements"), "the members on this host")
-        for window, (start, length, segment) in enumerate(self._windows(chunk.total, group.host_size)):
-            padded = torch.zeros(segment * group.host_size, dtype=torch.float32, device=flat.device)
-            padded[:length].copy_(flat[start : start + length])
+        flats = [buf.reshape(-1) for buf in small_bucket]
+        offsets = [0]
+        for buf in flats:
+            offsets.append(offsets[-1] + buf.numel())
+        device = torch.device(self.optimizer.device)
+        for window, (start, length, segment) in enumerate(self._windows(chunk.total, group.host_size, self.window)):
+            # One window at a time in FP32, divided: GPU memory stays bounded by the window, whatever the slice sizes.
+            padded = torch.zeros(segment * group.host_size, dtype=torch.float32, device=device)
+            for buf, offset in zip(flats, offsets, strict=False):
+                low, high = max(offset, start), min(offset + buf.numel(), start + length)
+                if low < high:
+                    piece = fp32_gradient_average.to_fp32(self.optimizer, buf[low - offset : high - offset])
+                    padded[low - start : high - start].copy_(piece)
+            if divisor != 1.0 and getattr(self.optimizer, fp32_gradient_average._PENDING, None) is None:
+                padded.div_(divisor)
             if dist.get_backend(group.host) == "nccl":
-                summed = torch.empty(segment, dtype=torch.float32, device=flat.device)
+                summed = torch.empty(segment, dtype=torch.float32, device=device)
                 dist.reduce_scatter_tensor(summed, padded, group=group.host)
             else:  # gloo has no reduce-scatter
                 dist.all_reduce(padded, group=group.host)
@@ -341,10 +352,9 @@ class RequestGradientAccumulator:
             self.adder.submit(target[start : start + host.numel()], host, divisor, write, event, release)
 
     @staticmethod
-    def _windows(total: int, members: int, window: int | None = None):
+    def _windows(total: int, members: int, window: int):
         """(start, length, segment) of the windows a chunk is reduced in: lengths at most ``window`` elements,
         segments a padded 1/``members`` of each."""
-        window = window or total or 1
         out = []
         for start in range(0, total, window):
             length = min(window, total - start)
@@ -498,7 +508,7 @@ class RequestGradientAccumulator:
         for numel, _ in chunk.layout:
             offsets.append(start)
             start += numel
-        for window, (begin, length, segment) in enumerate(self._windows(chunk.total, group.host_size)):
+        for window, (begin, length, segment) in enumerate(self._windows(chunk.total, group.host_size, self.window)):
             summed = self._device_copy(chunk.sums[window])
             if group.column is not None:
                 dist.all_reduce(summed, group=group.column)
@@ -652,9 +662,12 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
     accumulator = RequestGradientAccumulator(optimizer, groups, auto_drain)
     accumulator.host_bytes = host_bytes
     logger.info(
-        "request gradient accumulation installed: %s=host, %d process groups (%d summed on the host first), about %d "
-        "bytes of host FP32 sums on this rank (allocated at the first call), staging %d x %d bytes, auto_drain=%s",
+        "request gradient accumulation installed: %s=host, %d ranks on %d hosts, %d process groups (%d summed on the "
+        "host first), about %d bytes of host FP32 sums on this rank (allocated at the first call), staging %d x %d "
+        "bytes, auto_drain=%s",
         ENV,
+        world,
+        len(set(hosts)),
         len(groups),
         sum(group.host is not None for group in groups),
         host_bytes,

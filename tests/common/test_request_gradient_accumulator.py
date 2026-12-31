@@ -48,7 +48,7 @@ def _scenario(env, kind="net", requests=(5,), boundary=True, **more):
     raises once an expert gradient is in a bucket, then ``step()``. ``owner``/``overlap``: the switch combined with
     reduce-to-owner or overlap_comm."""
     scenario = dict(env=env, kind=kind, requests=requests, boundary=boundary)
-    defaults = dict(shard=None, explicit=False, restore=False, interrupt=None, owner=False, overlap=False)
+    defaults = dict(shard=None, explicit=False, restore=False, interrupt=None, owner=False, overlap=False, window=None)
     return scenario | defaults | more
 
 
@@ -60,6 +60,10 @@ _SCENARIOS = dict(
     explicit_host=_scenario("host", requests=(5, 3), explicit=True),
     dyadic_base=_scenario(None, kind="dyadic"),
     dyadic_host=_scenario("host", kind="dyadic"),
+    # Windows of 37 elements: chunks split across windows, padded segments, slices across window edges.
+    window_host=_scenario("host", window=37),
+    dyadic_window_host=_scenario("host", kind="dyadic", window=37, shard=4),
+    dyadic_shard_base=_scenario(None, kind="dyadic", shard=4),
     empty_base=_scenario(None, kind="empty"),
     empty_host=_scenario("host", kind="empty"),
     small_base=_scenario(None, kind="small", requests=(3,)),
@@ -160,6 +164,8 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             installed = isinstance(accumulator, request_gradient_accumulator.RequestGradientAccumulator)
             if installed and scenario["explicit"]:
                 accumulator.auto_drain = False
+            if installed and scenario["window"] is not None:
+                accumulator.window = scenario["window"]
             if installed:
                 result["groups"] = [
                     (len(g.ranks), g.host is not None, g.host_size, g.column is not None) for g in accumulator.groups
@@ -350,7 +356,14 @@ def test_forward_is_unchanged_on_every_call(ranks, name, baseline):
 
 
 @pytest.mark.parametrize(
-    "name,baseline", [("host", "base"), ("two_host", "two_base"), ("shard_host", "shard_base"), ("restore_host", "restore_base")]
+    "name,baseline",
+    [
+        ("host", "base"),
+        ("two_host", "two_base"),
+        ("shard_host", "shard_base"),
+        ("restore_host", "restore_base"),
+        ("window_host", "base"),
+    ],
 )
 def test_partitions_match_the_per_call_exchange_within_the_fp32_order_bound(ranks, name, baseline):
     _assert_within_order_bound(ranks, name, baseline)
@@ -380,7 +393,15 @@ def test_explicit_drain_gives_the_same_bits_as_the_automatic_one(ranks):
             torch_assert_equal(explicit["after"][param], auto["after"][param], msg=param)
 
 
-@pytest.mark.parametrize("name,baseline", [("dyadic_host", "dyadic_base"), ("empty_host", "empty_base"), ("single_host", "single_base")])
+@pytest.mark.parametrize(
+    "name,baseline",
+    [
+        ("dyadic_host", "dyadic_base"),
+        ("empty_host", "empty_base"),
+        ("single_host", "single_base"),
+        ("dyadic_window_host", "dyadic_shard_base"),
+    ],
+)
 def test_exactly_summable_gradients_give_identical_partitions_and_weights(ranks, name, baseline):
     """Eighths in [-1, 1] sum exactly in FP32 in any order, so the two paths agree bit for bit; ``empty``: experts
     with no token in some calls; ``single``: a parameter with one copy."""
