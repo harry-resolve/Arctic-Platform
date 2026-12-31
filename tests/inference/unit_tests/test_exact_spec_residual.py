@@ -212,11 +212,11 @@ def test_a_forced_token_is_drawn(samplers, draft, vocab):
 
 
 def test_a_rare_token_keeps_its_share(samplers):
-    """p and q leave the same 1e-7 on the common token and on the rare one."""
+    """p and q leave the same 1e-8 on the common token and on the rare one."""
     edited, original, n = samplers
-    # Around 20, an FP32 logit has no room left for 1e-7: a log-probability has to be formed before adding to it.
-    target = {KEEP: 20.0, RARE: 20.0 + math.log(1e-7)}
-    draft = {KEEP: 20.0, REFUSED: 20.0 + math.log(2e-7)}
+    # Around 20, an FP32 logit has no room left for 1e-8: a log-probability has to be formed before adding to it.
+    target = {KEEP: 20.0, RARE: 20.0 + math.log(1e-8)}
+    draft = {KEEP: 20.0, REFUSED: 20.0 + math.log(2e-8)}
     drawn = edited(target, draft, n)
     assert set(drawn.unique().tolist()) == {KEEP, RARE}
     assert share_of_keep(drawn) == pytest.approx(0.5, abs=4 * math.sqrt(0.25 / n))
