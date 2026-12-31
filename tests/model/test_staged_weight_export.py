@@ -392,8 +392,7 @@ def _interrupted(rank, stages, kind, weight_format):
     model = _stage_model(_whole_model(), layout, rank % _EP)
     _register(model)
     if kind == "gather" and rank == 2:
-        gather, calls = "all_gather" if weight_format == "vllm" else "gather", []
-        original = getattr(dist, gather)
+        calls, original = [], dist.all_gather
 
         def fails_between_two_gathers(*args, **kwargs):
             calls.append(None)
@@ -401,7 +400,7 @@ def _interrupted(rank, stages, kind, weight_format):
                 raise RuntimeError("no memory for a shard")
             return original(*args, **kwargs)
 
-        setattr(dist, gather, fails_between_two_gathers)
+        dist.all_gather = fails_between_two_gathers
     started = time.monotonic()
     try:
         for name, _ in _stream(model, weight_format):
@@ -433,15 +432,19 @@ def _interrupted_entry(rank, world, worker, args, tmp, results):
 def test_a_rank_that_leaves_the_export_ends_it_on_every_rank(tmp_path, kind, blocked, reason, weight_format):
     """``blocked`` ranks may sit in a CPU collective, which only the group's timeout ends."""
     results = _run(_interrupted, tmp_path, 6, kind, weight_format, entry=_interrupted_entry)
-    leaver = 2 if kind == "gather" else 0
     for rank in range(6):
         error, seconds = results[rank]
-        if rank not in (*blocked, leaver):
-            # Tensors this small are sent without a receiver, so a rank may be through before rank 0 stops at layer 2.
-            assert reason in (error or reason * (kind == "layers.2.")), rank
-            assert seconds < _GROUP_TIMEOUT / 2, rank
-        assert error or rank != leaver
-        assert seconds < 2 * _GROUP_TIMEOUT, rank
+        assert seconds < (2 * _GROUP_TIMEOUT if rank in blocked else _GROUP_TIMEOUT / 2), rank
+        if rank == 0:
+            assert (reason if kind == "gather" else "the sampler is gone") in error
+        elif weight_format == "hf":
+            assert error is None, rank  # a checkpoint's peers return, to reach the writer's status barrier
+        elif rank not in blocked and kind != "layers.2.":
+            assert reason in error, rank
+        elif rank not in blocked:  # tensors this small need no receiver: a rank may be through before rank 0 stops
+            assert error is None or reason in error, rank
+    if kind == "gather" and weight_format == "vllm":
+        assert reason in results[2][0]
 
 
 def test_a_wait_for_a_gpu_transfer_ends_on_a_failure_and_on_the_timeout(monkeypatch):

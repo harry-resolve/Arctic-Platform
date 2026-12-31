@@ -37,7 +37,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-
 _PIECE_BYTES = 64 * 1024 * 1024
 _FAILURE_CHECK_SECONDS = 1.0
 _HEADER_CHECK_SECONDS = 0.02  # every rank asks the one store server this often between units
@@ -117,8 +116,8 @@ def _agree_on_units(model: nn.Module, layout, by_layer: dict[int, Named]) -> lis
         ends = {name for name, owner in model._stage_of_end_tensor.items() if owner == stage}
         if lacking := sorted(ends.difference(names.get(-1, ()))):
             problems.append(f"stage {stage} lacks {lacking}")
-        if stray := sorted(set(names.get(-1, ())) - ends):
-            problems.append(f"stage {stage} holds {stray} outside its cut")
+        if foreign := sorted(set(names.get(-1, ())) - ends):
+            problems.append(f"stage {stage} holds {foreign} outside its cut")
     units = sorted((index, stage) for stage, names in enumerate(stages) for index in names)
     missing = sorted(set(range(model.config.text_config.num_hidden_layers)) - {index for index, _ in units})
     if missing:
@@ -227,5 +226,5 @@ def _export_unit(model, layout, by_layer, export_layer, failures: _Failures, ind
             while state:
                 _send(state.pop(next(iter(state))))
         elif rank == 0:
-            for name, *spec in entries:
-                yield name, state.pop(name) if master == 0 else _receive(*spec, src=master)
+            for name, shape, dtype, device_type in entries:
+                yield name, state.pop(name) if master == 0 else _receive(shape, dtype, device_type, src=master)
