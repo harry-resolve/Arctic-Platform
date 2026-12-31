@@ -516,8 +516,9 @@ def run_stage_schedule(engine, calls: list[StageCall], layout: StageLayout) -> N
 
     Raises :class:`StageAgreementError` on every rank, with nothing run, unless all ranks can run and their
     calls match.
-    Returns when every rank has completed its last backward, that call's ``completed``, the send of its gradient and the
-    host's part of the request's gradient sums: a caller that accumulates gradients over the request drains them next.
+    Returns when every rank has completed its last backward, that call's ``completed``, the send of its gradient and
+    the host's part of the request's gradient sums. A caller that accumulates gradients over the request drains them
+    next.
 
     A later error on any rank raises :class:`StageRequestError` here on every rank it reaches (the module's docstring
     says which it does not), so a caller cleans up around this call. It may leave transfers half done, so later
