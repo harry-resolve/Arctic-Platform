@@ -192,10 +192,13 @@ def _slot_order(layer: int, row: list[int], num_experts: int, ep: int, spec: dic
     return row
 
 
-def _agree_on_placement(value, moe_layers: dict[int, int], ep: int, virtual_hosts: int) -> None:
-    """Every rank of every stage checks the placement of the whole model, then all compare the result, before any row
-    moves: a rank that failed alone would leave the others in a collective, and copies of an expert placed by different
-    files would share a slot. ``moe_layers`` is ``{layer: experts}``. Collective over the world."""
+def _agree_on_placement(value, moe_layers: dict[int, int], ep: int, virtual_hosts: int) -> dict:
+    """The placement of the whole model, resolved once: ``layers`` holds the slot order of every layer whose rows are
+    exchanged, ``gpus_per_node`` is set when the nodes are gathered. Every rank of every stage checks it, then all
+    compare it, before any row moves: a rank that failed alone or skipped a layer would leave the others in a
+    collective, and copies of an expert placed by different files would share a slot. ``moe_layers`` is
+    ``{layer: experts}``. Collective over the world."""
+    plan: dict = {}
     digest, error = "", ""
     try:
         spec = read_placement(value) if value else {"layers": {}}
@@ -205,8 +208,10 @@ def _agree_on_placement(value, moe_layers: dict[int, int], ep: int, virtual_host
         order = {
             layer: _slot_order(layer, rows.get(layer, list(range(count))), count, ep, spec, virtual_hosts)
             for layer, count in moe_layers.items()
+            if layer in rows or virtual_hosts > 1
         }
-        digest = hashlib.sha256(json.dumps(order, sort_keys=True).encode()).hexdigest()
+        plan = {"layers": order, "gpus_per_node": int(spec.get("gpus_per_node") or 0)}
+        digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     except Exception as failure:  # reported below, on every rank
         error = f"{type(failure).__name__}: {failure}"
     everywhere: list = [None] * dist.get_world_size()
@@ -215,6 +220,7 @@ def _agree_on_placement(value, moe_layers: dict[int, int], ep: int, virtual_host
         raise ValueError(f"{len(failures)} ranks refuse the expert placement; rank {failures[0][0]}: {failures[0][1]}")
     if differ := [rank for rank, (other, _) in enumerate(everywhere) if other != everywhere[0][0]]:
         raise ValueError(f"the expert placement differs between rank 0 and ranks {differ[:8]}")
+    return plan
 
 
 @torch.no_grad()
@@ -225,23 +231,22 @@ def apply_expert_placement(model: nn.Module, logger=None, *, ep_size: int | None
     exist, on every rank in lockstep (the weight moves are EP-group collectives). ``ep_size`` is needed with stages
     only: a stage may hold no MoE layer that names it."""
     value, virtual_hosts = placement_value(), _virtual_hosts
-    layout = current_layout()
+    layout, agreed = current_layout(), None
     if layout is not None:
         if ep_size is None:
             raise ValueError("a stage needs ep_size to place its experts")
-        _agree_on_placement(value, model._whole_model_moe_layers, ep_size, virtual_hosts)
+        agreed = _agree_on_placement(value, model._whole_model_moe_layers, ep_size, virtual_hosts)
     if not value and virtual_hosts == 1:
         return 0
     from .distributed.expert_parallel import get_ep_group
     from .layers.moe import _unwrap_experts
 
-    spec = read_placement(value) if value else {"layers": {}}
+    # A stage places the layers it holds, in the agreed slot order; the file may have changed since.
+    spec = agreed or (read_placement(value) if value else {"layers": {}})
     rows = {int(layer): row for layer, row in spec["layers"].items()}
     layers = _moe_layers(model)
-    # A stage has checked the whole placement; it places the layers it holds.
-    known = {layer for layer, _ in layers} if layout is None else set(model._whole_model_moe_layers)
-    unknown = sorted(set(rows) - known)
-    if unknown:
+    unknown = sorted(set(rows) - {layer for layer, _ in layers})
+    if unknown and agreed is None:
         raise ValueError(f"the expert placement places layers {unknown}, which are not MoE layers of this model")
     if virtual_hosts > 1 and not layers and layout is None:
         raise NotImplementedError("virtual hosts need MoE layers of the shared MoE class; this model has none")
@@ -260,7 +265,8 @@ def apply_expert_placement(model: nn.Module, logger=None, *, ep_size: int | None
         if group is None:
             raise ValueError(f"an expert placement needs expert parallelism; layer {layer} has no EP group")
         ep = dist.get_world_size(group)
-        row = _slot_order(layer, row, num_experts, ep, spec, virtual_hosts)
+        if agreed is None:
+            row = _slot_order(layer, row, num_experts, ep, spec, virtual_hosts)
         if virtual_hosts > 1:
             block.set_virtual_hosts(virtual_hosts, group)
         slot_expert = torch.tensor(row, dtype=torch.long)

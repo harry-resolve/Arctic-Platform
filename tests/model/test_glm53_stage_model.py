@@ -22,6 +22,7 @@ the expert exchange); both runs use the same ones.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -317,11 +318,46 @@ def test_the_placement_digest_covers_every_layer(monkeypatch):
     monkeypatch.setattr(expert_placement.dist, "all_gather_object", gather)
     row = list(range(_EXPERTS))
     swapped = [1, 0, *row[2:]]
-    for layers in ({}, {"3": row}, {"3": swapped}, {"4": swapped}):
-        expert_placement._agree_on_placement({"layers": layers}, {3: _EXPERTS, 4: _EXPERTS}, _EP, 2)
-    assert all(error == "" for _, error in digests)
-    assert digests[0] == digests[1]  # a layer that the file omits is in logical order
-    assert len({digest for digest, _ in digests}) == 3
+    files: list[dict] = [{"layers": layers} for layers in ({}, {"3": row}, {"3": swapped}, {"4": swapped})]
+    files.append(files[3] | {"gpus_per_node": 4})  # which adds a gather
+    for virtual_hosts in (1, 2):
+        digests.clear()
+        for file in files:
+            expert_placement._agree_on_placement(file, {3: _EXPERTS, 4: _EXPERTS}, _EP, virtual_hosts)
+        assert all(error == "" for _, error in digests)
+        # A layer in logical order is exchanged when the file lists it, and with virtual hosts also when it does not.
+        assert (digests[0] == digests[1]) == (virtual_hosts > 1)
+        assert len({digest for digest, _ in digests}) == (4 if virtual_hosts > 1 else 5)
+
+
+def test_a_stage_places_what_the_ranks_agreed_on(monkeypatch, tmp_path):
+    """The file changes right after the ranks compared it, as on a shared file system."""
+    from arctic_platform.model.implementations.glm53.stage_model import keep_stage
+    from arctic_platform.model.implementations.moe import expert_placement
+    from arctic_platform.model.implementations.moe.distributed import expert_parallel
+
+    monkeypatch.setenv(stages.STAGES_ENV, "2")
+    monkeypatch.setenv(stages.LAYERS_ENV, "5,3")
+    monkeypatch.setattr(stages, "_LAYOUT", _layout(1))
+    model = _whole_model(_config())
+    keep_stage(model, _layout(1))
+    file = tmp_path / "placement.json"
+    file.write_text(json.dumps({"layers": _PLACED, "gpus_per_node": 4}))
+
+    def gather(output, mine):
+        output[:] = [mine]
+        file.write_text(json.dumps({"layers": {"5": _PLACED["3"]}}))
+
+    moved, checked = [], []
+    monkeypatch.setattr(expert_placement, "_configured", str(file))
+    monkeypatch.setattr(expert_placement, "_permute_rows", lambda _t, slots, _group: moved.append(slots.tolist()))
+    monkeypatch.setattr(expert_placement, "_check_nodes", lambda spec, *_: checked.append(spec["gpus_per_node"]))
+    monkeypatch.setattr(expert_parallel, "get_ep_group", lambda _experts: "one rank")
+    monkeypatch.setattr(expert_placement.dist, "get_world_size", lambda *_: 1)
+    monkeypatch.setattr(expert_placement.dist, "all_gather_object", gather)
+    assert expert_placement.apply_expert_placement(model, ep_size=1) == 1
+    assert moved == [_PLACED["6"]] * 3  # w1, w2 and w3 of the one layer that this stage holds and the file listed
+    assert checked == [4]
 
 
 def test_a_backend_without_virtual_hosts_is_refused_before_the_weights_are_read(monkeypatch):
@@ -395,6 +431,10 @@ def test_options_and_families_without_stages_are_refused(monkeypatch):
         with pytest.raises(NotImplementedError, match=option):
             value = 1 if option in ("expert_replicas", "ultraep_spares") else True
             flash_moe.load_glm5_next(LoaderContext(spec=types.SimpleNamespace(loader_options={option: value})))
+    # Its fold leaves the weights of an expert group's rank without rows outside the graph.
+    deterministic = types.SimpleNamespace(loader_options={"debug": {"full_determinism": True}})
+    with pytest.raises(NotImplementedError, match="full_determinism"):
+        flash_moe.load_glm5_next(LoaderContext(spec=deterministic))
     family = mock.PropertyMock(return_value="glm5_next")
     monkeypatch.setattr(LoaderContext, "hf_model_family", family)
     with pytest.raises(NotImplementedError, match="vLLM-aligned forward"):
@@ -477,6 +517,12 @@ def _load(path: str, groups, ep: int, case: _Case):
     )
 
 
+def _replayed_experts(layer: int) -> list[int]:
+    """The experts that take every token of ``layer`` in pack 1: another pair in neighbouring layers, and in some
+    layer two experts of one rank, so that the other ranks of its expert group get no rows from any virtual host."""
+    return [layer % _EXPERTS, (layer + (1, 2, 4)[layer % 3]) % _EXPERTS]
+
+
 def _pack(index: int, pipeline: int, sp_rank: int, case: _Case) -> tuple[dict, torch.Tensor]:
     """The rank's slice of one pack, and the gradient of its log-probabilities."""
     length = case.sp * _TOKENS
@@ -487,8 +533,9 @@ def _pack(index: int, pipeline: int, sp_rank: int, case: _Case) -> tuple[dict, t
     cotangent = torch.randn((1, length), generator=generator)
     mine = slice(sp_rank * _TOKENS, (sp_rank + 1) * _TOKENS)
     kwargs = dict(input_ids=ids[:, mine], position_ids=positions[:, mine], labels=ids.roll(-1, 1)[:, mine])
-    if index == 1:  # replayed routes: experts 0 and 1 take every token, so the others get no rows
-        kwargs["routed_experts"] = torch.arange(_TOPK).expand(1, _TOKENS, case.layers, _TOPK).contiguous()
+    if index == 1:
+        routes = torch.tensor([_replayed_experts(layer) for layer in range(case.layers)])
+        kwargs["routed_experts"] = routes.expand(1, _TOKENS, case.layers, _TOPK).contiguous()
     return kwargs, cotangent[:, mine]
 
 
@@ -601,6 +648,21 @@ def _step_with_cancelling_rows(step, model, layout, case: _Case) -> list[torch.T
     return [reduced[canonical_parameter_name(held[-1][0])][first, :2, 0].clone() for first in sorted(calls)]
 
 
+def _export(model) -> dict[str, list]:
+    """``{format: [(name, tensor)]}`` as rank 0 writes them; collective."""
+    from arctic_platform.model.weight_export import iter_model_weights
+
+    return {
+        weight_format: [
+            (name, tensor.clone())
+            for name, tensor in iter_model_weights(
+                model, weight_format, is_master=dist.get_rank() == 0, is_zero3=False, **options
+            )
+        ]
+        for weight_format, options in (("vllm", {}), ("hf", {"include_skipped": True}))
+    }
+
+
 def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeline: int, ep: int, case: _Case) -> dict:
     from deepspeed.utils import groups as ds_groups
     from deepspeed.utils import safe_get_full_fp32_param
@@ -708,6 +770,7 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
     first = step()
     recorded = dict(outputs=list(outputs), grads={name: list(value) for name, value in grads.items()})
     recorded["logprobs"] = list(logprobs)
+    exported = _export(model) if case.pipelines == 1 else {}
     later = [step(nonfinite), step()] if num_stages > 1 else []
     cancelled = _step_with_cancelling_rows(step, model, layout, case) if num_stages > 1 else []
     refusals = []
@@ -720,6 +783,7 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
         start=start,
         **recorded,
         **first,
+        exported=exported,
         later=later,
         cancelled=cancelled,
         magnitude=terms and terms.magnitude,
@@ -818,6 +882,13 @@ def runs(request, tmp_path_factory):
     return whole, staged, shard, case
 
 
+def _assert_same_bits(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Also apart: 0 and -0, which compare equal as numbers."""
+    assert actual.dtype == expected.dtype
+    integer = {1: torch.int8, 2: torch.int16, 4: torch.int32}[actual.dtype.itemsize]
+    torch_assert_equal(actual.contiguous().view(integer), expected.contiguous().view(integer))
+
+
 def _of_whole(runs, pipeline: int, sp_rank: int, field: str, name: str, *index) -> torch.Tensor:
     whole, _, shard, case = runs
 
@@ -835,7 +906,7 @@ def test_stages_load_the_whole_models_weights(runs):
         assert sorted(names) == sorted(whole[at]["start"])
         for part in parts:
             for name, value in part["start"].items():
-                torch_assert_equal(value, _of_whole(runs, *at, "start", name))
+                _assert_same_bits(value, _of_whole(runs, *at, "start", name))
 
 
 def test_the_loader_sets_the_virtual_hosts_and_reports_what_the_layers_hold(runs):
@@ -868,10 +939,10 @@ def test_every_layers_output_has_the_whole_models_bits(runs):
             for ours, theirs in zip(actual, expected, strict=True):
                 assert ours.dtype == torch.bfloat16
                 assert ours.abs().max() > 0
-                torch_assert_equal(ours, theirs)
+                _assert_same_bits(ours, theirs)
         assert not any(part["logprobs"] for part in parts[:-1])
         for ours, theirs in zip(parts[-1]["logprobs"], whole[at]["logprobs"], strict=True):
-            torch_assert_equal(ours, theirs)
+            _assert_same_bits(ours, theirs)
 
 
 def test_every_packs_gradients_have_the_whole_models_bits(runs):
@@ -884,54 +955,90 @@ def test_every_packs_gradients_have_the_whole_models_bits(runs):
                 if ".mlp.experts." in name and grads[0].shape != whole[at]["grads"][name][0].shape:
                     continue
                 for ours, theirs in zip(grads, whole[at]["grads"][name], strict=True):
-                    assert ours.dtype == theirs.dtype
-                    torch_assert_equal(ours, theirs)
+                    _assert_same_bits(ours, theirs)
                     compared += 1
     assert compared
 
 
 def test_every_pack_gives_every_used_parameter_one_gradient(runs):
     """Gradients are matched over packs by position, so none may be skipped, also not an expert's without rows: in
-    pack 1 two experts take every token, and some ranks hold neither. The vision tower and the sparse-attention
-    indexers take no gradient in any pack, with or without stages."""
+    pack 1 two experts take every token, and some ranks of a stage hold neither, for any virtual host. The vision tower
+    and the sparse-attention indexers take no gradient in any pack, with or without stages. The rows also show that a
+    stage replays the routes of its layers' global numbers."""
     whole, staged, _, case = runs
     idle = 0
     for at, parts in staged.items():
-        for part in [*parts, whole[at]]:
+        for part in [whole[at], *parts]:
             for name, grads in part["grads"].items():
                 unused = ".visual." in name or ".self_attn.indexer." in name
                 assert len(grads) == (0 if unused else _PACKS), name
                 if ".mlp.experts." in name:
-                    experts = part["held"][name.split(".experts.")[0]]
-                    assert [bool(row.any()) for row in grads[1]] == [expert < _TOPK for expert in experts], name
-                    idle += not grads[1].any()
+                    moe = name.split(".experts.")[0]
+                    replayed = _replayed_experts(int(moe.split(".layers.")[1].split(".")[0]))
+                    experts = part["held"][moe]
+                    assert [bool(row.any()) for row in grads[1]] == [expert in replayed for expert in experts], name
+                    idle += part is not whole[at] and not grads[1].any()
     assert idle
 
 
+_LARGEST_SHARE = 0.05  # of the bound below, which allows 1; a little above what the test model shows
+
+
+def _share_of_bound(ours, theirs, terms: float | torch.Tensor, size: torch.Tensor) -> float:
+    """The largest difference of two FP32 sums of the same ``terms`` numbers in other orders, as a share of its bound.
+
+    A sum of N terms is off by at most (N - 1) u / (1 - (N - 1) u), u = 2^-24, times ``size``, the sum of the terms'
+    magnitudes, whatever its order. ``theirs`` may also be the exact mean of such sums over a part of the terms each.
+    """
+    count = torch.as_tensor(terms, dtype=torch.float64)
+    gamma = (count - 1).clamp(min=0) * 2.0**-24
+    bound = (2 * gamma / (1 - gamma)).reshape(-1, *[1] * (size.ndim - 1)).expand_as(size) * size
+    difference = (ours.double() - theirs).abs()
+    assert not difference[bound == 0].any()
+    return float((difference / bound.clamp(min=torch.finfo(torch.float64).tiny)).max())
+
+
 def test_reduced_gradients_are_the_mean_over_pipelines_and_the_norm_covers_the_model(runs):
-    # FP32 rounding only: gloo cuts other buckets into other segments and adds them in another order.
     whole, staged, _, case = runs
     shards_differ = case.owners != _EP and not case.fp32
     squares = {}
+    shares: dict = {"dense": {}, "expert": {}}
+    sizes: dict = {}  # of the terms that every pack and rank adds to a gradient
+
+    def terms_of(name, sp_rank):
+        """The packs' gradients, which have the whole model's bits: how many, and the sum of their magnitudes."""
+        copies = range(sp_rank % _EP, case.sp, _EP) if ".mlp.experts." in name else range(case.sp)
+        if (key := (name, copies[0])) not in sizes:
+            packs = [grad for p in range(case.pipelines) for r in copies for grad in whole[p, r]["grads"][name]]
+            sizes[key] = len(packs), sum(grad.double().abs() for grad in packs)
+        return sizes[key]
+
     for (pipeline, sp_rank), parts in staged.items():
         for part in parts:
             for name, ours in part["reduced"].items():
                 theirs = sum(_of_whole(runs, p, sp_rank, "reduced", name).double() for p in range(case.pipelines))
                 theirs = theirs / case.pipelines
                 # Two copies of an expert round their gradients to BF16 where one owner rounds once.
-                split = ".mlp.experts." in name and shards_differ
-                if case.fp32 and ".mlp.experts." in name:
-                    # Both sum the same FP32-exact products g * x of N rows, in other orders. A sum of N terms is off
-                    # by at most (N - 1) u / (1 - (N - 1) u) times the sum of their magnitudes, whatever its order.
-                    count = sum(_of_whole(runs, p, sp_rank, "rows", name) for p in range(case.pipelines))
-                    size = sum(_of_whole(runs, p, sp_rank, "magnitude", name) for p in range(case.pipelines))
-                    gamma = (count - 1).clamp(min=0)[:, None, None] * 2.0**-24
-                    bound = 2 * gamma / (1 - gamma) * size / case.pipelines
-                    assert ((ours.double() - theirs).abs() <= bound).all(), name
-                torch_assert_close(
-                    ours.double(), theirs, rtol=0, atol=float(theirs.abs().max()) * (2**-7 if split else 1e-5)
-                )
+                expert = ".mlp.experts." in name
+                if expert and shards_differ:
+                    torch_assert_close(ours.double(), theirs, rtol=0, atol=float(theirs.abs().max()) * 2**-7)
+                else:
+                    if expert and case.fp32:  # the terms are the products g * x of the expert's rows, exact in FP32
+                        count = sum(_of_whole(runs, p, sp_rank, "rows", name) for p in range(case.pipelines))
+                        size = sum(_of_whole(runs, p, sp_rank, "magnitude", name) for p in range(case.pipelines))
+                    else:
+                        count, size = terms_of(name, sp_rank)
+                    if not isinstance(size, torch.Tensor):
+                        assert not ours.any() and not theirs.any(), name  # no pack gives it a gradient
+                    else:
+                        share = _share_of_bound(ours, theirs, count, size / case.pipelines)
+                        shares["expert" if expert else "dense"][name, pipeline, sp_rank] = share
                 squares[name, sp_rank % _EP if ".experts." in name else 0] = float(theirs.square().sum())
+    for kind, seen in shares.items():
+        if seen:
+            print(f"{kind}: the largest difference is {max(seen.values()):.3f} of its bound")
+            assert max(seen.values()) <= _LARGEST_SHARE, kind
+    assert shares["dense"] and bool(shares["expert"]) != shards_differ
     norms = {run["norm"] for parts in staged.values() for run in parts}
     assert len(norms) == 1
     norm = sum(squares.values()) ** 0.5
@@ -951,6 +1058,25 @@ def test_reduced_gradients_are_the_mean_over_pipelines_and_the_norm_covers_the_m
                     expected.abs().max()
                 )
                 torch_assert_close(after.double(), expected, rtol=0, atol=atol)
+
+
+def test_the_export_after_a_clipped_update_is_the_whole_models(runs):
+    """The weights are placed (``_PLACED``), and each rank's experts come from several virtual hosts."""
+    whole, staged, _, case = runs
+    if case.pipelines > 1:
+        pytest.skip("each whole run trains on the packs of one pipeline")
+    for weight_format, expected in whole[0, 0]["exported"].items():
+        actual = staged[0, 0][0]["exported"][weight_format]
+        assert [(name, t.shape, t.dtype) for name, t in actual] == [(name, t.shape, t.dtype) for name, t in expected]
+        for (name, ours), (_, theirs) in zip(actual, expected, strict=True):
+            if ours.dtype == torch.float32:  # shows the order of the gradients' sums
+                torch_assert_close(ours, theirs, rtol=0, atol=2.0**-22 * float(theirs.abs().max()), msg=name)
+            else:
+                _assert_same_bits(ours, theirs)
+    for part in staged[0, 0]:
+        for name, value in part["after"].items():
+            if ".mlp.experts." in name:
+                assert not torch.equal(value, part["start"][name].float()), name
 
 
 def test_a_non_finite_gradient_of_one_rank_and_one_request_skips_the_step_everywhere(runs):

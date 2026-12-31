@@ -714,8 +714,9 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
     layout = current_layout()
     held = len(language_model.layers)
     ac_config.check_layers_exist(held if layout is None else language_model.config.num_hidden_layers)
-    for layer_name, transformer_block in language_model.layers.named_children():
-        layer_id = int(layer_name)  # the global number, also in a stage that holds only some of the layers
+    for layer_id, (layer_name, transformer_block) in enumerate(language_model.layers.named_children()):
+        if layout is not None:
+            layer_id = int(layer_name)  # the global number: a stage holds only some of the layers
         if not ac_config.checkpoints(layer_id):
             if offload_manager is not None:
                 # Not recomputed: its saved intermediates stay on the GPU (the memory spent instead).
