@@ -22,6 +22,7 @@ the expert exchange); both runs use the same ones.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -417,6 +418,9 @@ def test_options_and_families_without_stages_are_refused(monkeypatch):
     from arctic_platform.model.config import ModelSpec
     from arctic_platform.model.config import ParallelismConfig
     from arctic_platform.model.config import Patches
+    from arctic_platform.model.implementations.debug import token_combine
+    from arctic_platform.model.implementations.moe.distributed import token_permute
+    from arctic_platform.model.implementations.moe.token_combine import sum_rows_by_token
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next
     from arctic_platform.model.loader import LoaderContext
     from arctic_platform.model.loaders import flash_moe
@@ -435,6 +439,12 @@ def test_options_and_families_without_stages_are_refused(monkeypatch):
     deterministic = types.SimpleNamespace(loader_options={"debug": {"full_determinism": True}})
     with pytest.raises(NotImplementedError, match="full_determinism"):
         flash_moe.load_glm5_next(LoaderContext(spec=deterministic))
+    # Nor may a staged load inherit that fold from an earlier load in the process.
+    token_combine.bind_row_sum(functools.partial(token_combine.fixed_order_sum_rows_by_token, top_k=2))
+    monkeypatch.setattr(flash_moe, "_load", mock.Mock(side_effect=InterruptedError))
+    with pytest.raises(InterruptedError):
+        flash_moe.load_glm5_next(LoaderContext(spec=types.SimpleNamespace(loader_options={})))
+    assert token_permute.sum_rows_by_token is sum_rows_by_token
     family = mock.PropertyMock(return_value="glm5_next")
     monkeypatch.setattr(LoaderContext, "hf_model_family", family)
     with pytest.raises(NotImplementedError, match="vLLM-aligned forward"):

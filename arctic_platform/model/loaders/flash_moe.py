@@ -29,8 +29,10 @@ from pydantic import field_validator
 
 from arctic_platform.model.config import ModelSpec
 from arctic_platform.model.implementations.debug.determinism import full_determinism_enabled
+from arctic_platform.model.implementations.debug.token_combine import bind_row_sum
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
+from arctic_platform.model.implementations.moe.token_combine import sum_rows_by_token
 from arctic_platform.model.implementations.qwen38 import QWEN38_ATTN_BACKEND
 from arctic_platform.model.implementations.qwen38 import QWEN38_NUM_EXPERTS
 from arctic_platform.model.loader import LoadedModel
@@ -263,6 +265,7 @@ def load_glm5_next(ctx: LoaderContext) -> LoadedModel:
         }
         if given := sorted(name for name, value in refused.items() if value):
             raise NotImplementedError(f"{STAGES_ENV} does not support the loader options {given}")
+        bind_row_sum(sum_rows_by_token)  # an earlier load in this process may have left the deterministic fold
     loaded = _load(ctx, load_glm5_next_model)
     if options.vllm_aligned:
         from arctic_platform.model.implementations.vllm_aligned.glm5_next import apply_vllm_aligned_glm5_next

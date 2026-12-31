@@ -53,6 +53,7 @@ class _Failures:
     def __init__(self, export: int):
         self.store = dist.distributed_c10d._get_default_store()
         self.key = f"stage_export/{export}/failure"
+        self.finished = f"stage_export/{export}/finished"
 
     def publish(self, message: str) -> None:
         self.store.compare_set(self.key, "", message)
@@ -62,6 +63,15 @@ class _Failures:
 
         if self.store.check([self.key]):
             raise CollectiveWeightExportError(self.store.get(self.key).decode())
+
+    def finish(self) -> None:
+        """Rank 0 returns only once every rank is through: a checkpoint's peers leave the report of a failure to it."""
+        others = dist.get_world_size() - 1
+        if dist.get_rank() != 0:
+            self.store.add(self.finished, 1)
+            return
+        self.wait(lambda: self.store.add(self.finished, 0) == others, _HEADER_CHECK_SECONDS)
+        self.store.delete_key(self.finished)
 
     def wait(self, done: Callable[[], bool], poll_seconds: float) -> None:
         """Return once ``done``; raise when a rank has failed, or after the process group's timeout."""
@@ -182,6 +192,8 @@ def iter_staged_export(
         for index, stage in units:
             where = f"stage {stage}, layer {index}"
             yield from _export_unit(model, layout, by_layer, export_layer, failures, index, stage, seen)
+        where = "end"
+        failures.finish()
     except GeneratorExit:
         failures.publish(f"staged weight export: {where}: rank 0's caller stopped reading")
         raise

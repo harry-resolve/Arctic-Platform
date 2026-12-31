@@ -391,6 +391,22 @@ def _interrupted(rank, stages, kind, weight_format):
     layout = stages.layout = _layout(rank, (2, 2, 2), 2)
     model = _stage_model(_whole_model(), layout, rank % _EP)
     _register(model)
+    if kind == "last header" and rank == 5:
+        from arctic_platform.model.implementations.moe import stage_export
+
+        last = stage_export._agree_on_units  # the units, in stream order
+        units, original_unit = [], stage_export._export_unit
+
+        def agree(*args):
+            units.extend(last(*args))
+            return units
+
+        def fails_after_the_last_gather(*args):
+            yield from original_unit(*args)
+            if args[5:7] == units[-1]:
+                raise MemoryError("no memory for the header")
+
+        stage_export._agree_on_units, stage_export._export_unit = agree, fails_after_the_last_gather
     if kind == "gather" and rank == 2:
         calls, original = [], dist.all_gather
 
@@ -426,20 +442,26 @@ def _interrupted_entry(rank, world, worker, args, tmp, results):
         ("layers.0.", [1], "stage 0, layer 0: rank 0's caller stopped reading"),
         ("layers.2.", [2, 3], "stage 1, layer 2: rank 0's caller stopped reading"),
         ("gather", [3], "stage 1, layer 2: RuntimeError: no memory for a shard"),
+        ("last header", [4], "MemoryError: no memory for the header"),
     ],
-    ids=["reader of its own stage", "reader of another stage", "master between two gathers"],
+    ids=[
+        "reader of its own stage",
+        "reader of another stage",
+        "master between two gathers",
+        "peer after its last unit",
+    ],
 )
 def test_a_rank_that_leaves_the_export_ends_it_on_every_rank(tmp_path, kind, blocked, reason, weight_format):
-    """``blocked`` ranks may sit in a CPU collective, which only the group's timeout ends."""
+    """``blocked`` ranks may sit in a CPU collective or transfer, which only the group's timeout ends."""
     results = _run(_interrupted, tmp_path, 6, kind, weight_format, entry=_interrupted_entry)
     for rank in range(6):
         error, seconds = results[rank]
         assert seconds < (2 * _GROUP_TIMEOUT if rank in blocked else _GROUP_TIMEOUT / 2), rank
         if rank == 0:
-            assert (reason if kind == "gather" else "the sampler is gone") in error
+            assert (reason if kind in ("gather", "last header") else "the sampler is gone") in (error or "no error")
         elif weight_format == "hf":
             assert error is None, rank  # a checkpoint's peers return, to reach the writer's status barrier
-        elif rank not in blocked and kind != "layers.2.":
+        elif rank not in blocked and kind not in ("layers.2.", "last header"):
             assert reason in error, rank
         elif rank not in blocked:  # tensors this small need no receiver: a rank may be through before rank 0 stops
             assert error is None or reason in error, rank
