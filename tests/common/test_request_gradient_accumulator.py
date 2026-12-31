@@ -61,6 +61,7 @@ def _scenario(env, kind="net", requests=(5,), boundary=True, **more):
         unused=False,
         fp32grad=False,
         stub=True,
+        plant=False,
     )
     return scenario | defaults | more
 
@@ -90,6 +91,8 @@ _SCENARIOS = dict(
     precise_fp32=_scenario("host", kind="precise", requests=(4,), fp32grad=True),
     precise_fp32_oversized=_scenario("host", kind="precise", requests=(4,), fp32grad=True, bucket=50, host=2),
     fp32_without_accumulator=_scenario(None, requests=(), fp32grad=True),
+    # An FP32 expert gradient left behind (as by a failed backward), then a restore between the requests: dropped.
+    fp32_restore=_scenario("host", kind="precise", requests=(2, 2), fp32grad=True, restore=True, plant=True),
     # The FP32 switch on rank 0 only: refused on every rank at build, not mixed silently.
     fp32_one_rank=_scenario("host", requests=(), fp32grad="rank0"),
     # A bucket of 50 elements: every expert and dense weight is larger and bypasses the bucket, over two requests.
@@ -277,9 +280,15 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
                     import torch.distributed as dist
 
                     phase[:] = ["restore"]
+                    if scenario["plant"]:
+                        expert = next(p for n, p in engine.module.named_parameters() if ".experts." in n)
+                        setattr(expert, request_gradient_accumulator.FP32_GRAD_ATTR, torch.ones(expert.shape))
                     states = [None] * _WORLD  # ZeRO-2 loads the partitions of every rank
                     dist.all_gather_object(states, engine.optimizer.state_dict())
                     engine.optimizer.load_state_dict(states, load_optimizer_states=True)
+                    result["left_after_restore"] = sum(
+                        hasattr(p, request_gradient_accumulator.FP32_GRAD_ATTR) for p in engine.module.parameters()
+                    )
                 for index in range(count):
                     if scenario["restore"] and number == 1 and index == 1:
                         phase[:] = ["export"]
@@ -648,7 +657,13 @@ def _precise_expected(rank: int, param: str, shape, fp32: bool) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     "name,fp32",
-    [("precise_base", False), ("precise_host", False), ("precise_fp32", True), ("precise_fp32_oversized", True)],
+    [
+        ("precise_base", False),
+        ("precise_host", False),
+        ("precise_fp32", True),
+        ("precise_fp32_oversized", True),
+        ("fp32_restore", True),
+    ],
 )
 def test_fp32_expert_gradients_keep_what_bf16_drops(ranks, name, fp32):
     for rank, record in enumerate(ranks):
@@ -674,3 +689,10 @@ def test_the_fp32_switch_set_on_some_ranks_only_is_refused_on_every_rank(ranks):
         result = record["results"]["fp32_one_rank"]
         assert not result["built"], "an engine built with the FP32 switch on one rank only"
         assert "set alike on every rank; it is 1 on ranks [0] only" in (result["error"] or ""), result["error"]
+
+
+def test_a_restore_drops_fp32_expert_gradients_a_failed_backward_left_behind(ranks):
+    """A stale FP32 tensor must not outlive a restore: a later backward that failed to produce one would otherwise
+    have it taken silently in place of raising."""
+    for record in ranks:
+        assert record["results"]["fp32_restore"]["left_after_restore"] == 0
