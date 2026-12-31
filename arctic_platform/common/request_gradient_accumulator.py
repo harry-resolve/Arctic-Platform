@@ -850,8 +850,14 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
 
     world = dist.get_world_size()
     me = dist.get_rank()
-    hosts: list = [None] * world
-    dist.all_gather_object(hosts, _host_name())
+    expert_grad_fp32 = expert_grad_fp32_from_env()
+    gathered: list = [None] * world
+    dist.all_gather_object(gathered, (_host_name(), expert_grad_fp32))
+    hosts = [host for host, _ in gathered]
+    # Every rank must take FP32 expert gradients, or none: a rank without them would add bf16-rounded terms silently.
+    if len({fp32 for _, fp32 in gathered}) != 1:
+        on = [rank for rank, (_, fp32) in enumerate(gathered) if fp32]
+        raise refuse(f"{FP32_GRAD_ENV} set alike on every rank; it is 1 on ranks {on[:8]} only")
     roles: dict[int, int] = {}
     for index, pg in enumerate(optimizer.real_dp_process_group):
         roles.setdefault(id(pg), index)
@@ -920,7 +926,7 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
         local = sum(param.numel() for param in params)
         own = int(optimizer.partition_size[index])
         host_bytes += 4 * (local // group.host_size if group.host is not None else max(0, local - own))
-    accumulator = RequestGradientAccumulator(optimizer, groups, host_world, auto_drain, expert_grad_fp32_from_env())
+    accumulator = RequestGradientAccumulator(optimizer, groups, host_world, auto_drain, expert_grad_fp32)
     accumulator.host_bytes = host_bytes
     logger.info(
         "request gradient accumulation installed: %s=host, %d ranks on %d hosts, %d process groups (%d summed on the "
