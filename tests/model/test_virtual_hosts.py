@@ -615,7 +615,7 @@ def _trace_launches():
     return trace
 
 
-def _launch_worker(rank, chunk_size, detached_host, receivers):
+def _launch_worker(rank, chunk_size, detached_host, receivers, only_weights):
     from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
     from arctic_platform.model.implementations.moe.layers.moe import install_combine_replay
 
@@ -640,6 +640,14 @@ def _launch_worker(rank, chunk_size, detached_host, receivers):
     g = torch.Generator().manual_seed(rank)
     routed = torch.stack([torch.tensor(owned)[torch.randperm(len(owned), generator=g)[:TOPK]] for _ in range(20)])
     received, run = [], moe._run_local_routed_experts
+    waited, wait = [], ucclep.HostExchanges.wait_output_grad
+
+    def counted_wait(self, host):
+        if self.output_events[host] is not None:
+            waited.append(host)
+        wait(self, host)
+
+    ucclep.HostExchanges.wait_output_grad = counted_wait
 
     def experts(rows, *args):
         out = run(rows, *args)
@@ -648,24 +656,30 @@ def _launch_worker(rank, chunk_size, detached_host, receivers):
         return out.detach() if rank == 0 and (len(received) - 1) % HOSTS == detached_host else out
 
     moe._run_local_routed_experts = experts
-    x = _wide((1, 20, DIM), g).requires_grad_()
+    x = _wide((1, 20, DIM), g).requires_grad_(not only_weights)
+    moe.router.requires_grad_(not only_weights)
     with _integer_histc_on_cpu():
         out = checkpoint(moe, x, routed[None], use_reentrant=False, early_stop=False)
         out.backward(torch.ones_like(out))
     assert (sum(received) == 0) == (rank >= receivers)
-    assert torch.isfinite(x.grad).all() and torch.isfinite(moe.router.gate.weight.grad).all()
+    for grad in (x.grad, moe.router.gate.weight.grad):
+        assert grad is None if only_weights else torch.isfinite(grad).all()
+    grads = [weight.grad for weight in moe.experts.parameters()]
+    assert rank >= receivers or all(torch.isfinite(grad).all() and grad.any() for grad in grads)
     assert not ucclep._handle_cache and not ucclep._pending_combine_events
-    return trace
+    return trace, waited
 
 
 @pytest.mark.parametrize(
-    "chunk_size,detached_host,receivers,ranks",
-    [(None, None, 1, 2), (16, None, 1, 2), (None, 1, 1, 2), (None, None, 2, 8)],
+    "chunk_size,detached_host,receivers,only_weights,ranks",
+    [(None, None, 1, False, 2), (16, None, 1, False, 2), (None, 1, 1, False, 2)]
+    + [(None, None, 2, False, 8), (None, None, 2, True, 8)],
 )
 def test_every_rank_launches_the_same_exchanges_in_the_same_order(
-    tmp_path, chunk_size, detached_host, receivers, ranks
+    tmp_path, chunk_size, detached_host, receivers, only_weights, ranks
 ):
-    """Also a rank that receives no rows, one whose tokens skip a virtual host, and one without a host's gradient."""
+    """Also a rank that receives no rows, one whose tokens skip a virtual host, one without a host's gradient, and a
+    layer in which only the experts' weights have a gradient, as above frozen layers."""
     chunks = 1 if chunk_size is None else 2
     first = [HOSTS * c for c in range(2 * chunks)]  # of each chunk's dispatches, in forward and then in recompute
     forward = [("dispatch", 0), ("dispatch", 1), ("combine", 0), ("dispatch", 2), ("combine", 1)]
@@ -673,9 +687,17 @@ def test_every_rank_launches_the_same_exchanges_in_the_same_order(
     want = [(kind, c + v) for c in first[:chunks] for kind, v in forward]
     want += [("dispatch", c + v) for c in first[chunks:] for v in range(HOSTS)]
     for c in reversed(first[:chunks]):
-        want += [(kind, c + v) for kind in ("output grad", "input grad") for v in range(HOSTS)]
-    for trace in _spawn(_launch_worker, tmp_path, chunk_size, detached_host, receivers, world=ranks):
+        # The hosts' backward runs last host first, so its rows are sent first.
+        want += [("output grad", c + v) for v in reversed(range(HOSTS))]
+        want += [] if only_weights else [("input grad", c + v) for v in range(HOSTS)]
+    for trace, waited in _spawn(
+        _launch_worker, tmp_path, chunk_size, detached_host, receivers, only_weights, world=ranks
+    ):
         assert trace == want
+        # Each host's rows are waited for once, also where nothing reads them.
+        assert sorted(waited) == sorted(list(range(HOSTS)) * chunks)
+        if detached_host is None and receivers == 1:
+            assert waited == list(reversed(range(HOSTS))) * chunks
 
 
 def _one_host_worker(rank):

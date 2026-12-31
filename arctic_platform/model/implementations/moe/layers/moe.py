@@ -1490,8 +1490,8 @@ class MoE(nn.Module):
         host's ranks, the hosts. Rank ``g`` here holds, in order, the experts of the V ranks with its GPU index
         (``expert_placement.virtual_host_slots``). Each virtual host is one ordinary exchange of its own experts,
         which does the first two levels; the token's home folds the V results. In backward the V dispatch gradients
-        fold the same way, and two nodes launch all exchanges in host order (``ucclep.HostExchanges``). A token without
-        experts on a virtual host is not sent there, and adds a zero.
+        fold the same way, and two nodes launch all exchanges in a fixed order (``ucclep.HostExchanges``). A token
+        without experts on a virtual host is not sent there, and adds a zero.
         """
         from ..distributed import ucclep
 
@@ -1527,9 +1527,11 @@ class MoE(nn.Module):
         if self.combine_replay is not None:
             self.combine_replay.start()
 
+        weights_need_grad = any(weight.requires_grad for weight in self.experts.parameters())
+
         def exchange_chunk(hidden, chunk_slots, chunk_hosts, scores):
             exchanges = ucclep.HostExchanges(hosts)
-            host_inputs, host_scores, tie = ucclep.fan_out_hosts(hidden, scores, exchanges)
+            host_inputs, host_scores, tie = ucclep.fan_out_hosts(hidden, scores, exchanges, weights_need_grad)
 
             def dispatch(host):
                 # A zero weight sends nothing; every weight keeps its top-k column, so its gradient has one source.

@@ -434,8 +434,8 @@ class HostExchanges:
     """The V exchanges of one expert call, one per virtual host, and what their backward passes between nodes.
 
     Every rank must launch the same collectives in the same order. In forward and recompute the caller's loop fixes
-    it. In backward two nodes launch everything, each in host order: ``_FoldHosts`` the V dispatches of the output's
-    gradient, ``_FanOutHosts`` the V combines of the input's. The nodes of a single host only wait for or hand over
+    it. In backward two nodes launch everything: ``_FoldHosts`` the V dispatches of the output's gradient, last host
+    first, as the hosts' backward runs, and ``_FanOutHosts`` the V combines of the input's, in host order. The nodes of a single host only wait for or hand over
     tensors, so neither autograd's order among hosts nor a host without a gradient on some rank changes the launches.
     An edge from the fold straight to the fan-out (``tie``) runs both nodes even where no host's rows have a graph.
     """
@@ -463,7 +463,7 @@ def _placeholder(like: torch.Tensor, shape: torch.Size) -> torch.Tensor:
 
 class _FanOutHosts(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, scores: torch.Tensor, exchanges: HostExchanges):
+    def forward(ctx, x: torch.Tensor, scores: torch.Tensor, exchanges: HostExchanges, anchor: torch.Tensor | None):
         ctx.exchanges = exchanges
         ctx.x_dtype, ctx.scores_dtype = x.dtype, scores.dtype
         ctx.set_materialize_grads(False)
@@ -475,9 +475,12 @@ class _FanOutHosts(torch.autograd.Function):
     def backward(ctx, *_):
         assert _buffer is not None
         exchanges, need_scores = ctx.exchanges, ctx.needs_input_grad[1]
+        for host in range(len(exchanges.handles)):
+            exchanges.wait_output_grad(host)  # a host whose rows have no gradient here never waited
+        if not (ctx.needs_input_grad[0] or need_scores):
+            return None, None, None, None
         grads, score_grads, events = [], [], []
         for host, handle in enumerate(exchanges.handles):
-            exchanges.wait_output_grad(host)  # a host whose rows have no gradient here never waited
             (rows, scores), exchanges.input_grads[host] = exchanges.input_grads[host], (None, None)
             rows_shape, scores_shape = exchanges.received[host]
             device = exchanges.device
@@ -501,7 +504,7 @@ class _FanOutHosts(torch.autograd.Function):
         del rows, scores, after_event, events  # the received rows, before the fold allocates
         grad_x = fold_hosts(grads).to(ctx.x_dtype)
         # A routing weight went to one host; the others return zeros for it.
-        return grad_x, fold_hosts(score_grads).to(ctx.scores_dtype) if need_scores else None, None
+        return grad_x, fold_hosts(score_grads).to(ctx.scores_dtype) if need_scores else None, None, None
 
 
 class _HostDispatch(torch.autograd.Function):
@@ -570,16 +573,16 @@ class _FoldHosts(torch.autograd.Function):
     def backward(ctx, grad: torch.Tensor):
         assert _buffer is not None
         exchanges, grad = ctx.exchanges, grad.contiguous()
-        grads = []
-        for host, handle in enumerate(exchanges.handles):
-            grad_rows, _, _, _, _, exchanges.output_events[host] = _buffer.dispatch(
+        grads: list[torch.Tensor | None] = [None] * len(exchanges.handles)
+        # Autograd runs the hosts' backward last host first: launched in that order, the first waits for one launch.
+        for host in reversed(range(len(grads))):
+            grads[host], _, _, _, _, exchanges.output_events[host] = _buffer.dispatch(
                 x=grad,
-                handle=handle,
+                handle=exchanges.handles[host],
                 previous_event=_new_event_overlap(),
                 async_finish=True,
                 allocate_on_comm_stream=True,
             )
-            grads.append(grad_rows)
         # Not waited for: each host's _HostCombine waits before its experts' backward reads the rows.
         return None, grad.new_zeros(0), *grads
 
@@ -596,12 +599,16 @@ class _ReplayedFold(torch.autograd.Function):
         raise RuntimeError("a replayed fold is only part of a recompute and has no backward")
 
 
-def fan_out_hosts(x: torch.Tensor, scores: torch.Tensor, exchanges: HostExchanges):
+def fan_out_hosts(x: torch.Tensor, scores: torch.Tensor, exchanges: HostExchanges, weights_need_grad: bool):
     """``x`` and the routing weights once per virtual host. Their gradients come from the hosts' combines, folded as
     ``fold_combined_hosts`` folds the outputs; autograd would add them in their own dtype, in the order they arrive.
     Third, the ``tie`` that fold takes."""
-    tie, *outputs = _FanOutHosts.apply(x, scores, exchanges)
     hosts = len(exchanges.handles)
+    if weights_need_grad and torch.is_grad_enabled() and not (x.requires_grad or scores.requires_grad):
+        # Above frozen layers only the experts' weights have a gradient, and a rank without rows no graph to them.
+        anchor = x.new_zeros(0).requires_grad_()
+        return [x] * hosts, [scores] * hosts, _FanOutHosts.apply(x, scores, exchanges, anchor)[0]
+    tie, *outputs = _FanOutHosts.apply(x, scores, exchanges, None)
     return outputs[:hosts], outputs[hosts:], tie
 
 
