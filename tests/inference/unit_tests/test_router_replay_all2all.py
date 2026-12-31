@@ -70,7 +70,10 @@ class _FakePG:
 
     def __init__(self, peers):
         self._peers = list(peers)
-        self.store = SimpleNamespace(timeout=timedelta(seconds=300), check=lambda keys: False)
+        # These tests run one rank at a time, so a sender finds every receiver's confirmation already there.
+        self.store = SimpleNamespace(
+            timeout=timedelta(seconds=300), check=lambda keys: False, add=lambda key, n: len(self._peers),
+        )
 
     def all_gather_obj(self, mine):
         return [mine if m.rank == mine.rank else m for m in self._peers]

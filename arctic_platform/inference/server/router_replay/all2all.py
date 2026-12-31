@@ -79,6 +79,7 @@ _PINNED_CHUNK_BYTES = 64 << 20
 _FLOOR_BYTES_PER_S = 100 * 1000**2
 # How often a rank in the data phase looks for an abort published by a peer.
 _ABORT_POLL_S = 1.0
+_STORED_POLL_S = 0.1
 # "1" on every rank, senders and receivers: each sender fills its staged rounds in its own receiver order (_stagger).
 STAGGER_ROUNDS_ENV = "ARCTIC_ROUTER_REPLAY_STAGGER_ROUNDS"
 _STORE_UNREACHABLE = "router-replay group's store is unreachable"
@@ -134,6 +135,7 @@ class _PerRankManifest:
     token_ranges: dict[str, tuple[int, int]] | None = None
     supports_token_ranges: bool = False
     stagger_rounds: bool = False
+    confirms_stored: bool = False
     free_bytes: int | None = None
     exchange_token: str | None = None
     comm_aborted: bool = False
@@ -305,7 +307,10 @@ def _plan_rounds(
         staggered = _fill_rounds(_stagger(manifests, plan), budget, receivers)
         if len(staggered) <= len(rounds) and _fits_free_memory(manifests, staggered):
             return staggered
-        logger.info("router-replay: plan order kept; staggered rounds need more rounds or more device memory than is free")
+        logger.info(
+            "router-replay: plan order kept; staggered rounds need more rounds, more device memory than is free, "
+            "or a host cache on every sender"
+        )
     return rounds
 
 
@@ -602,8 +607,10 @@ class RouterReplayGroup:
 
         The evict set is derived from the gathered receiver manifests (the
         sids this rank just sent to receivers that requested discard) and is
-        removed *after* a successful exchange, so a missing-data raise does
-        not lose entries needed for a retry.
+        removed *after* a successful exchange, which includes every receiver
+        having stored its captures when all of them confirm that, so neither a
+        missing-data raise nor a receiver's failure loses entries needed for a
+        retry.
         """
         if self._closed:
             raise RuntimeError("RouterReplayGroup is closed")
@@ -611,10 +618,15 @@ class RouterReplayGroup:
             raise RuntimeError(f"send() called on role={self.role!r}")
         snapshot = cache_tx.snapshot()
         manifest = self._build_send_manifest(snapshot, cache_device=cache_tx.device)
-        plan, _, rounds, abort_key = self._exchange_manifest(manifest)  # raises on untolerated missing
-        n_sent = self._bounded(
-            abort_key, plan, lambda: self._run_data_exchange_send(rounds, snapshot, budget=manifest.staging_bytes)
-        )
+        plan, _, rounds, abort_key, confirming = self._exchange_manifest(manifest)  # raises on untolerated missing
+
+        def run() -> int:
+            n = self._run_data_exchange_send(rounds, snapshot, budget=manifest.staging_bytes)
+            if confirming:
+                self._await_stored(abort_key, confirming)
+            return n
+
+        n_sent = self._bounded(abort_key, plan, run)
         discard_sample_ids = [
             op.sample_id
             for op in plan
@@ -677,7 +689,7 @@ class RouterReplayGroup:
             cache_device=cache_rx.device,
         )
         try:
-            plan, missing, rounds, abort_key = self._exchange_manifest(manifest)
+            plan, missing, rounds, abort_key, confirming = self._exchange_manifest(manifest)
         except RouterReplayMissingError:
             self._n_missing_raises += 1
             raise
@@ -688,7 +700,16 @@ class RouterReplayGroup:
                 "sender (allow_missing) ids_head=%s",
                 len(dropped), len(needed_sample_ids), dropped[:8],
             )
-        n_recv = self._bounded(abort_key, plan, lambda: self._run_data_exchange_recv(rounds, cache_rx))
+
+        def run() -> int:
+            n = self._run_data_exchange_recv(rounds, cache_rx)
+            if confirming:
+                # A host cache's put() returns before its copy off the device lands.
+                torch.cuda.current_stream(self.device).synchronize()
+                self.pg.store.add(f"{abort_key}/stored", 1)
+            return n
+
+        n_recv = self._bounded(abort_key, plan, run)
         self._n_exchanges += 1
         self._n_tensors_recv += n_recv
         result = {"tensors_recv": n_recv, "dropped_sample_ids": dropped}
@@ -793,6 +814,7 @@ class RouterReplayGroup:
             token_ranges=None if token_ranges is None else dict(token_ranges),
             supports_token_ranges=True,
             stagger_rounds=self.stagger_rounds,
+            confirms_stored=True,
             free_bytes=_device_free_bytes(self.device) if stages and self.stagger_rounds else None,
             exchange_token=uuid.uuid4().hex,
             comm_aborted=self._comm_aborted,
@@ -800,12 +822,14 @@ class RouterReplayGroup:
 
     def _exchange_manifest(
         self, mine: _PerRankManifest,
-    ) -> tuple[list[_TransferOp], set[str], list[list[_TransferOp]], str | None]:
+    ) -> tuple[list[_TransferOp], set[str], list[list[_TransferOp]], str | None, int]:
         """Phase A + Phase B: gather manifests, compute plan, raise if missing or unfit.
 
         Returns the plan, the tolerated missing set (empty unless every
         receiver needing a missing sid set ``allow_missing``), the plan
-        split into the rounds Phase C runs, and this exchange's abort key.
+        split into the rounds Phase C runs, this exchange's abort key, and
+        how many receivers confirm that they stored their captures (0 when
+        none asked for a discard, or one cannot confirm).
         """
         try:
             all_manifests: list[_PerRankManifest] = self.pg.all_gather_obj(mine)
@@ -841,7 +865,11 @@ class RouterReplayGroup:
             raise RouterReplayExchangeError("router-replay send refused before any transfer: " + "; ".join(unfit))
         if abort_key is not None and any(m.comm_aborted for m in all_manifests):
             self._rebuild_comm(abort_key)
-        return plan, missing, rounds, abort_key
+        receivers = [m for m in all_manifests if m.role == "receiver"]
+        confirming = abort_key is not None and all(m.confirms_stored for m in receivers)
+        return plan, missing, rounds, abort_key, (
+            len(receivers) if confirming and any(m.discard for m in receivers) else 0
+        )
 
     # ------------------------------------------------------------------
     # Failure path: abort, watchdog, rebuild
@@ -899,14 +927,22 @@ class RouterReplayGroup:
                     self.rank, elapsed, deadline_s, max_bytes,
                 )
 
+    def _await_stored(self, abort_key: str, receivers: int) -> None:
+        """Block until every receiver has stored its captures; the watchdog ends the wait on a failure or deadline."""
+        while self.pg.store.add(f"{abort_key}/stored", 0) < receivers:
+            if self._abort_reason is not None:
+                raise RouterReplayExchangeError(self._abort_reason)
+            time.sleep(_STORED_POLL_S)
+
     def _bounded(self, abort_key: str | None, plan: list[_TransferOp], run: Callable[[], int]) -> int:
         """Run Phase C; on a failure or stall, abort and raise ``RouterReplayExchangeError``.
 
         The deadline is the store timeout plus the bytes of the rank that
         moves the most at the floor rate; a peer's published failure is seen
         within ``_ABORT_POLL_S``. A rank whose own transfers completed first
-        returns normally. An exchange in which no rank fails runs the same
-        NCCL calls as before.
+        returns normally, except a sender that waits for the receivers'
+        confirmations. An exchange in which no rank fails runs the same NCCL
+        calls as before.
         """
         if abort_key is None:
             return run()
