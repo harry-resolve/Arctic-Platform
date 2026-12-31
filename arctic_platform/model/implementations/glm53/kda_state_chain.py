@@ -223,14 +223,14 @@ class _Messages:
     def send(self, tensors: list[torch.Tensor], offset: int) -> None:
         packed = torch.cat([t.contiguous().flatten().view(torch.uint8) for t in tensors])
         peer = self.line.peer(offset)
-        with exchange_arrivals.at("kda_state_send", pair=(dist.get_rank(), peer)):
+        with exchange_arrivals.at("kda_state_send", to=peer):
             self.sends.append((dist.isend(packed, peer, group=self.line.group), packed))
 
     def receive(self, like: list[tuple[torch.Size, torch.dtype]], offset: int, device) -> list[torch.Tensor]:
         sizes = [torch.Size(shape).numel() * dtype.itemsize for shape, dtype in like]
         packed = torch.empty(sum(sizes), dtype=torch.uint8, device=device)
         peer = self.line.peer(offset)
-        with exchange_arrivals.at("kda_state_receive", pair=(peer, dist.get_rank())):
+        with exchange_arrivals.at("kda_state_receive", source=peer):
             dist.irecv(packed, peer, group=self.line.group).wait()
         # clone: a view as a wider dtype needs an aligned start
         return [

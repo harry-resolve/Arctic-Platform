@@ -23,28 +23,39 @@ Forwards whose losses are summed into one backward count once. A call that raise
 because the ranks may no longer count alike.
 
 **What is recorded.** The places in our code that exchange data between GPUs and are wrapped in :func:`at`: sequence
-parallelism, the UCCL expert exchange (``moe_*``: ``_wait`` is the stream's wait for one submitted before), the KDA
-state chain, ZeRO's gradient reduces and the deferred expert exchange. Everything else is not recorded, in particular
-the reductions of the losses and metrics and the NCCL and DeepEP expert exchanges.
+parallelism, the expert token-count agreement (``moe_chunk_count``), the UCCL expert exchange, the KDA state chain,
+ZeRO's gradient reduces and the deferred expert exchange. Not recorded, so ranks can wait there unseen: the reductions
+of the losses and metrics, the NCCL and DeepEP expert exchanges, expert replica fetches, the UCCL backward barrier, the
+wait for a KDA send to finish, and everything outside a call, such as the optimizer step.
+
+**What the start of an exchange means.** The moment the calling stream reached the marked block:
+
+- ``sp_*``, ``moe_chunk_count``, ``kda_conv_grad``, ``kda_edges``, ``expert_*``: this rank was ready for the exchange,
+  and the block ends when the stream may go on. Here the last rank to start is the one the others wait for.
+- ``zero_reduce*``: it entered DeepSpeed's bucket reduce, which may first copy, cast and average.
+- ``moe_dispatch``, ``moe_combine`` and their ``_grad``: it submitted work to the expert exchange's own stream and went
+  on. ``moe_*_wait``: it waited for one submitted earlier, briefly if other work covered the exchange.
+- ``kda_state_send``: it posted a send. ``kda_state_receive``: it waited for one. The two are one exchange.
 
 **The lines.** A call takes one or more lines of at most :data:`MAX_LINE` characters: ``call``, ``rank``, ``part`` of
 ``parts``, ``ev``. Part 0 also has:
 
 - ``t0_us``: Unix time of the first exchange's start on this host's clock; ``anchor_us``: an upper bound of the error
   made when the device's and the host's clocks were read together. Hosts' clocks may differ.
-- ``ops``: ``[<site>, <group>, <stream>]``. ``bwd/`` before a site: autograd was running, so a forward's site there is
-  its recompute; a gradient reduce without it came after the backward. ``groups``: the global ranks of each group, as ``{"from", "to", "step"}`` or a list.
+- ``ops``: ``[<site>, <group>]``. ``bwd/`` before a site: this thread was running autograd, so a forward's site there
+  is its recompute; a gradient reduce without it came after the backward. ``groups``: the global ranks of each group,
+  as ``{"from", "to", "step"}`` or a list.
 - ``lost``: exchanges at the end of the call that are missing from the lines, over :data:`MAX_EVENTS` or
-  :data:`MAX_PARTS`.
+  :data:`MAX_PARTS`. It doesn't count lines that a log handler lost: check that every rank and part is there.
 
-``ev`` holds ``op,gap,held,lead`` per exchange, separated by ``;``, in microseconds: the start after the previous
-one's start (the first's is 0), start to end on the stream (-1: it raised), and how long before the device's start the
-host issued it. ``held`` includes the transfer, waits for other ranks and for work queued before. A lead near 0 means
-that the device had run out of work. The k-th exchange of an op on one rank is the k-th of that op on every rank of
-its group, as long as the ranks run the same calls; a reader should compare the counts first.
+``ev`` holds ``op,gap,held,lead`` per exchange in the order they were issued, separated by ``;``, in microseconds: the
+start after the previous one's start (the first's is 0), start to end on the stream (-1: it raised), and how long the
+start waited in the stream's queue after the host issued it. The k-th exchange of an op is the same one on every rank
+of its group only if the ranks did equally many of it and none raised.
 
 It only observes: two CUDA events per exchange on the current stream, one device synchronization after the call, and no
-tensor, stream order or collective changes. An error of its own ends the call's record, never the call.
+tensor, stream order or collective changes. An error of its own ends the record, never the call; an error the device
+reports at the synchronization is the call's own and is raised.
 """
 
 from __future__ import annotations
@@ -65,13 +76,13 @@ import torch.distributed
 
 ARRIVALS_ENV = "ARCTIC_EXCHANGE_ARRIVALS"
 PREFIX = "exchange arrivals: "
-# Log volume: a rank logs at most MAX_CALLS x MAX_PARTS lines. With 256 ranks that is at most 8 x 12 x 256 lines of 8,000
-# characters (197 MB) in a job's life, plus one short line per rank at the start.
+# Log volume: a rank logs at most MAX_CALLS x MAX_PARTS data lines per install. With 256 ranks that is at most 8 x 12 x 256
+# lines of 8,000 characters (197 MB), plus one short line per rank at the start.
 MAX_CALLS = 8
 MAX_PARTS = 12
 MAX_LINE = 8000
 MAX_NUMBER = 10**7
-# Exchanges one call records, each two CUDA events, and kinds of them (site, group and stream).
+# Exchanges one call records, each two CUDA events, and kinds of them (site and group).
 MAX_EVENTS = 8192
 MAX_OPS = 48
 
@@ -119,23 +130,21 @@ def install(calls: frozenset[int], rank: int, optimizer=None) -> None:
     _STATE, _RECORDER = _State(calls=calls, rank=rank), None
     if not calls:
         return
-    reduces = hasattr(optimizer, "allreduce_bucket")
-    if reduces:
-        _watch_reduces(optimizer)
-    logger.info(
-        "exchange arrivals: on, rank=%d host=%s calls=%s gradient_reduces=%s",
-        rank,
-        socket.gethostname()[:64],
-        sorted(calls),
-        reduces,
-    )
+    try:
+        reduces = hasattr(optimizer, "allreduce_bucket")
+        host = socket.gethostname()[:64]
+        logger.info("%son, rank=%d host=%s calls=%s gradient_reduces=%s", PREFIX, rank, host, sorted(calls), reduces)
+        if reduces:
+            _watch_reduces(optimizer)
+    except Exception:  # a rank that failed here alone would leave the others waiting for it
+        _STATE = _State()
 
 
 def _watch_reduces(optimizer) -> None:
     reduce = optimizer.allreduce_bucket
 
     def allreduce_bucket(bucket, communication_data_type, rank=None, log=None, divide=True, process_group=None):
-        group = optimizer.dp_process_group if process_group is None else process_group
+        group = (lambda: optimizer.dp_process_group) if process_group is None else process_group
         with at("zero_reduce" if rank is None else "zero_reduce_to_owner", group):
             return reduce(
                 bucket, communication_data_type, rank=rank, log=log, divide=divide, process_group=process_group
@@ -151,7 +160,7 @@ def begin_call() -> None:
     state = _STATE
     if not state.calls or (state.merge and state.open):
         return
-    end_call()
+    _RECORDER = None  # still there only if a call was given up between its forward and its backward
     state.call, state.open = state.call + 1, True
     if state.call in state.calls:
         _RECORDER = Arrivals()
@@ -180,11 +189,11 @@ def abort_call() -> None:
             logger.warning("%sended: a model call raised", PREFIX)
 
 
-def at(site: str, group=None, pair: tuple[int, int] | None = None):
+def at(site: str, group=None, to: int | None = None, source: int | None = None):
     """Marks the exchange in this block. ``group``: its process group, or a function that returns it, called only while
-    recording. ``pair``: the global ranks of a point-to-point transfer, sender first."""
+    recording. ``to`` or ``source``: the other end's global rank in a point-to-point transfer."""
     recorder = _RECORDER
-    return _NOTHING if recorder is None else _Exchange(recorder, site, group, pair)
+    return _NOTHING if recorder is None else _Exchange(recorder, site, group, to, source)
 
 
 class _Exchange:
@@ -210,7 +219,7 @@ class Arrivals:
     def __init__(self) -> None:
         self.lock = threading.Lock()  # backward hooks run on autograd's threads
         self.failed: str | None = None
-        self.rows: list[list] = []  # [op index, host seconds, start event, end event or host seconds or None]
+        self.rows: list[list] = []  # [op index, host seconds, start event, end event or host seconds or None, stream]
         self.ops: dict[tuple, int] = {}
         self.groups: list[list[int]] = []
         self.known: dict[object, int] = {}  # a group's index in groups
@@ -225,11 +234,12 @@ class Arrivals:
             self.failed = type(error).__name__
             return None
 
-    def start(self, site: str, group, pair) -> list | None:
+    def start(self, site: str, group, to: int | None, source: int | None) -> list | None:
         if self.lost or len(self.rows) >= MAX_EVENTS:  # only the end is ever cut: the rows before keep their places
             self.lost += 1
             return None
         group = group() if callable(group) else group
+        pair = (_STATE.rank, to) if to is not None else (source, _STATE.rank) if source is not None else None
         key = pair or group
         if key not in self.known:
             # Read now: the group may be gone when the call is logged.
@@ -239,16 +249,16 @@ class Arrivals:
             self.known[key] = self.groups.index(ranks)
         host, event, stream = self._stamp()
         backward = torch._C._current_graph_task_id() != -1
-        op = f"{'bwd/' if backward else ''}{site[:40]}", self.known[key], stream
+        op = f"{'bwd/' if backward else ''}{site[:40]}", self.known[key]
         if op not in self.ops and len(self.ops) >= MAX_OPS:
             raise OverflowError
-        row = [self.ops.setdefault(op, len(self.ops)), host, event, None]
+        row = [self.ops.setdefault(op, len(self.ops)), host, event, None, stream]
         self.rows.append(row)
         return row
 
     def end(self, row: list) -> None:
         host, event, stream = self._stamp()
-        if stream != list(self.ops)[row[0]][2]:
+        if stream != row[4]:
             raise RuntimeError("the stream changed during an exchange")
         row[3] = host if event is None else event
 
@@ -262,6 +272,8 @@ class Arrivals:
 
     def log(self, call: int, rank: int) -> None:
         """Waits for the device and logs the call's lines, or a warning that there are none."""
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()  # not in run(): what fails here is the training's work
         lines = self.run(self._lines, call, rank)
         with contextlib.suppress(Exception):  # a log handler that raises must not end the training step
             if lines is None:
@@ -272,8 +284,6 @@ class Arrivals:
 
     def _lines(self, call: int, rank: int) -> list[str]:
         """The call's lines, each at most :data:`MAX_LINE` characters with its prefix."""
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
         before, anchor, _ = self._stamp()
         if anchor is not None:
             anchor.synchronize()
@@ -283,7 +293,7 @@ class Arrivals:
             return stamp - now if isinstance(stamp, float) else -stamp.elapsed_time(anchor) / 1000
 
         rows, previous, first = [], None, 0.0
-        for op, host, start, end in self.rows:
+        for op, host, start, end, _ in self.rows:
             start = host if start is None else start
             at = since_anchor(start)
             first = at if previous is None else first

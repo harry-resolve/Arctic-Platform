@@ -285,8 +285,8 @@ def end_call() -> None:
     CUDA events; ``call_s`` (the call) and ``idle_s`` (since the previous call ended) on the host clock; the forwards
     it merged (``calls``), their packed ``tokens`` and ``rows`` in total and the longest row (``max_row``); with
     :data:`PROFILE_GC_ENV`, the garbage collector's runs (``gc``, ``gc_idle``)."""
-    exchange_arrivals.end_call()
     _end_timers()
+    exchange_arrivals.end_call()  # after the timers, whose call must not include this log
 
 
 def _end_timers() -> None:

@@ -238,7 +238,8 @@ def _sync_dispatch(handle_id: torch.Tensor | int) -> None:
     handle_key = handle_id if isinstance(handle_id, int) else handle_id.item()
     pending_event = _pending_dispatch_events.pop(handle_key, None)
     if pending_event is not None:
-        pending_event.current_stream_wait()
+        with exchange_arrivals.at("moe_dispatch_wait", lambda: _buffer.group):
+            pending_event.current_stream_wait()
 
 
 def _release_dispatch_handle(handle_key: int) -> None:
@@ -375,8 +376,7 @@ def dispatch_tokens_async(
 def finalize_dispatch_tokens(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, _DispatchState]:
-    with exchange_arrivals.at("moe_dispatch_wait", lambda: _buffer.group):
-        _sync_dispatch(pending_state.handle_id)
+    _sync_dispatch(pending_state.handle_id)
 
     hidden_states = pending_state.hidden_states
     num_recv_tokens = hidden_states.shape[0]
@@ -408,8 +408,7 @@ def finalize_dispatch_rows(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The receive buffer as delivered: each token once, its local expert ids (``-1`` elsewhere), its routing
     weights. For expert kernels that gather and reduce the rows themselves (``combine_rows`` sends the result)."""
-    with exchange_arrivals.at("moe_dispatch_wait", lambda: _buffer.group):
-        _sync_dispatch(pending_state.handle_id)
+    _sync_dispatch(pending_state.handle_id)
     return pending_state.hidden_states, pending_state.dispatched_indices, pending_state.dispatched_scores
 
 

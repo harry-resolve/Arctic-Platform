@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from arctic_platform.debug import exchange_arrivals
 from arctic_platform.debug import phase_timer
 
 from ..config import DISPATCH_EP_BACKENDS
@@ -1345,7 +1346,8 @@ class MoE(nn.Module):
         if self.deepep_token_chunk_size:
             local_num_chunks = (x.shape[0] + chunk_size - 1) // chunk_size
             num_chunks_tensor = torch.tensor([local_num_chunks], device=x.device, dtype=torch.int64)
-            torch.distributed.all_reduce(num_chunks_tensor, op=torch.distributed.ReduceOp.MAX, group=group)
+            with exchange_arrivals.at("moe_chunk_count", group):
+                torch.distributed.all_reduce(num_chunks_tensor, op=torch.distributed.ReduceOp.MAX, group=group)
             num_chunks = int(num_chunks_tensor.item())
 
         chunk_bounds = [(start, min(start + chunk_size, x.shape[0])) for start in range(0, x.shape[0], chunk_size)]

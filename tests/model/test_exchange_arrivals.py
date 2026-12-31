@@ -28,6 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.debug import exchange_arrivals as ea
 from arctic_platform.debug import phase_timer
+from tests.model import test_phase_timer as timers
 from tests.model.test_phase_timer import _call
 from tests.model.test_phase_timer import _cpu_kernels  # noqa: F401  autouse: CPU stand-ins, timers restarted
 from tests.model.test_phase_timer import _Engine
@@ -55,7 +56,7 @@ def _messages(caplog, prefix: str) -> list[dict]:
 
 
 def _rows(lines: list[dict]) -> list[tuple]:
-    """(op, group, stream, start, held, lead) of one call's lines, times in microseconds."""
+    """(op, group, start, held, lead) of one call's lines, times in microseconds."""
     head, at, rows = lines[0], lines[0]["t0_us"], []
     for item in filter(None, ";".join(line["ev"] for line in lines).split(";")):
         op, gap, held, lead = map(int, item.split(","))
@@ -147,7 +148,7 @@ def test_a_selected_call_logs_its_exchanges_and_changes_no_value(monkeypatch, ca
         assert plain.keys() == result.keys() and all(torch.equal(plain[name], result[name]) for name in plain)
     (line,) = _messages(caplog, ea.PREFIX)
     assert [line[key] for key in ("call", "rank", "part", "parts", "lost")] == [1, 0, 0, 1, 0]
-    assert [row[:3] for row in _rows([line])] == [("zero_reduce", 0, 7 if cuda else 0)] and line["groups"] == [[0]]
+    assert [row[:2] for row in _rows([line])] == [("zero_reduce", 0)] and line["groups"] == [[0]]
     assert abs(line["t0_us"] / 1e6 - time.time()) < 60 and line["anchor_us"] >= 0
     # The timers run only where PROFILE_ENV selects them.
     assert [line["call"] for line in _messages(caplog, "phase profile: ")] == ([] if profile is None else [0, 1, 2])
@@ -167,11 +168,11 @@ def test_a_failed_call_ends_the_recording_without_touching_the_device(monkeypatc
 
 
 @pytest.mark.parametrize("profile", [None, "1"])
-def test_every_rank_numbers_the_calls_alike(monkeypatch, profile):
+def test_every_rank_numbers_the_calls_alike(monkeypatch, caplog, profile):
     """Merged forwards are one call on a rank that times it and on one that does not, forward-only calls count."""
     if profile is not None:
         monkeypatch.setenv(phase_timer.PROFILE_ENV, profile)
-    _record(monkeypatch, "7")
+    _record(monkeypatch, "1-2")
     seen = []
     for merged in (0, 3, 0, 2):
         if merged:
@@ -182,6 +183,80 @@ def test_every_rank_numbers_the_calls_alike(monkeypatch, profile):
         phase_timer.merge_calls(False)
         phase_timer.end_call()
     assert seen == [0, 1, 1, 1, 2, 3, 3]
+    assert [line["call"] for line in _messages(caplog, ea.PREFIX)] == [1, 2]
+
+
+def test_a_call_given_up_before_its_backward_logs_nothing(monkeypatch, caplog):
+    _record(monkeypatch, "0-1")
+    phase_timer.begin_call()
+    phase_timer.begin_call()
+    phase_timer.end_call()
+    assert [line["call"] for line in _messages(caplog, ea.PREFIX)] == [1]
+
+
+def test_the_real_exchanges_are_marked_and_unchanged(monkeypatch, caplog):
+    """The sequence-parallel and expert stand-ins' own checks of values and gradients, with a record running."""
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda group: {"sp": [0, 1], "ep": [0, 2]}[group])
+    _record(monkeypatch, "0-1")
+    seen = []
+    for exchanges in (
+        lambda: timers.test_profiled_sequence_parallel_exchanges_return_the_same_values_and_gradients(
+            monkeypatch, caplog
+        ),
+        lambda: timers.test_profiled_expert_exchanges_return_the_same_values_and_gradients(
+            monkeypatch, caplog, "ucclep"
+        ),
+    ):
+        caplog.clear()
+        monkeypatch.delenv(phase_timer.PROFILE_ENV, raising=False)
+        exchanges()
+        (line,) = _messages(caplog, ea.PREFIX)
+        seen.append([(name, line["groups"][group]) for name, group, *_ in _rows([line])])
+    sp, moe = seen
+    assert sp == [(name, [0, 1]) for name in ("sp_a2a", "sp_gather", "bwd/sp_gather_grad", "bwd/sp_a2a_grad")]
+    names = ("moe_combine", "moe_combine_wait", "bwd/moe_combine_grad", "bwd/moe_grad_wait", "moe_dispatch_grad")
+    assert moe == [(name, [0, 2]) for name in (*names, "moe_grad_wait")]
+
+
+def test_a_reduce_passes_through_unchanged(monkeypatch, one_rank):
+    seen = []
+
+    class Reducer(_Reducer):
+        def allreduce_bucket(self, *args, **kwargs):
+            seen.append((args, kwargs))
+            return args[0]
+
+    optimizer, bucket = Reducer(), torch.ones(2, dtype=torch.float32)
+    _record(monkeypatch, "0", optimizer=optimizer)
+    phase_timer.begin_call()
+    assert optimizer.allreduce_bucket(bucket, torch.float32, rank=3, divide=False) is bucket
+    ((args, kwargs),) = seen
+    assert args[0] is bucket and args[1] is torch.float32
+    assert kwargs == dict(rank=3, log=None, divide=False, process_group=None)
+    assert ea._RECORDER.failed is None and [op for op, _ in ea._RECORDER.ops] == ["zero_reduce_to_owner"]
+
+
+@pytest.mark.parametrize("fails", ["gethostname", "info"])
+def test_an_error_while_switching_on_leaves_it_off(monkeypatch, fails):
+    def broken(*_):
+        raise OSError(fails)
+
+    monkeypatch.setattr(ea.socket if fails == "gethostname" else ea.logger, fails, broken)
+    optimizer = _Reducer()
+    _record(monkeypatch, "0", optimizer=optimizer)
+    assert ea._STATE == ea._State() and "allreduce_bucket" not in vars(optimizer)
+
+
+def test_an_error_of_the_device_reaches_the_training(monkeypatch):
+    def lost():
+        raise RuntimeError("device lost")
+
+    _record(monkeypatch, "0")
+    phase_timer.begin_call()
+    fake_cuda(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "synchronize", lost)
+    with pytest.raises(RuntimeError, match="device lost"):
+        phase_timer.end_call()
 
 
 class _Double(torch.autograd.Function):
@@ -220,7 +295,7 @@ def _worker(rank: int, path: str) -> None:
         with ea.at("all"):
             dist.all_reduce(value, op=dist.ReduceOp.MAX)
         first = rank // 2 * 2
-        with ea.at("chain", pair=(first, first + 1)):
+        with ea.at("chain", to=first + 1) if rank == first else ea.at("chain", source=first):
             dist.send(value, rank + 1) if rank == first else dist.recv(value, first)
         x = value.clone().requires_grad_()
         checkpoint(_Double.apply, x, use_reentrant=True).sum().backward()
@@ -248,7 +323,7 @@ def test_the_rank_the_others_wait_for_shows_in_the_lines(tmp_path):
             ("bwd/a2a_grad", everyone),
         ]
     second = [_rows(some)[1] for some in lines]
-    arrived, held = [row[3] for row in second], [row[4] for row in second]
+    arrived, held = [row[2] for row in second], [row[3] for row in second]
     assert max(range(WORLD), key=arrived.__getitem__) == LATE
     assert all(
         arrived[LATE] - arrived[rank] > 200_000 and held[rank] > 200_000 for rank in range(WORLD) if rank != LATE
@@ -260,7 +335,7 @@ def _recorded(count: int) -> ea.Arrivals:
     arrivals = ea.Arrivals()
     arrivals.known[None], arrivals.groups = 0, [[0]]
     for index in range(count):
-        row = arrivals.run(arrivals.start, f"op{index % 7}", None, None)
+        row = arrivals.run(arrivals.start, f"op{index % 7}", None, None, None)
         if row is not None:
             arrivals.run(arrivals.end, row)
     return arrivals
@@ -282,9 +357,9 @@ def test_long_calls_take_several_bounded_lines_that_add_up(monkeypatch, caplog, 
         rows = _rows(lines)
         assert len(rows) == count
         assert all(
-            abs(row[3] - rows[0][3] - (at - starts[0]) * 1e6) <= 1 for row, at in zip(rows, starts, strict=True)
+            abs(row[2] - rows[0][2] - (at - starts[0]) * 1e6) <= 1 for row, at in zip(rows, starts, strict=True)
         )
-        assert {row[4] for row in rows} == {123457} and {row[5] for row in rows} == {0}
+        assert {row[3] for row in rows} == {123457} and {row[4] for row in rows} == {0}
 
 
 def test_only_the_end_of_a_call_is_ever_lost(monkeypatch, caplog):
@@ -297,7 +372,7 @@ def test_only_the_end_of_a_call_is_ever_lost(monkeypatch, caplog):
     lines = _messages(caplog, ea.PREFIX)
     rows = _rows(lines)
     assert len(lines) == 2 and len(rows) + lines[0]["lost"] == 2500 and lines[0]["lost"] > 501
-    assert [row[0] for row in rows] == kept[: len(rows)] and rows[3][4] == -1
+    assert [row[0] for row in rows] == kept[: len(rows)] and rows[3][3] == -1
 
 
 def test_the_modules_own_errors_end_the_record_and_not_the_call(monkeypatch, caplog, one_rank):
