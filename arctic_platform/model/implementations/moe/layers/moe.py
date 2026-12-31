@@ -120,19 +120,24 @@ def _split_hosts(param: torch.Tensor, hosts: int) -> tuple[torch.Tensor, ...]:
     return views
 
 
-def _experts_per_chunk(experts: nn.Module, num_chunks: int, weights: dict[str, torch.Tensor] | None = None):
-    """``experts`` for each of ``num_chunks`` chunks of one call, summing their weight gradients in fp32.
+def _experts_per_chunk(experts: nn.Module, chunked: bool, weights: dict[str, torch.Tensor] | None = None):
+    """``experts`` for each chunk of one call, summing their weight gradients in fp32; as they are if not ``chunked``.
 
     Autograd adds the gradients of a tensor used several times in that tensor's dtype, so experts run once per chunk
     would sum their weight gradients in bf16 before ZeRO's fp32 accumulation sees them. Each chunk reads views whose
     backward adds into an fp32 total; a root view per weight, which backward reaches after every chunk that
     contributed, hands the weight the total once.
 
+    ``chunked`` says that a chunk size is set, not that this call has several chunks. The root views also fix the order
+    in which backward finishes the weights, and ZeRO matches the copies of an expert by that order. Copies are in
+    different expert groups, whose chunk counts for one call can differ: with views for several chunks only, one copy's
+    w2 would be added to another's w3, which has as many elements.
+
     ``weights`` stand in for the parameters of the same names (one virtual host's experts).
     """
     named = experts.named_parameters() if weights is None else weights.items()
     trainable = {name: p for name, p in named if p.requires_grad}
-    if num_chunks == 1 or not trainable or not torch.is_grad_enabled():
+    if not chunked or not trainable or not torch.is_grad_enabled():
         if weights is None:
             return lambda: experts
         return lambda: lambda *args, **kwargs: torch.func.functional_call(experts, weights, args, kwargs)
@@ -1432,7 +1437,7 @@ class MoE(nn.Module):
 
         chunk_bounds = [(start, min(start + chunk_size, x.shape[0])) for start in range(0, x.shape[0], chunk_size)]
         chunk_bounds += [(0, 1)] * (num_chunks - len(chunk_bounds))
-        chunk_experts = _experts_per_chunk(self.experts, num_chunks)
+        chunk_experts = _experts_per_chunk(self.experts, bool(self.deepep_token_chunk_size))
 
         routed_outputs: list[torch.Tensor] = []
         if checkpoint_chunks:
@@ -1513,8 +1518,9 @@ class MoE(nn.Module):
             chunk_bounds += [(0, 1)] * (int(num_chunks.item()) - len(chunk_bounds))
 
         weights = {name: _split_hosts(p, hosts) for name, p in self.experts.named_parameters()}
+        chunked = bool(self.deepep_token_chunk_size)
         host_experts = [
-            _experts_per_chunk(self.experts, len(chunk_bounds), {name: views[host] for name, views in weights.items()})
+            _experts_per_chunk(self.experts, chunked, {name: views[host] for name, views in weights.items()})
             for host in range(hosts)
         ]
         checkpoint_chunks = (
@@ -2064,7 +2070,7 @@ class LatentMoE(nn.Module):
                 score_before_experts=False,
             )
 
-        chunk_experts = _experts_per_chunk(self.experts, -(-latent_x.shape[0] // chunk_size))
+        chunk_experts = _experts_per_chunk(self.experts, bool(self.deepep_token_chunk_size))
 
         def run_pending_chunk(pending_state):
             hidden_states, num_tokens_per_expert, dispatch_state = finalize_dispatch_tokens(pending_state)
