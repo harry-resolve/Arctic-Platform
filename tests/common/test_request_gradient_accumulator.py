@@ -59,6 +59,8 @@ def _scenario(env, kind="net", requests=(5,), boundary=True, **more):
         host=_HOST,
         bucket=_BUCKET,
         unused=False,
+        fp32grad=False,
+        stub=True,
     )
     return scenario | defaults | more
 
@@ -82,6 +84,12 @@ _SCENARIOS = dict(
     # A trainable weight that never gets a gradient (as weights used under no_grad): not refused, stepped as today.
     unused_base=_scenario(None, kind="dyadic", unused=True),
     unused_host=_scenario("host", kind="dyadic", unused=True),
+    # Expert terms 1 + 2**-12 (bf16 keeps 1) and -1 in equal numbers: the bf16 path sums them to 0, FP32 keeps 2**-12s.
+    precise_base=_scenario(None, kind="precise", requests=(4,)),
+    precise_host=_scenario("host", kind="precise", requests=(4,)),
+    precise_fp32=_scenario("host", kind="precise", requests=(4,), fp32grad=True),
+    precise_fp32_oversized=_scenario("host", kind="precise", requests=(4,), fp32grad=True, bucket=50, host=2),
+    fp32_without_accumulator=_scenario(None, requests=(), fp32grad=True),
     # A bucket of 50 elements: every expert and dense weight is larger and bypasses the bucket, over two requests.
     oversized_base=_scenario(None, requests=(4, 3), bucket=50),
     oversized_host=_scenario("host", requests=(4, 3), bucket=50),
@@ -101,6 +109,7 @@ _SCENARIOS = dict(
     overlap_host=_scenario("host", requests=(), overlap=True),
     bad_value=_scenario("yes", requests=()),
     # Last: the refused backward leaves its engine unusable.
+    fp32_missing=_scenario("host", kind="precise", requests=(2,), fp32grad=True, stub=False),
     interrupt_host=_scenario("host", kind="dyadic", requests=(3, 2), interrupt=3),
 )
 
@@ -126,6 +135,15 @@ def _inputs(scenario: dict, engine, call: int, rank: int) -> tuple:
         # Scales from 2**-6 to 2**6: the terms of one sum span more than FP32's 24 bits, so the order shows.
         scale = 2.0 ** ((3 * call + 5 * rank) % 13 - 6)
         return ((torch.randn(5, _DIM, generator=generator) * scale).to(torch.bfloat16),)
+    if scenario["kind"] == "precise":
+        coefficients = {}
+        for name, param in engine.module.named_parameters():
+            if ".experts." in name:
+                value = 1.0 + 2.0**-12 if (call + rank) % 2 == 0 else -1.0
+                coefficients[name] = torch.full(param.shape, value)
+            else:
+                coefficients[name] = _coefficients("dyadic", call, rank, name, param.shape)
+        return torch.zeros(1), coefficients, False
     kind = "dyadic" if scenario["kind"] == "empty" else scenario["kind"]
     coefficients = {}
     for name, param in engine.module.named_parameters():
@@ -186,6 +204,8 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
     env = {"ARCTIC_FP32_GRADIENT_AVERAGE": "1"} if scenario["env"] is None else {_ENV: scenario["env"]}
     if scenario["owner"]:
         env["ARCTIC_EXPERT_REDUCE_TO_OWNER"] = "1"
+    if scenario["fp32grad"]:
+        env[request_gradient_accumulator.FP32_GRAD_ENV] = "1"
     handler = logging.Handler()
     handler.emit = lambda record: result["log"].append(record.getMessage())
     module_logger = logging.getLogger(request_gradient_accumulator.__name__)
@@ -194,7 +214,13 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
     hosts = mock.patch.object(request_gradient_accumulator, "_host_name", lambda: f"host{rank // scenario['host']}")
     try:
         with mock.patch.dict(os.environ, env), hosts:
-            for name in (_ENV, "ARCTIC_FP32_GRADIENT_AVERAGE", "ARCTIC_EXPERT_REDUCE_TO_OWNER"):
+            names = (
+                _ENV,
+                "ARCTIC_FP32_GRADIENT_AVERAGE",
+                "ARCTIC_EXPERT_REDUCE_TO_OWNER",
+                "ARCTIC_EXPERT_WEIGHT_GRAD_FP32",
+            )
+            for name in names:
                 if name not in env:
                     os.environ.pop(name, None)
             try:
@@ -207,6 +233,17 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
             installed = isinstance(accumulator, request_gradient_accumulator.RequestGradientAccumulator)
             if installed and scenario["explicit"]:
                 accumulator.auto_drain = False
+            current = {}
+            if scenario["fp32grad"] and scenario["stub"]:
+                # The FP32 backward's stand-in: the exact gradient (the loss's coefficient), set before DeepSpeed's hook.
+                for name, param in engine.module.named_parameters():
+                    if ".experts." in name:
+
+                        def stub(grad, param=param, name=name):
+                            setattr(param, request_gradient_accumulator.FP32_GRAD_ATTR, current[name].clone())
+                            return grad
+
+                        param.register_hook(stub)
             if installed:
                 result["stepped"] = 0
                 underlying = accumulator._step
@@ -249,6 +286,8 @@ def _run(scenario: dict, rank: int, phase: list, reduces: list) -> dict:
                         result["export"] = (pending, accumulator.calls if installed else None)
                     phase[:] = ["call", call]
                     inputs = _inputs(scenario, engine, call, rank)
+                    if len(inputs) > 1:
+                        current.update(inputs[1])
                     if scenario["env"] is None and scenario["kind"] == "net":
                         for name, grad in _local_abs_gradients(engine.module, inputs).items():
                             result["abs"][name] = result["abs"].get(name, 0) + grad
@@ -394,6 +433,7 @@ def test_every_rank_logs_the_arrival_line_on_and_off(ranks):
         assert len(on) == 1 and "mode=host auto_drain=True dense_ranks=8 expert_copies=4 host_bytes=" in on[0], on
         assert off == [
             "request gradient accumulator: mode=off auto_drain=False dense_ranks=8 expert_copies=4 host_bytes=0"
+            " expert_grad_fp32=0"
         ]
 
 
@@ -588,3 +628,39 @@ def test_a_weight_that_never_gets_a_gradient_is_stepped_as_on_the_per_call_path(
         # Weight decay alone moves it below bf16's resolution here: the check is equality with the per-call path.
         torch_assert_equal(new["after"]["unused"], old["after"]["unused"], msg="unused")
         assert "unused" not in new["grads"] or not new["grads"]["unused"].any()
+
+
+def _precise_expected(rank: int, param: str, shape, fp32: bool) -> torch.Tensor:
+    """The partition of a "precise" run: expert terms summed exactly (FP32) or as bf16 rounded them."""
+    total = torch.zeros(shape, dtype=torch.float64)
+    for call in range(4):
+        for peer in _peers(rank, param, None):
+            if ".experts." in param:
+                value = 1.0 + 2.0**-12 if (call + peer) % 2 == 0 else -1.0
+                total += (value if fp32 else float(torch.tensor(value).to(torch.bfloat16))) / _WORLD
+            else:
+                total += _coefficients("dyadic", call, peer, param, shape).double() / _WORLD
+    return total
+
+
+@pytest.mark.parametrize(
+    "name,fp32",
+    [("precise_base", False), ("precise_host", False), ("precise_fp32", True), ("precise_fp32_oversized", True)],
+)
+def test_fp32_expert_gradients_keep_what_bf16_drops(ranks, name, fp32):
+    for rank, record in enumerate(ranks):
+        result = record["results"][name]
+        assert result["error"] is None and result["step_error"] is None, (result["error"], result["step_error"])
+        for param, grad in result["grads"].items():
+            expected = _precise_expected(rank, param, grad.shape, fp32)
+            torch_assert_equal(grad.double(), expected, msg=f"rank {rank} {param}")
+            if ".experts." in param:
+                assert bool(expected.abs().min() > 0) == fp32, "the experts' terms should vanish only on the bf16 path"
+
+
+def test_fp32_expert_gradients_are_refused_without_the_accumulator_or_the_tensor(ranks):
+    for record in ranks:
+        without = record["results"]["fp32_without_accumulator"]
+        assert not without["built"] and "ARCTIC_REQUEST_GRADIENT_ACCUMULATE=host" in (without["error"] or "")
+        missing = record["results"]["fp32_missing"]
+        assert "without its FP32 gradient" in (missing["error"] or ""), missing["error"]

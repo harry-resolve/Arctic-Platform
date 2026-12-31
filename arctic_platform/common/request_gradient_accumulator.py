@@ -63,6 +63,10 @@ import torch
 from arctic_platform.common import fp32_gradient_average
 
 ENV = "ARCTIC_REQUEST_GRADIENT_ACCUMULATE"
+# "1": expert weight gradients come in FP32 from their backward, as ``param._arctic_fp32_grad`` beside the bf16
+# ``param.grad`` (which keeps hooks and bucket order unchanged); the accumulator takes the FP32 values in its place.
+FP32_GRAD_ENV = "ARCTIC_EXPERT_WEIGHT_GRAD_FP32"
+FP32_GRAD_ATTR = "_arctic_fp32_grad"
 _EXCLUSIVE = ("ARCTIC_EXPERT_REDUCE_INTERVAL", "ARCTIC_EXPERT_REDUCE_DEFER_GIB", "ARCTIC_EXPERT_REDUCE_TO_OWNER")
 _STAGING_SLOTS = 3  # a call waits for a free slot when the host adds fall behind: bounded, never growing
 _ADD_TILE = 1 << 20  # elements per host-add tile: the FP32 copy of the source stays in cache
@@ -122,6 +126,19 @@ def enabled_from_env() -> bool:
     if value not in ("", "host"):
         raise ValueError(f'{ENV} must be unset or "host"; got {value!r}')
     return value == "host"
+
+
+def expert_grad_fp32_from_env() -> bool:
+    value = os.environ.get(FP32_GRAD_ENV, "").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{FP32_GRAD_ENV} must be unset, 0 or 1; got {value!r}")
+    return value == "1"
+
+
+def _is_expert_weight(param) -> bool:
+    from arctic_platform.model.implementations.moe.dense_shard import is_dense_shard
+
+    return getattr(param, "allreduce", True) is False and not is_dense_shard(param)
 
 
 def _host_name() -> str:
@@ -290,9 +307,12 @@ class _Group:
 
 
 class RequestGradientAccumulator:
-    def __init__(self, optimizer: Any, groups: list[_Group], host_world: Any, auto_drain: bool) -> None:
+    def __init__(
+        self, optimizer: Any, groups: list[_Group], host_world: Any, auto_drain: bool, expert_grad_fp32: bool = False
+    ) -> None:
         self.optimizer = optimizer
         self.auto_drain = auto_drain
+        self.expert_grad_fp32 = expert_grad_fp32
         self.groups = sorted(groups, key=lambda group: (group.ranks, group.role))  # the same order on every rank
         self.by_process_group = {id(group.process_group): group for group in groups}
         self.host_world = host_world  # every rank on this host: the per-call checks run over it, one communicator
@@ -364,11 +384,69 @@ class RequestGradientAccumulator:
         chunk = group.chunks[group.position]
         group.position += 1
         chunk.outputs = output_bucket
+        if self.expert_grad_fp32:
+            small_bucket = self._fp32_sources(small_bucket, communication_data_type)
         if group.host is not None:
             self._sum_on_host(group, chunk, small_bucket)
         else:
             self._stage_slices(chunk, small_bucket, output_bucket)
         chunk.fresh = False
+
+    def _fp32_sources(self, small_bucket, comm_dtype) -> list[torch.Tensor]:
+        """Each slice with the FP32 expert weight gradients in place of their bf16 values. A slice is a view of the
+        bucket buffer (or of an oversized parameter's own gradient); its offset there finds the parameters it covers.
+        """
+        optimizer = self.optimizer
+        bucket = optimizer.ipg_buckets[comm_dtype]
+        oversized = optimizer.extra_large_param_to_reduce.get(comm_dtype)
+        if oversized is not None:
+            base = optimizer.get_gradient_for_reduction(oversized).view(-1)
+            spans = [(oversized, 0, oversized.numel())]
+        else:
+            base = bucket.buffer[bucket.index]
+            spans, start = [], 0
+            for group_index, index, _ in bucket.params:
+                param = optimizer.bit16_groups[group_index][index]
+                spans.append((param, start, param.numel()))
+                start += param.numel()
+        sources = []
+        for buf in small_bucket:
+            flat = buf.reshape(-1)
+            offset = buf.storage_offset() - base.storage_offset()
+            pieces, fp32 = [], False
+            for param, start, numel in spans:
+                low, high = max(start, offset), min(start + numel, offset + flat.numel())
+                if low >= high:
+                    continue
+                exact = getattr(param, FP32_GRAD_ATTR, None)
+                if exact is not None:
+                    pieces.append(exact.view(-1)[low - start : high - start])
+                    fp32 = True
+                elif _is_expert_weight(param):
+                    raise self._error(
+                        f"{FP32_GRAD_ENV}=1, and an expert weight ({tuple(param.shape)}) reached the exchange without "
+                        f"its FP32 gradient {FP32_GRAD_ATTR}"
+                    )
+                else:
+                    pieces.append(flat[low - offset : high - offset])
+            if sum(piece.numel() for piece in pieces) != flat.numel():
+                raise self._error(
+                    f"a gradient slice of {flat.numel()} elements maps onto {len(pieces)} parameter pieces"
+                )
+            if not fp32:
+                sources.append(buf)
+            elif len(pieces) == 1:
+                sources.append(pieces[0])
+            else:  # some of the slice's parameters have no FP32 gradient: their values convert exactly
+                sources.append(torch.cat([piece.to(torch.float32) for piece in pieces]))
+        return sources
+
+    def _release_fp32(self, params) -> None:
+        """Drops the FP32 gradients of parameters whose bucket was reduced: every slice is staged or added by now (a
+        device copy queued on this stream keeps the storage until it has run)."""
+        for param in params:
+            if hasattr(param, FP32_GRAD_ATTR):
+                delattr(param, FP32_GRAD_ATTR)
 
     def _stage_slices(self, chunk, small_bucket, output_bucket) -> None:
         scale = self._scale()
@@ -453,7 +531,17 @@ class RequestGradientAccumulator:
 
     def reduce_ipg_grads(self, comm_dtype=None):
         self._check_order(comm_dtype)
+        flushed = []
+        if self.expert_grad_fp32:
+            optimizer = self.optimizer
+            dtypes = sorted(optimizer.ipg_buckets, key=str) if comm_dtype is None else [comm_dtype]
+            flushed = [
+                optimizer.bit16_groups[group_index][index]
+                for dtype in dtypes
+                for group_index, index, _ in optimizer.ipg_buckets[dtype].params
+            ]
         self._reduce(comm_dtype=comm_dtype)
+        self._release_fp32(flushed)
         if self.in_epilogue:  # the epilogue's reduce is the last of a model call
             self._end_call()
 
@@ -512,6 +600,10 @@ class RequestGradientAccumulator:
             raise self._error("drain() inside a model call: some gradient buckets of this call are not reduced yet")
         if self.calls == 0:
             return
+        if self.expert_grad_fp32:
+            left = [p for params in self.optimizer.bit16_groups for p in params if hasattr(p, FP32_GRAD_ATTR)]
+            if left:
+                raise self._error(f"{len(left)} FP32 expert weight gradients were never exchanged before this drain")
         arrived = time.time()
         self.adder.wait()
         if self.last_call is not None:
@@ -668,12 +760,14 @@ def log_arrival(optimizer: Any, accumulator: RequestGradientAccumulator | None) 
     dense = getattr(optimizer, "dp_process_group", None)
     copies = [dist.get_world_size(group=pg) for pg in groups if pg is not dense]
     logger.info(
-        "request gradient accumulator: mode=%s auto_drain=%s dense_ranks=%d expert_copies=%d host_bytes=%d",
+        "request gradient accumulator: mode=%s auto_drain=%s dense_ranks=%d expert_copies=%d host_bytes=%d "
+        "expert_grad_fp32=%d",
         "host" if accumulator is not None else "off",
         accumulator.auto_drain if accumulator is not None else False,
         dist.get_world_size(group=dense) if dense is not None else 0,
         max(copies, default=0),
         accumulator.host_bytes if accumulator is not None else 0,
+        int(accumulator.expert_grad_fp32) if accumulator is not None else int(expert_grad_fp32_from_env()),
     )
 
 
@@ -807,7 +901,7 @@ def install(optimizer: Any, auto_drain: bool = True) -> RequestGradientAccumulat
         local = sum(param.numel() for param in params)
         own = int(optimizer.partition_size[index])
         host_bytes += 4 * (local // group.host_size if group.host is not None else max(0, local - own))
-    accumulator = RequestGradientAccumulator(optimizer, groups, host_world, auto_drain)
+    accumulator = RequestGradientAccumulator(optimizer, groups, host_world, auto_drain, expert_grad_fp32_from_env())
     accumulator.host_bytes = host_bytes
     logger.info(
         "request gradient accumulation installed: %s=host, %d ranks on %d hosts, %d process groups (%d summed on the "
