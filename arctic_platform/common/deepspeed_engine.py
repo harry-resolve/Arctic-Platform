@@ -325,7 +325,8 @@ def initialize_training_engine(
     # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
     if reduce_to_owner:
         expert_reduce_to_owner.install(engine.optimizer)
-    exchange_arrivals.install(arrivals, rank, engine.optimizer)
+    if arrivals:
+        exchange_arrivals.install(arrivals, rank, engine.optimizer)
     return engine, built, choice
 
 

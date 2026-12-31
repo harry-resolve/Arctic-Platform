@@ -71,8 +71,10 @@ def _gather_sequence_no_grad(tensor: torch.Tensor, group) -> torch.Tensor:
     if group is None or dist.get_world_size(group) == 1:
         return tensor
     gathered = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
+    sent = tensor.contiguous()
     with exchange_arrivals.at("sp_gather_no_grad", group):
-        dist.all_gather(gathered, tensor.contiguous(), group=group)
+        dist.all_gather(gathered, sent, group=group)
+    del sent
     return torch.cat(gathered, dim=1)
 
 

@@ -98,10 +98,11 @@ class _GatherSequence(torch.autograd.Function):
         for start in range(0, parts.shape[2], rows):
             packed = parts[:, :, start : start + rows].to(accumulate_dtype, memory_format=torch.contiguous_format)
             summed = packed.new_empty(packed.shape[1:])
+            sent = packed.flatten(0, 1)
             with exchange_arrivals.at("sp_gather_grad", ctx.group):
-                dist.reduce_scatter_tensor(summed, packed.flatten(0, 1), group=ctx.group)
+                dist.reduce_scatter_tensor(summed, sent, group=ctx.group)
             grad_input[:, start : start + rows] = summed
-            del packed, summed
+            del packed, sent, summed
         return None, grad_input
 
 
