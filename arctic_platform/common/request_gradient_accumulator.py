@@ -36,7 +36,9 @@ to FP32 summation order, bit for bit when the divisor is a power of two and the 
 
 Assumptions, as for the per-call path: every member of a process group holds the same optimizer groups in the same
 order and reduces the same parameters in the same order on every call (a parameter that never gets a gradient is
-fine; one that gets it in some calls only is refused); a rank's calls run on one stream; the averaging divisor is a
+fine; one that gets it in some calls only is refused); groups that play the same role on a host produce the same
+chunks; every rank of a data-parallel group calls ``drain()`` at the same point (it ends with one flag over that
+group); restores happen between requests; a rank's calls run on one stream; the averaging divisor is a
 power of two for bit equality with the per-call path (another divisor scales by its FP32 reciprocal, which can differ
 from a division by one unit in the last place per term). Any refusal latches: ``drain()`` and ``step()`` then raise
 until a restore (``load_state_dict``).
@@ -579,8 +581,8 @@ class RequestGradientAccumulator:
                     f"this model call reduced {group.bucketed} parameters in {group.position} chunks for process group"
                     f" {group.ranks[:4]}..., earlier calls {len(group.params)} in {len(group.chunks)}"
                 )
-        for group in self.groups:
-            group.sealed = group.sealed or group.bucketed > 0
+        for group in self.groups:  # sealed after one call: a group first seen later is refused, not appended
+            group.sealed = True
             group.bucketed = group.position = 0
         self.calls += 1
         if self.stager.cuda:  # owners' partition writes of this call, for a drain issued on another stream
@@ -605,18 +607,28 @@ class RequestGradientAccumulator:
             if left:
                 raise self._error(f"{len(left)} FP32 expert weight gradients were never exchanged before this drain")
         arrived = time.time()
-        self.adder.wait()
+        try:
+            self._drain(arrived)
+        except BaseException as error:  # a drain that stopped part way leaves partitions partly added: latched
+            self.failed = self.failed or f"a drain failed part way: {error}"
+            raise
+
+    def _drain(self, arrived: float) -> None:
+        refusal: RuntimeError | None = None
+        try:
+            self.adder.wait()
+        except RuntimeError as error:  # this rank's sums are incomplete; it still joins the checks below
+            refusal = error
         if self.last_call is not None:
             torch.cuda.current_stream(self.device).wait_event(self.last_call)
         exchanged = [group for group in self.groups if len(group.ranks) > 1]  # a group of one holds all its slices
-        refusal = None
         for group in exchanged:
             mine = [
                 group.role,
                 self.calls,
                 len(group.chunks),
                 self.window,
-                _digest([chunk.total for chunk in group.chunks]),
+                _digest([(chunk.total, chunk.window) for chunk in group.chunks]),
                 _digest(group.params),
             ]
             names = ("group role", "calls", "chunks", "window", "chunk sizes", "parameters")
@@ -659,11 +671,12 @@ class RequestGradientAccumulator:
         self.stager.waited = self.adder.waited = 0.0
 
     def _agree_world(self, refusal: RuntimeError | None) -> None:
-        """One flag over every rank before any sum is exchanged: a refusal in one group stops every group."""
+        """One flag over the optimizer's data-parallel group (every rank that holds this optimizer's dense weights: the
+        world, or one pipeline stage) before any sum is exchanged: a refusal in one group stops every group there."""
         import torch.distributed as dist
 
         flag = torch.tensor([int(refusal is not None)], dtype=torch.int64, device=self.device)
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.optimizer.dp_process_group)
         if refusal is not None:
             raise refusal
         if int(flag) != 0:
@@ -741,32 +754,38 @@ class RequestGradientAccumulator:
             self.adder.wait()
         except RuntimeError:
             pass  # the restore drops what the failed add left
-        finally:
-            self.adder._error = None
-            self.failed = None
-            self.calls = 0
-            for group in self.groups:
-                group.position = group.bucketed = 0
-                for chunk in group.chunks:
-                    chunk.fresh, chunk.outputs = True, []
-        return self._load_state_dict(*args, **kwargs)
+        loaded = self._load_state_dict(*args, **kwargs)
+        self.adder._error = None  # cleared only once the restore has succeeded
+        self.failed = None
+        self.calls = 0
+        for group in self.groups:
+            group.position = group.bucketed = 0
+            if not group.sealed:  # a first call that stopped part way: its layout is relearned
+                group.chunks, group.params = [], []
+            for chunk in group.chunks:
+                chunk.fresh, chunk.outputs = True, []
+        return loaded
 
 
-def log_arrival(optimizer: Any, accumulator: RequestGradientAccumulator | None) -> None:
-    """One line on every rank at engine build, with the switch on or off, so a job can show it arrived."""
-    import torch.distributed as dist
+def log_arrival(accumulator: RequestGradientAccumulator | None) -> None:
+    """One line on every rank at engine build, with the switch on or off, so a job can show it arrived. Off, it reads
+    nothing of the engine (its group fields are 0)."""
+    dense_ranks = expert_copies = host_bytes = 0
+    if accumulator is not None:
+        import torch.distributed as dist
 
-    groups = list(getattr(optimizer, "real_dp_process_group", []))
-    dense = getattr(optimizer, "dp_process_group", None)
-    copies = [dist.get_world_size(group=pg) for pg in groups if pg is not dense]
+        dense = accumulator.optimizer.dp_process_group
+        dense_ranks = dist.get_world_size(group=dense)
+        expert_copies = max((len(g.ranks) for g in accumulator.groups if g.process_group is not dense), default=0)
+        host_bytes = accumulator.host_bytes
     logger.info(
         "request gradient accumulator: mode=%s auto_drain=%s dense_ranks=%d expert_copies=%d host_bytes=%d "
         "expert_grad_fp32=%d",
         "host" if accumulator is not None else "off",
         accumulator.auto_drain if accumulator is not None else False,
-        dist.get_world_size(group=dense) if dense is not None else 0,
-        max(copies, default=0),
-        accumulator.host_bytes if accumulator is not None else 0,
+        dense_ranks,
+        expert_copies,
+        host_bytes,
         int(accumulator.expert_grad_fp32) if accumulator is not None else int(expert_grad_fp32_from_env()),
     )
 

@@ -432,7 +432,7 @@ def test_every_rank_logs_the_arrival_line_on_and_off(ranks):
         off = [line for line in record["results"]["base"]["log"] if line.startswith("request gradient accumulator:")]
         assert len(on) == 1 and "mode=host auto_drain=True dense_ranks=8 expert_copies=4 host_bytes=" in on[0], on
         assert off == [
-            "request gradient accumulator: mode=off auto_drain=False dense_ranks=8 expert_copies=4 host_bytes=0"
+            "request gradient accumulator: mode=off auto_drain=False dense_ranks=0 expert_copies=0 host_bytes=0"
             " expert_grad_fp32=0"
         ]
 
@@ -586,6 +586,7 @@ def test_step_without_a_drain_raises_and_leaves_the_weights(ranks):
     for record in ranks:
         result = record["results"]["pending_host"]
         assert result["step_error"] is not None and "not drained" in result["step_error"], result["step_error"]
+        assert result["stepped"] == 0, "the underlying optimizer step ran over undrained gradients"
         for param, weight in result["after"].items():
             torch_assert_equal(weight, result["before"][param], msg=param)
 
