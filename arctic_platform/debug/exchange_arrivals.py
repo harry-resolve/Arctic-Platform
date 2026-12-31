@@ -16,106 +16,108 @@
 
 :data:`ARRIVALS_ENV` selects both, for example ``calls=24-27 kernels=30 ranks=0,64``. Unset, nothing is recorded or logged.
 
-- ``calls``: every rank logs, for each of these model calls, the moment its compute stream reached every exchange and how
-  long the exchange held it (``exchange arrivals:`` lines, below).
-- ``kernels``, ``ranks``: these ranks (default ``0``) run ``torch.profiler`` over these calls and log a summary of their
-  GPU kernels (``kernel_trace.py``). The profiler slows its rank, and so every rank that waits for it: choose other calls
-  than for ``calls``, and later ones.
+- ``calls``: every rank logs, for each of these model calls, when its stream reached every exchange and how long the
+  exchange held it (``exchange arrivals:`` lines, below).
+- ``kernels``, ``ranks``: these ranks (default ``0``) run the profiler over these calls and log a summary of their GPU
+  kernels (``kernel_trace.py``). The profiler slows its rank, and so every rank that waits for it: these calls must
+  differ from ``calls`` and should come after them.
 
 Calls count from 0 in each worker process: every forward of ``run_pipeline``, those without a backward included.
-Forwards whose losses are summed into one backward count once.
+Forwards whose losses are summed into one backward count once. A call that raises ends all recording in its process,
+because the ranks may no longer count alike.
 
-**What is recorded.** The blocking collectives of ``torch.distributed`` in :data:`COLLECTIVES`, whoever calls them
-(sequence parallelism, the losses, DeepSpeed's and our own gradient reduces), and the expert exchanges that
-``phase_timer`` names, which do not use ``torch.distributed``. Not recorded: ``isend`` / ``irecv`` (``P2POp`` compares
-them by identity), object collectives, and exchanges between model calls. A name bound with
-``from torch.distributed import ...`` is missed.
+**What is recorded.** The places in our code that exchange data between GPUs and are wrapped in :func:`at`: sequence
+parallelism, the UCCL expert exchange (``moe_*``: ``_wait`` is the stream's wait for one submitted before), the KDA
+state chain, ZeRO's gradient reduces and the deferred expert exchange. Everything else is not recorded, in particular
+the reductions of the losses and metrics and the NCCL and DeepEP expert exchanges.
 
 **The lines.** A call takes one or more lines of at most :data:`MAX_LINE` characters: ``call``, ``rank``, ``part`` of
 ``parts``, ``ev``. Part 0 also has:
 
-- ``t0_us``: Unix time of the first exchange's start on this host's clock, and ``anchor_us``, how long the device took to
-  answer when the two clocks were read together (an upper bound of that error). Hosts' clocks may differ.
-- ``ops``: ``[<open phase>/<collective>, <group>]``; ``~`` marks an asynchronous one, whose end is only its launch.
-  ``groups``: the global ranks of each group, as ``[first, last, step]`` or a list.
-- ``lost``: exchanges missing from the lines, over :data:`MAX_EVENTS` or :data:`MAX_PARTS`, or left open.
+- ``t0_us``: Unix time of the first exchange's start on this host's clock; ``anchor_us``: an upper bound of the error
+  made when the device's and the host's clocks were read together. Hosts' clocks may differ.
+- ``ops``: ``[<site>, <group>, <stream>]``. ``bwd/`` before a site: autograd was running, so a forward's site there is
+  its recompute; a gradient reduce without it came after the backward. ``groups``: the global ranks of each group, as ``{"from", "to", "step"}`` or a list.
+- ``lost``: exchanges at the end of the call that are missing from the lines, over :data:`MAX_EVENTS` or
+  :data:`MAX_PARTS`.
 
 ``ev`` holds ``op,gap,held,lead`` per exchange, separated by ``;``, in microseconds: the start after the previous
-exchange's start (the first's is 0), start to end on the compute stream, and how long before the device's start the
-host issued it. A lead near 0 means the device had run out of work. The k-th exchange of an op on one rank is the k-th of
-that op on every rank of its group.
+one's start (the first's is 0), start to end on the stream (-1: it raised), and how long before the device's start the
+host issued it. ``held`` includes the transfer, waits for other ranks and for work queued before. A lead near 0 means
+that the device had run out of work. The k-th exchange of an op on one rank is the k-th of that op on every rank of
+its group, as long as the ranks run the same calls; a reader should compare the counts first.
 
-It only observes: two CUDA events per exchange on the current stream, no added synchronization inside a call, and no
+It only observes: two CUDA events per exchange on the current stream, one device synchronization after the call, and no
 tensor, stream order or collective changes. An error of its own ends the call's record, never the call.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-import functools
 import json
 import logging
+import math
 import os
 import re
 import socket
 import threading
 import time
-from collections.abc import Callable
 
 import torch
 import torch.distributed
 
 ARRIVALS_ENV = "ARCTIC_EXCHANGE_ARRIVALS"
 PREFIX = "exchange arrivals: "
-COLLECTIVES = (
-    "all_reduce",
-    "all_reduce_coalesced",
-    "reduce",
-    "broadcast",
-    "all_gather",
-    "all_gather_into_tensor",
-    "reduce_scatter",
-    "reduce_scatter_tensor",
-    "all_to_all",
-    "all_to_all_single",
-    "batch_isend_irecv",
-    "barrier",
-)
 # Log volume: a rank logs at most MAX_CALLS x MAX_PARTS lines, a traced rank 4 more per traced call. With 256 ranks that
-# is at most 8 x 12 x 256 lines of 8,000 characters (197 MB) and 2 x 8 x 4 more (0.5 MB) in a job's life.
+# is at most 8 x 12 x 256 lines of 8,000 characters (197 MB) and 2 x 8 x 4 more (0.5 MB) in a job's life, plus one
+# short line per rank at the start.
 MAX_CALLS = 8
 MAX_PARTS = 12
 MAX_LINE = 8000
 MAX_KERNEL_CALLS = 2
 MAX_KERNEL_RANKS = 8
-# Exchanges one call records, each two CUDA events.
+MAX_NUMBER = 10**7
+# Exchanges one call records, each two CUDA events, and kinds of them (site, group and stream).
 MAX_EVENTS = 8192
+MAX_OPS = 48
 
 logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
 class Plan:
-    """The calls to record, the calls to trace, and whether this rank traces."""
+    """The calls to record, the calls to trace, and the ranks that trace."""
 
     calls: frozenset[int]
     kernels: frozenset[int]
     ranks: frozenset[int]
 
 
-_PLAN: Plan | None = None
-_CALLS = -1  # the current call's number
+@dataclasses.dataclass
+class _State:
+    plan: Plan | None = None
+    rank: int = 0
+    call: int = -1  # the current call's number
+    open: bool = False
+    merge: bool = False
+    trace: object = None
+
+
+_STATE = _State()
+_RECORDER: Arrivals | None = None  # of the open call, if it is selected: the one check each exchange makes
+_NOTHING = contextlib.nullcontext()
 
 
 def _numbers(name: str, text: str, most: int) -> frozenset[int]:
     found: set[int] = set()
     for item in text.split(","):
-        match = re.fullmatch(r"(\d+)(?:-(\d+))?", item)
+        match = re.fullmatch(r"(\d{1,8})(?:-(\d{1,8}))?", item)
         if match is None:
             raise ValueError(f"{ARRIVALS_ENV}: {name}={text!r} is not a list of numbers and ranges like 3,8-11")
         first, last = int(match[1]), int(match[2] or match[1])
-        if last < first or last - first >= most:
-            raise ValueError(f"{ARRIVALS_ENV}: {name} takes 1 to {most} numbers, got the range {item}")
+        if last < first or last - first >= most or last > MAX_NUMBER:
+            raise ValueError(f"{ARRIVALS_ENV}: {name} takes 1 to {most} numbers up to {MAX_NUMBER}, got {item}")
         found.update(range(first, last + 1))
     if len(found) > most:
         raise ValueError(f"{ARRIVALS_ENV}: {name} takes 1 to {most} numbers, got {len(found)}")
@@ -138,193 +140,216 @@ def plan_from_env() -> Plan | None:
         raise ValueError(f"{ARRIVALS_ENV}: {text!r} selects no call")
     if "ranks" in fields and "kernels" not in fields:
         raise ValueError(f"{ARRIVALS_ENV}: ranks= only applies to kernels=")
-    return Plan(
+    plan = Plan(
         fields.get("calls", frozenset()), fields.get("kernels", frozenset()), fields.get("ranks", frozenset({0}))
+    )
+    if plan.calls & plan.kernels:
+        raise ValueError(f"{ARRIVALS_ENV}: the profiler would distort the arrivals of {sorted(plan.calls & plan.kernels)}")
+    return plan
+
+
+def install(plan: Plan | None, rank: int, optimizer=None) -> None:
+    """Applies ``plan`` to this process's model calls from the next one on, which is call 0. Call it after every other
+    change to ``optimizer``: with a plan, DeepSpeed's ``allreduce_bucket``, through which all its gradient reduces go,
+    is wrapped for good."""
+    global _STATE, _RECORDER
+    _STATE, _RECORDER = _State(plan=plan, rank=rank), None
+    if plan is None:
+        return
+    reduces = plan.calls and hasattr(optimizer, "allreduce_bucket")
+    if reduces:
+        _watch_reduces(optimizer)
+    logger.info(
+        "exchange arrivals: on, rank=%d host=%s calls=%s kernels=%s kernel_ranks=%s gradient_reduces=%s",
+        rank,
+        socket.gethostname()[:64],
+        sorted(plan.calls),
+        sorted(plan.kernels),
+        sorted(plan.ranks) if plan.kernels else [],
+        bool(reduces),
     )
 
 
-def install(plan: Plan | None, rank: int) -> None:
-    """Applies ``plan`` to this process's model calls from the next one on, which is call 0."""
-    global _PLAN, _CALLS
-    _PLAN, _CALLS = plan, -1
-    if plan is not None:
-        logger.info(
-            "exchange arrivals: on, rank=%d host=%s calls=%s kernels=%s kernel_ranks=%s, at most %d lines of %d "
-            "characters per call and rank",
-            rank,
-            socket.gethostname(),
-            sorted(plan.calls),
-            sorted(plan.kernels),
-            sorted(plan.ranks) if plan.kernels else [],
-            MAX_PARTS,
-            MAX_LINE,
-        )
+def _watch_reduces(optimizer) -> None:
+    reduce = optimizer.allreduce_bucket
+
+    def allreduce_bucket(bucket, communication_data_type, rank=None, log=None, divide=True, process_group=None):
+        group = optimizer.dp_process_group if process_group is None else process_group
+        with at("zero_reduce" if rank is None else "zero_reduce_to_owner", group):
+            return reduce(
+                bucket, communication_data_type, rank=rank, log=log, divide=divide, process_group=process_group
+            )
+
+    optimizer.allreduce_bucket = allreduce_bucket
 
 
-def next_call(rank: int) -> tuple[int | None, bool, bool]:
-    """Counts a model call: its number (``None`` without a plan), whether this rank records its exchanges, and whether
-    it traces its kernels."""
-    global _CALLS
-    if _PLAN is None:
-        return None, False, False
-    _CALLS += 1
-    return _CALLS, _CALLS in _PLAN.calls, _CALLS in _PLAN.kernels and rank in _PLAN.ranks
+def begin_call() -> None:
+    """Counts a model call and starts what the plan selects for it. While calls are merged, the later ones continue
+    the first."""
+    global _RECORDER
+    state = _STATE
+    if state.plan is None or (state.merge and state.open):
+        return
+    end_call()
+    state.call, state.open = state.call + 1, True
+    if state.call in state.plan.calls:
+        _RECORDER = Arrivals()
+    elif state.call in state.plan.kernels and state.rank in state.plan.ranks:
+        from arctic_platform.debug.kernel_trace import KernelTrace
+
+        state.trace = KernelTrace()
+        state.trace.start()
 
 
-def find_group(args: tuple, kwargs: dict):
-    """The process group among a function's arguments, ``None`` (every rank) without one."""
-    for value in (*args, *kwargs.values()):
-        if isinstance(value, torch.distributed.ProcessGroup):
-            return value
-    return None
+def merge_calls(merge: bool) -> None:
+    if merge:
+        end_call()
+    _STATE.merge = merge
+
+
+def end_call() -> None:
+    """Logs the open call, if it was selected."""
+    global _RECORDER
+    state, recorder = _STATE, _RECORDER
+    trace, state.trace, state.open, _RECORDER = state.trace, None, False, None
+    if recorder is not None:
+        recorder.log(state.call, state.rank)
+    if trace is not None:
+        trace.stop()
+        if state.plan is not None:  # else of a call that raised
+            trace.log(state.call, state.rank)
+
+
+def abort_call() -> None:
+    """The open call raised: drops it and ends the plan. Never touches the device, which may be stuck."""
+    global _STATE, _RECORDER
+    if _STATE.plan is not None:
+        # A running profiler stops at the end of the next call: stopping it waits for the device.
+        _STATE, _RECORDER = _State(rank=_STATE.rank, trace=_STATE.trace), None
+        with contextlib.suppress(Exception):
+            logger.warning("%sended: a model call raised", PREFIX)
+
+
+def at(site: str, group=None, pair: tuple[int, int] | None = None):
+    """Marks the exchange in this block. ``group``: its process group, or a function that returns it, called only while
+    recording. ``pair``: the global ranks of a point-to-point
+    transfer, sender first."""
+    recorder = _RECORDER
+    return _NOTHING if recorder is None else _Exchange(recorder, site, group, pair)
+
+
+class _Exchange:
+    """A class and not a generator: the block's own exceptions pass through no code of this module."""
+
+    __slots__ = ("recorder", "what", "row")
+
+    def __init__(self, recorder: Arrivals, *what):
+        self.recorder, self.what, self.row = recorder, what, None
+
+    def __enter__(self) -> None:
+        self.row = self.recorder.run(self.recorder.start, *self.what)
+
+    def __exit__(self, kind, value, traceback) -> None:
+        if self.row is not None and kind is None:
+            self.recorder.run(self.recorder.end, self.row)
 
 
 class Arrivals:
-    """One model call's exchanges. Training code reaches it only through methods that never raise an error of this
-    module's own."""
+    """One model call's exchanges. Training code reaches it only through :meth:`run` and :meth:`log`, which raise no
+    error of this module's own."""
 
-    def __init__(self, phases: list[str]):
-        self.phases = phases  # the open phases, outermost first
-        self.lock = threading.RLock()  # backward hooks fire on autograd's threads
-        self.closed, self.failed = False, None
-        self.events: list[list] = []  # [op index, host seconds, start event, end event or host seconds]
-        self.ops: dict[tuple[str, int], int] = {}
-        self.groups: dict[object, int] = {}
+    def __init__(self) -> None:
+        self.lock = threading.Lock()  # backward hooks run on autograd's threads
+        self.failed: str | None = None
+        self.rows: list[list] = []  # [op index, host seconds, start event, end event or host seconds or None]
+        self.ops: dict[tuple, int] = {}
+        self.groups: list[list[int]] = []
+        self.known: dict[object, int] = {}  # a group's index in groups
         self.lost = 0
-        self.expert_group = None
-        self.own: dict[str, Callable] = {}
-        self.cuda = torch.cuda.is_available()
 
-    def _run(self, operation, *args):
-        """``operation(*args)`` while the call is open. An error in it ends this call's record and goes no further."""
+    def run(self, operation, *args):
+        """``operation(*args)``. An error in it ends this call's record and goes no further."""
         try:
             with self.lock:
-                return None if self.closed else operation(*args)
+                return operation(*args) if self.failed is None else None
         except Exception as error:
             self.failed = type(error).__name__
-            self.closed = True
             return None
 
-    def watch(self) -> None:
-        """Records the collectives of ``torch.distributed`` until :meth:`seal`."""
-        self._run(self._watch)
-
-    def _watch(self) -> None:
-        for name in COLLECTIVES:
-            function = getattr(torch.distributed, name, None)
-            if function is not None:
-                self.own[name] = function
-                setattr(torch.distributed, name, self._watched(name, function))
-
-    def _watched(self, name: str, function: Callable) -> Callable:
-        @functools.wraps(function)
-        def wrapper(*args, **kwargs):
-            event = self._run(self._start_collective, name, args, kwargs)
-            try:
-                return function(*args, **kwargs)
-            finally:
-                self.end(event)
-
-        return wrapper
-
-    def _start_collective(self, name: str, args: tuple, kwargs: dict) -> list | None:
-        group = find_group(args, kwargs)
-        if name == "batch_isend_irecv":
-            operations = args[0] if args else kwargs.get("p2p_op_list")
-            group = operations[0].group if operations else None
-        phase = self.phases[-1] if self.phases else "outside"
-        return self._start(f"{phase}/{name}{'~' if kwargs.get('async_op') else ''}", group)
-
-    def start_expert(self, name: str, group) -> list | None:
-        """An expert exchange's part ``name``, or its backward. Only the first part of a dispatch gets the ``group``:
-        the parts and backwards after it belong to the same one."""
-        return self._run(self._start_expert, name, group)
-
-    def _start_expert(self, name: str, group) -> list | None:
-        self.expert_group = self.expert_group if group is None else group
-        return self._start(name, self.expert_group)
-
-    def _start(self, op: str, group) -> list | None:
-        if len(self.events) >= MAX_EVENTS:
+    def start(self, site: str, group, pair) -> list | None:
+        if self.lost or len(self.rows) >= MAX_EVENTS:  # only the end is ever cut: the rows before keep their places
             self.lost += 1
             return None
-        key = op, self.groups.setdefault(group, len(self.groups))
-        event = [self.ops.setdefault(key, len(self.ops)), *self._stamp(), None]
-        self.events.append(event)
-        return event
+        group = group() if callable(group) else group
+        key = pair or group
+        if key not in self.known:
+            # Read now: the group may be gone when the call is logged.
+            ranks = list(pair) if pair else torch.distributed.get_process_group_ranks(group)
+            if ranks not in self.groups:
+                self.groups.append(ranks)
+            self.known[key] = self.groups.index(ranks)
+        host, event, stream = self._stamp()
+        backward = torch._C._current_graph_task_id() != -1
+        op = f"{'bwd/' if backward else ''}{site[:40]}", self.known[key], stream
+        if op not in self.ops and len(self.ops) >= MAX_OPS:
+            raise OverflowError
+        row = [self.ops.setdefault(op, len(self.ops)), host, event, None]
+        self.rows.append(row)
+        return row
 
-    def _stamp(self) -> tuple[float, torch.cuda.Event | None]:
+    def end(self, row: list) -> None:
+        host, event, stream = self._stamp()
+        if stream != list(self.ops)[row[0]][2]:
+            raise RuntimeError("the stream changed during an exchange")
+        row[3] = host if event is None else event
+
+    def _stamp(self) -> tuple[float, torch.cuda.Event | None, int]:
         host = time.perf_counter()
-        if not self.cuda:
-            return host, None
-        event = torch.cuda.Event(enable_timing=True)
+        if not torch.cuda.is_available():
+            return host, None, 0
+        event, stream = torch.cuda.Event(enable_timing=True), torch.cuda.current_stream()
         event.record()
-        return host, event
-
-    def end(self, event: list | None) -> None:
-        if event is not None:
-            self._run(self._end, event)
-
-    def _end(self, event: list) -> None:
-        host, stamp = self._stamp()
-        event[3] = host if stamp is None else stamp
-
-    def seal(self) -> None:
-        """Puts ``torch.distributed`` back and records nothing more; what was recorded can still be logged."""
-        with self.lock:
-            self.closed = True
-            own, self.own = self.own, {}
-        for name, function in own.items():
-            setattr(torch.distributed, name, function)
+        return host, event, stream.stream_id
 
     def log(self, call: int, rank: int) -> None:
-        """Logs a sealed call's lines, or a warning that they are lost. The caller has synchronized the device."""
-        try:
-            if self.failed is None:
-                try:
-                    lines = self._lines(call, rank)
-                except Exception as error:
-                    self.failed = type(error).__name__
-                else:
-                    for line in lines:
-                        logger.info("%s%s", PREFIX, line)
-                    return
-            logger.warning("%sdropped for call %d after its own %s", PREFIX, call, self.failed)
-        except Exception:  # a log handler that raises must not end the training step
-            pass
-        finally:
-            self.events, self.groups = [], {}
+        """Waits for the device and logs the call's lines, or a warning that there are none."""
+        lines = self.run(self._lines, call, rank)
+        with contextlib.suppress(Exception):  # a log handler that raises must not end the training step
+            if lines is None:
+                logger.warning("%sdropped for call %d after its own %s", PREFIX, call, self.failed)
+            for line in lines or []:
+                logger.info("%s%s", PREFIX, line)
+        self.rows, self.known = [], {}
 
     def _lines(self, call: int, rank: int) -> list[str]:
         """The call's lines, each at most :data:`MAX_LINE` characters with its prefix."""
-        # The device is idle: this event completes when the host reads its clocks.
-        before, anchor = self._stamp()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        before, anchor, _ = self._stamp()
         if anchor is not None:
             anchor.synchronize()
-        now, wall = time.perf_counter(), time.time()
+        now, wall, after = time.perf_counter(), time.time(), time.perf_counter()
 
         def since_anchor(stamp) -> float:
             return stamp - now if isinstance(stamp, float) else -stamp.elapsed_time(anchor) / 1000
 
-        complete = [event for event in self.events if event[3] is not None]
-        lost = self.lost + len(self.events) - len(complete)
         rows, previous, first = [], None, 0.0
-        for op, host, start, end in complete:
-            at = since_anchor(host if start is None else start)
-            held, lead = since_anchor(end) - at, at - (host - now)
+        for op, host, start, end in self.rows:
+            start = host if start is None else start
+            at = since_anchor(start)
             first = at if previous is None else first
-            gap = 0.0 if previous is None else at - previous
-            previous = at if previous is None else previous + round(gap * 1e6) / 1e6  # rounded gaps still add up
-            rows.append(",".join(str(value) for value in (op, *(round(s * 1e6) for s in (gap, held, lead)))))
-        ranks = [
-            _compact(list(range(_world())) if group is None else torch.distributed.get_process_group_ranks(group))
-            for group in self.groups
-        ]
+            gap = 0 if previous is None else round((at - previous) * 1e6)
+            previous = at if previous is None else previous + gap / 1e6  # rounded gaps still add up
+            if end is None:
+                held = -1
+            else:
+                held = round((end - start if isinstance(end, float) else start.elapsed_time(end) / 1000) * 1e6)
+            rows.append(f"{op},{gap},{held},{round((at - (host - now)) * 1e6)}")
         head = dict(
             t0_us=round((wall + first) * 1e6),
-            anchor_us=round((now - before) * 1e6),
-            ops=[[name, group] for name, group in self.ops],
-            groups=ranks,
+            anchor_us=math.ceil((after - before) * 1e6),
+            ops=[list(op) for op in self.ops],
+            groups=[_compact(ranks) for ranks in self.groups],
         )
 
         def text(part: int, parts: int, some: list[str], lost: int) -> str:
@@ -336,26 +361,22 @@ class Arrivals:
         parts: list[list[str]] = []
         taken = 0
         while len(parts) < MAX_PARTS and (taken < len(rows) or not parts):
-            room = MAX_LINE - len(PREFIX) - len(text(len(parts), MAX_PARTS, [], MAX_EVENTS + len(rows)))
+            room = MAX_LINE - len(PREFIX) - len(text(len(parts), MAX_PARTS, [], self.lost + len(rows)))
             some: list[str] = []
             while taken < len(rows) and len(rows[taken]) + 1 <= room:
                 room -= len(rows[taken]) + 1
                 some.append(rows[taken])
                 taken += 1
-            if not some and taken < len(rows):
-                raise ValueError("the line's fixed fields pass its limit")
+            if room < 0 or (not some and taken < len(rows)):
+                raise OverflowError("the line's fixed fields pass its limit")
             parts.append(some)
-        lost += len(rows) - taken
+        lost = self.lost + len(rows) - taken
         return [text(part, len(parts), some, lost) for part, some in enumerate(parts)]
 
 
-def _world() -> int:
-    return torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
-
-
-def _compact(ranks: list[int]) -> list[int]:
-    """``[first, last, step]`` for more than three evenly spaced ranks, else the ranks."""
+def _compact(ranks: list[int]) -> list[int] | dict[str, int]:
+    """More than three evenly spaced ranks by their ends and step, else the ranks."""
     step = ranks[1] - ranks[0] if len(ranks) > 3 else 0
     if step > 0 and ranks == list(range(ranks[0], ranks[-1] + 1, step)):
-        return [ranks[0], ranks[-1], step]
+        return {"from": ranks[0], "to": ranks[-1], "step": step}
     return ranks

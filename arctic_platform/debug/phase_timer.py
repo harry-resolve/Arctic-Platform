@@ -19,8 +19,6 @@
 vLLM-aligned GLM-5.3 forward's profiler is built on it too. The functions below it time the stock path: one model
 call runs from :func:`begin_call` (``run_pipeline``) to :func:`end_call` (after ``engine.backward``), which logs one
 JSON line of seconds per phase. The timers only observe: they change no tensor, stream order or collective.
-
-A call that ``exchange_arrivals.ARRIVALS_ENV`` selects is timed too, whatever :data:`PROFILE_ENV` says.
 """
 
 from __future__ import annotations
@@ -36,7 +34,6 @@ import time
 import torch
 
 from arctic_platform.debug import exchange_arrivals
-from arctic_platform.debug.kernel_trace import KernelTrace
 from arctic_platform.debug.phase_detail import BackwardParts
 from arctic_platform.debug.phase_detail import CallDetail
 from arctic_platform.debug.phase_detail import Span
@@ -98,30 +95,15 @@ class PhaseTimer:
 
 _TIMER = PhaseTimer()
 _NO_PHASE = contextlib.nullcontext()
-# The phases that exchange between ranks without torch.distributed.
-_EXPERT_EXCHANGES = frozenset({"moe_dispatch", "moe_combine", "moe_dispatch_grad", "moe_combine_grad"})
 # True from begin_call to end_call on a rank that logs: the one check an unprofiled call pays per phase.
 _ON = False
 # True while the open call has a detail line: the one check each part's site makes.
 DETAIL_ON = False
 _DETAIL: CallDetail | None = None
-# The open call's exchanges and kernels, on the calls and ranks exchange_arrivals.ARRIVALS_ENV selects.
-_ARRIVALS: exchange_arrivals.Arrivals | None = None
-_TRACE: KernelTrace | None = None
 # The open call: its index, the names of its open phases (outermost first), the host times it began and the previous
 # one ended, the forwards merged into it, their (tokens, row boundaries), and the optimizer whose reduce it times.
 _CALL: dict = dict(
-    index=-1,
-    open=[],
-    sync=False,
-    start=0.0,
-    end=None,
-    idle=None,
-    calls=0,
-    merge=False,
-    counted=False,
-    shapes=[],
-    reduce=None,
+    index=-1, open=[], sync=False, start=0.0, end=None, idle=None, calls=0, merge=False, shapes=[], reduce=None
 )
 
 
@@ -146,23 +128,17 @@ def _rank() -> int:
 
 
 def begin_call(engine=None) -> None:
-    """Starts a model call's timers when :data:`PROFILE_ENV` selects this rank, or ``exchange_arrivals`` this call."""
-    global _ARRIVALS, _ON, _TRACE
+    """Starts a model call's timers when :data:`PROFILE_ENV` selects this rank."""
+    global _ON
+    exchange_arrivals.begin_call()
     if _ON and _CALL["merge"]:
         _CALL["calls"] += 1
         return
     overlaps = _ON or len(_CALL["open"]) > 0
-    end_call()
-    number, arrivals, trace = None, False, False
-    if not (_CALL["merge"] and _CALL["counted"]):  # a merged call's later forwards, on a rank that doesn't time it
-        number, arrivals, trace = exchange_arrivals.next_call(_rank())
-        _CALL["counted"] = True
+    _end_timers()
     mode = os.environ.get(PROFILE_ENV)
-    if mode != "all" and (mode != "1" or _rank() != 0) and not arrivals and not trace:
+    if mode != "all" and (mode != "1" or _rank() != 0):
         return
-    if trace:
-        _TRACE = KernelTrace()
-        _TRACE.start()
     if os.environ.get(PROFILE_DETAIL_ENV) == "1":
         _begin_detail(overlaps)
     if os.environ.get(PROFILE_GC_ENV) == "1" and _gc_callback not in gc.callbacks:
@@ -171,16 +147,12 @@ def begin_call(engine=None) -> None:
     now = time.perf_counter()
     idle = None if _CALL["end"] is None else now - _CALL["end"]
     sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
-    index = _CALL["index"] + 1 if number is None else number
-    _CALL.update(index=index, sync=sync, start=now, idle=idle, calls=1, shapes=[])
+    _CALL.update(index=_CALL["index"] + 1, sync=sync, start=now, idle=idle, calls=1, shapes=[])
     # DeepSpeed ZeRO reduces gradients inside engine.backward, bucket by bucket; _close puts its method back.
     optimizer = getattr(engine, "optimizer", None)
     if optimizer is not None and hasattr(optimizer, "reduce_ipg_grads"):
         _CALL["reduce"] = optimizer, vars(optimizer).get("reduce_ipg_grads")
         optimizer.reduce_ipg_grads = timed("zero_reduce")(optimizer.reduce_ipg_grads)
-    if arrivals:
-        _ARRIVALS = exchange_arrivals.Arrivals(_CALL["open"])
-        _ARRIVALS.watch()
 
 
 def _begin_detail(overlaps: bool) -> None:
@@ -218,9 +190,10 @@ def backward_parts() -> BackwardParts | None:
 def merge_calls(merge: bool) -> None:
     """While set, each :func:`begin_call` continues the open call (its line counts them in ``calls``): for forwards
     whose losses are summed into one backward."""
+    exchange_arrivals.merge_calls(merge)
     if merge:
-        end_call()
-    _CALL.update(merge=merge, counted=False)
+        _end_timers()
+    _CALL["merge"] = merge
 
 
 def describe_call(tokens: int, cu_seqlens: torch.Tensor) -> None:
@@ -237,12 +210,10 @@ def phase(name: str):
 
 
 @contextlib.contextmanager
-def _phase(name: str, part: str | None = None, group=None):
+def _phase(name: str, part: str | None = None):
     names = _CALL["open"]
     names.append(name)
     span = None
-    arrivals = _ARRIVALS if name in _EXPERT_EXCHANGES else None
-    exchange = None if arrivals is None else arrivals.start_expert(part or name, group)
     try:
         with _TIMER.span(name if len(names) == 1 else f"{names[0]}.{name}", _CALL["sync"]):
             if DETAIL_ON:  # after the timer's own synchronization: work queued before the phase is not the phase's
@@ -250,8 +221,6 @@ def _phase(name: str, part: str | None = None, group=None):
             yield
     finally:
         names.pop()
-        if exchange is not None:
-            arrivals.end(exchange)
         if span is not None:
             span.close()
 
@@ -264,8 +233,7 @@ def timed(name: str, part: str | None = None):
         def wrapper(*args, **kwargs):
             if not _ON:
                 return fn(*args, **kwargs)
-            group = None if _ARRIVALS is None else exchange_arrivals.find_group(args, kwargs)
-            with _phase(name, part, group):
+            with _phase(name, part):
                 return fn(*args, **kwargs)
 
         return wrapper
@@ -281,8 +249,9 @@ def aborts_call(fn):
         try:
             return fn(*args, **kwargs)
         except BaseException:
+            exchange_arrivals.abort_call()
             if _ON:
-                detail, _, _ = _close()  # its trace has stopped, and goes unlogged like the rest
+                detail = _close()
                 if detail is not None:
                     detail.close()
                 _TIMER.spans.clear()
@@ -295,16 +264,11 @@ def aborts_call(fn):
     return wrapper
 
 
-def _close() -> tuple[CallDetail | None, exchange_arrivals.Arrivals | None, KernelTrace | None]:
-    global _ARRIVALS, _DETAIL, _ON, _TRACE, DETAIL_ON
+def _close() -> CallDetail | None:
+    global _DETAIL, _ON, DETAIL_ON
     detail, _DETAIL, _ON, DETAIL_ON = _DETAIL, None, False, False
-    arrivals, _ARRIVALS, trace, _TRACE = _ARRIVALS, None, _TRACE, None
     if detail is not None:
         detail.seal()
-    if arrivals is not None:
-        arrivals.seal()
-    if trace is not None:
-        trace.stop()
     _CALL["merge"] = False
     if _CALL["reduce"] is not None:
         optimizer, own = _CALL["reduce"]
@@ -313,7 +277,7 @@ def _close() -> tuple[CallDetail | None, exchange_arrivals.Arrivals | None, Kern
             del optimizer.reduce_ipg_grads
         else:
             optimizer.reduce_ipg_grads = own
-    return detail, arrivals, trace
+    return detail
 
 
 def end_call() -> None:
@@ -321,15 +285,16 @@ def end_call() -> None:
     CUDA events; ``call_s`` (the call) and ``idle_s`` (since the previous call ended) on the host clock; the forwards
     it merged (``calls``), their packed ``tokens`` and ``rows`` in total and the longest row (``max_row``); with
     :data:`PROFILE_GC_ENV`, the garbage collector's runs (``gc``, ``gc_idle``)."""
+    exchange_arrivals.end_call()
+    _end_timers()
+
+
+def _end_timers() -> None:
     if not _ON:
         return
-    detail, arrivals, trace = _close()
+    detail = _close()
     try:
         _log_call(detail)
-        if arrivals is not None:
-            arrivals.log(_CALL["index"], _rank())
-        if trace is not None:
-            trace.log(_CALL["index"], _rank())
     finally:
         if detail is not None:
             detail.close()

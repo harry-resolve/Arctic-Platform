@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from arctic_platform.debug import exchange_arrivals
 from arctic_platform.debug import phase_timer
 
 # Bounds the fp32 packed gradient each gather backward reduce-scatters at once.
@@ -45,7 +46,8 @@ class _SeqAllToAll(torch.autograd.Function):
             )
         input_chunks = [chunk.contiguous() for chunk in tensor.chunk(world_size, dim=scatter_dim)]
         output_chunks = [torch.empty_like(input_chunks[0]) for _ in range(world_size)]
-        dist.all_to_all(output_chunks, input_chunks, group=group)
+        with exchange_arrivals.at("sp_a2a", group):
+            dist.all_to_all(output_chunks, input_chunks, group=group)
         return torch.cat(output_chunks, dim=gather_dim)
 
     @staticmethod
@@ -61,7 +63,8 @@ class _SeqAllToAll(torch.autograd.Function):
             )
         input_chunks = [chunk.contiguous() for chunk in grad.chunk(ctx.world_size, dim=ctx.gather_dim)]
         output_chunks = [torch.empty_like(input_chunks[0]) for _ in range(ctx.world_size)]
-        dist.all_to_all(output_chunks, input_chunks, group=ctx.group)
+        with exchange_arrivals.at("sp_a2a_grad", ctx.group):
+            dist.all_to_all(output_chunks, input_chunks, group=ctx.group)
         return None, torch.cat(output_chunks, dim=ctx.scatter_dim), None, None
 
 
@@ -79,7 +82,8 @@ class _GatherSequence(torch.autograd.Function):
         ctx.group = group
         tensor = tensor.contiguous()
         parts = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
-        dist.all_gather(parts, tensor, group=group)
+        with exchange_arrivals.at("sp_gather", group):
+            dist.all_gather(parts, tensor, group=group)
         return torch.cat(parts, dim=1)
 
     @staticmethod
@@ -94,7 +98,8 @@ class _GatherSequence(torch.autograd.Function):
         for start in range(0, parts.shape[2], rows):
             packed = parts[:, :, start : start + rows].to(accumulate_dtype, memory_format=torch.contiguous_format)
             summed = packed.new_empty(packed.shape[1:])
-            dist.reduce_scatter_tensor(summed, packed.flatten(0, 1), group=ctx.group)
+            with exchange_arrivals.at("sp_gather_grad", ctx.group):
+                dist.reduce_scatter_tensor(summed, packed.flatten(0, 1), group=ctx.group)
             grad_input[:, start : start + rows] = summed
             del packed, summed
         return None, grad_input

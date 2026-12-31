@@ -24,6 +24,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.debug import exchange_arrivals as ea
 from arctic_platform.debug import kernel_trace as kt
@@ -40,16 +41,13 @@ LATE = 2
 @pytest.fixture(autouse=True)
 def _no_plan(monkeypatch, caplog):
     monkeypatch.delenv(ea.ARRIVALS_ENV, raising=False)
-    monkeypatch.setattr(ea, "_PLAN", None)
-    monkeypatch.setattr(ea, "_CALLS", -1)
-    monkeypatch.setattr(phase_timer, "_ARRIVALS", None)
-    monkeypatch.setattr(phase_timer, "_TRACE", None)
+    ea.install(None, 0)
     caplog.set_level(logging.INFO)
 
 
-def _plan(monkeypatch, text: str, rank: int = 0) -> None:
+def _plan(monkeypatch, text: str, rank: int = 0, optimizer=None) -> None:
     monkeypatch.setenv(ea.ARRIVALS_ENV, text)
-    ea.install(ea.plan_from_env(), rank)
+    ea.install(ea.plan_from_env(), rank, optimizer)
 
 
 def _messages(caplog, prefix: str) -> list[dict]:
@@ -58,9 +56,9 @@ def _messages(caplog, prefix: str) -> list[dict]:
 
 
 def _rows(lines: list[dict]) -> list[tuple]:
-    """(op, group, start, held, lead) in microseconds of one call's lines."""
+    """(op, group, stream, start, held, lead) of one call's lines, times in microseconds."""
     head, at, rows = lines[0], lines[0]["t0_us"], []
-    for item in ";".join(line["ev"] for line in lines).split(";"):
+    for item in filter(None, ";".join(line["ev"] for line in lines).split(";")):
         op, gap, held, lead = map(int, item.split(","))
         at += gap
         rows.append((*head["ops"][op], at, held, lead))
@@ -81,16 +79,19 @@ def test_the_switch_names_calls_and_ranks(monkeypatch, text, calls, kernels, ran
 
 
 @pytest.mark.parametrize("text", [None, "", "  "])
-def test_without_the_switch_there_is_no_plan(monkeypatch, caplog, text):
+def test_without_the_switch_nothing_is_counted_recorded_or_logged(monkeypatch, caplog, text):
     if text is not None:
         monkeypatch.setenv(ea.ARRIVALS_ENV, text)
-    ea.install(ea.plan_from_env(), 0)
-    assert ea._PLAN is None and ea.next_call(0) == (None, False, False) and caplog.records == []
+    optimizer = _Reducer()
+    ea.install(ea.plan_from_env(), 0, optimizer)
+    phase_timer.begin_call()
+    assert ea._STATE == ea._State() and ea._RECORDER is None and ea.at("x") is ea._NOTHING
+    assert "allreduce_bucket" not in vars(optimizer) and caplog.records == []
 
 
 @pytest.mark.parametrize(
     "text",
-    ["1", "calls=", "calls=a", "calls=3-1", "calls=0-8", "calls=0-999999999", "calls=0-4,6-9", "calls=1 calls=2"]
+    ["1", "calls=", "calls=1-2 kernels=2", "calls=99999999999", "calls=a", "calls=3-1", "calls=0-8", "calls=0-999999999", "calls=0-4,6-9", "calls=1 calls=2"]
     + ["kernels=0-2", "kernels=1 ranks=0-8", "ranks=0", "calls=1 ranks=0", "call=1", "calls=1;kernels=2", "calls=-1"],
 )
 def test_a_malformed_or_unbounded_switch_is_refused(monkeypatch, text):
@@ -99,13 +100,22 @@ def test_a_malformed_or_unbounded_switch_is_refused(monkeypatch, text):
         ea.plan_from_env()
 
 
+class _Reducer:
+    """DeepSpeed's names on the way of a gradient reduce."""
+
+    dp_process_group = None
+
+    def allreduce_bucket(self, bucket, communication_data_type, rank=None, log=None, divide=True, process_group=None):
+        dist.all_reduce(bucket)
+        return bucket
+
+
 def test_a_call_that_is_not_selected_is_left_alone(monkeypatch, caplog):
-    own = {name: getattr(dist, name) for name in ea.COLLECTIVES}
     _plan(monkeypatch, "calls=5")
     engine = _Engine()
     _call(engine)
     assert not phase_timer._ON and phase_timer._TIMER.host == {} and vars(engine.optimizer) == dict(reduces=1)
-    assert {name: getattr(dist, name) for name in ea.COLLECTIVES} == own
+    assert ea._RECORDER is None and ea._STATE.call == 0
     (arrival,) = [r.getMessage() for r in caplog.records if r.name == ea.__name__]
     assert arrival.startswith("exchange arrivals: on, rank=0 host=") and "calls=[5] kernels=[]" in arrival
 
@@ -125,46 +135,45 @@ def one_rank(tmp_path):
 def test_a_selected_call_logs_its_exchanges_and_changes_no_value(monkeypatch, caplog, one_rank, cuda, profile):
     """``run_pipeline`` and the backward on GLM-5.3, with a reduce in the backward as ZeRO's."""
 
-    def reducing(engine):
-        engine.optimizer.reduce_ipg_grads = lambda: dist.all_reduce(torch.ones(3))
+    def reducing():
+        engine = _Engine()
+        engine.optimizer.dp_process_group = None
+        engine.optimizer.allreduce_bucket = _Reducer().allreduce_bucket
+        engine.optimizer.reduce_ipg_grads = lambda: engine.optimizer.allreduce_bucket(torch.ones(3), torch.float32)
         return engine
 
-    own = {name: getattr(dist, name) for name in ea.COLLECTIVES}
-    plain = _call(reducing(_Engine()))
+    plain = _call(reducing())
     if profile is not None:
         monkeypatch.setenv(phase_timer.PROFILE_ENV, profile)
-    _plan(monkeypatch, "calls=1")
-    engine = reducing(_Engine())
+    engine = reducing()
+    _plan(monkeypatch, "calls=1", optimizer=engine.optimizer)
     if cuda:
         syncs = fake_cuda(monkeypatch)
         monkeypatch.setattr(torch.cuda.Event, "synchronize", lambda self: syncs.append(1), raising=False)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: types.SimpleNamespace(stream_id=7))
     results = [_call(engine) for _ in range(3)]
 
     for result in results:
         assert plain.keys() == result.keys() and all(torch.equal(plain[name], result[name]) for name in plain)
-    assert {name: getattr(dist, name) for name in ea.COLLECTIVES} == own
-    lines = _messages(caplog, ea.PREFIX)
-    assert [(line["call"], line["rank"], line["part"], line["parts"], line["lost"]) for line in lines] == [
-        (1, 0, 0, 1, 0)
-    ]
-    ops = [row[0] for row in _rows(lines)]
-    assert ops.count("zero_reduce/all_reduce") == 1 and lines[0]["groups"] == [[0]]
-    assert abs(lines[0]["t0_us"] / 1e6 - time.time()) < 60
-    # A selected call logs its profile line too; the others only where PROFILE_ENV selects them.
-    profiled = [line["call"] for line in _messages(caplog, "phase profile: ")]
-    assert profiled == ([1] if profile is None else [0, 1, 2])
+    (line,) = _messages(caplog, ea.PREFIX)
+    assert [line[key] for key in ("call", "rank", "part", "parts", "lost")] == [1, 0, 0, 1, 0]
+    assert [row[:3] for row in _rows([line])] == [("zero_reduce", 0, 7 if cuda else 0)] and line["groups"] == [[0]]
+    assert abs(line["t0_us"] / 1e6 - time.time()) < 60 and line["anchor_us"] >= 0
+    # The timers run only where PROFILE_ENV selects them.
+    assert [line["call"] for line in _messages(caplog, "phase profile: ")] == ([] if profile is None else [0, 1, 2])
 
 
-def test_a_failed_call_restores_torch_distributed_and_logs_nothing(monkeypatch, caplog):
-    own = {name: getattr(dist, name) for name in ea.COLLECTIVES}
-    _plan(monkeypatch, "calls=0-1 kernels=0")
+def test_a_failed_call_ends_the_plan_without_touching_the_device(monkeypatch, caplog):
+    _plan(monkeypatch, "calls=0-1 kernels=2")
     engine = _Engine()
     engine.fail = RuntimeError("out of memory")
+    monkeypatch.setattr(ea.Arrivals, "log", lambda *_: pytest.fail("waits for the device"))
     with pytest.raises(RuntimeError) as raised:
         _call(engine)
-    assert raised.value is engine.fail and phase_timer._ARRIVALS is None and phase_timer._TRACE is None
-    assert {name: getattr(dist, name) for name in ea.COLLECTIVES} == own
+    assert raised.value is engine.fail and ea._RECORDER is None and ea._STATE.plan is None
+    _call(_Engine())
     assert _messages(caplog, ea.PREFIX) == _messages(caplog, kt.PREFIX) == []
+    assert f"{ea.PREFIX}ended: a model call raised" in [r.getMessage() for r in caplog.records]
 
 
 @pytest.mark.parametrize("profile", [None, "1"])
@@ -179,18 +188,33 @@ def test_every_rank_numbers_the_calls_alike(monkeypatch, profile):
             phase_timer.merge_calls(True)
         for _ in range(max(merged, 1)):
             phase_timer.begin_call()
-            seen.append(ea._CALLS)
+            seen.append(ea._STATE.call)
         phase_timer.merge_calls(False)
         phase_timer.end_call()
     assert seen == [0, 1, 1, 1, 2, 3, 3]
 
 
+class _Double(torch.autograd.Function):
+    """An exchange in the forward and one in the backward."""
+
+    @staticmethod
+    def forward(ctx, x):
+        with ea.at("a2a"):
+            dist.all_reduce(x.clone())
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, grad):
+        with ea.at("a2a_grad"):
+            dist.all_reduce(grad.clone())
+        return grad * 2
+
+
 def _worker(rank: int, path: str) -> None:
-    """Three exchanges in two groups, and one through ``batch_isend_irecv``; rank LATE is late to the second."""
+    """Exchanges in two groups, a transfer between two ranks and a recomputed layer; rank LATE is late to the second."""
     timeout = datetime.timedelta(seconds=60)
     dist.init_process_group("gloo", init_method=f"file://{path}/store", rank=rank, world_size=WORLD, timeout=timeout)
-    halves = [dist.new_group([0, 1]), dist.new_group([2, 3])]
-    mine = halves[rank // 2]
+    mine = [dist.new_group([0, 1]), dist.new_group([2, 3])][rank // 2]
     lines: list[str] = []
     ea.logger.setLevel(logging.INFO)
     ea.logger.addHandler(types.SimpleNamespace(level=0, handle=lambda record: lines.append(record.getMessage())))
@@ -198,23 +222,20 @@ def _worker(rank: int, path: str) -> None:
     results = []
     for _ in range(2):
         phase_timer.begin_call()
-        with phase_timer.phase("fwd"):
-            value = torch.full((2,), float(rank))
+        value = torch.full((2,), float(rank))
+        with ea.at("half", mine):
             dist.all_reduce(value, group=mine)
-            if rank == LATE:
-                time.sleep(0.4)
-            work = dist.all_reduce(value, op=dist.ReduceOp.MAX)
-            assert work is None
-            out = [torch.empty(2) for _ in range(2)]
-            dist.all_gather(out, value + rank, group=mine)
-            peer = rank ^ 1
-            received = torch.empty(2)
-            operations = [dist.P2POp(dist.isend, value, peer, mine), dist.P2POp(dist.irecv, received, peer, mine)]
-            for request in dist.batch_isend_irecv(operations):
-                request.wait()
-            dist.all_reduce(value, async_op=True).wait()
+        if rank == LATE:
+            time.sleep(0.4)
+        with ea.at("all"):
+            dist.all_reduce(value, op=dist.ReduceOp.MAX)
+        first = rank // 2 * 2
+        with ea.at("chain", pair=(first, first + 1)):
+            dist.send(value, rank + 1) if rank == first else dist.recv(value, first)
+        x = value.clone().requires_grad_()
+        checkpoint(_Double.apply, x, use_reentrant=True).sum().backward()
         phase_timer.end_call()
-        results.append([value, *out, received])
+        results.append([value, x.grad])
     assert all(torch.equal(a, b) for a, b in zip(*results, strict=True))
     lines = [json.loads(line.removeprefix(ea.PREFIX)) for line in lines if line.startswith(ea.PREFIX + "{")]
     torch.save(lines, f"{path}/{rank}.pt")
@@ -224,19 +245,20 @@ def _worker(rank: int, path: str) -> None:
 def test_the_rank_the_others_wait_for_shows_in_the_lines(tmp_path):
     mp.spawn(_worker, args=(str(tmp_path),), nprocs=WORLD, join=True)
     lines = [torch.load(tmp_path / f"{rank}.pt") for rank in range(WORLD)]
-    everyone = [0, WORLD - 1, 1]
+    everyone = {"from": 0, "to": WORLD - 1, "step": 1}
     for rank, some in enumerate(lines):
         assert [(line["call"], line["rank"], line["lost"]) for line in some] == [(1, rank, 0)]
         half = [rank // 2 * 2, rank // 2 * 2 + 1]
-        assert [(op, some[0]["groups"][group]) for op, group, *_ in _rows(some)] == [
-            ("fwd/all_reduce", half),
-            ("fwd/all_reduce", everyone),
-            ("fwd/all_gather", half),
-            ("fwd/batch_isend_irecv", half),
-            ("fwd/all_reduce~", everyone),
+        assert [(row[0], some[0]["groups"][row[1]]) for row in _rows(some)] == [
+            ("half", half),
+            ("all", everyone),
+            ("chain", half),
+            ("a2a", everyone),
+            ("bwd/a2a", everyone),
+            ("bwd/a2a_grad", everyone),
         ]
     second = [_rows(some)[1] for some in lines]
-    arrived, held = [row[2] for row in second], [row[3] for row in second]
+    arrived, held = [row[3] for row in second], [row[4] for row in second]
     assert max(range(WORLD), key=arrived.__getitem__) == LATE
     assert all(
         arrived[LATE] - arrived[rank] > 200_000 and held[rank] > 200_000 for rank in range(WORLD) if rank != LATE
@@ -245,10 +267,12 @@ def test_the_rank_the_others_wait_for_shows_in_the_lines(tmp_path):
 
 
 def _recorded(count: int) -> ea.Arrivals:
-    arrivals = ea.Arrivals(["fwd"])
+    arrivals = ea.Arrivals()
+    arrivals.known[None], arrivals.groups = 0, [[0]]
     for index in range(count):
-        arrivals.end(arrivals.start_expert(f"op{index % 7}", None))
-    arrivals.seal()
+        row = arrivals.run(arrivals.start, f"op{index % 7}", None, None)
+        if row is not None:
+            arrivals.run(arrivals.end, row)
     return arrivals
 
 
@@ -257,30 +281,33 @@ def test_long_calls_take_several_bounded_lines_that_add_up(monkeypatch, caplog, 
     ticks = iter(range(10**6))
     monkeypatch.setattr(time, "perf_counter", lambda: next(ticks) * 0.123456789)
     arrivals = _recorded(count)
-    starts = [event[1] for event in arrivals.events]
+    starts = [row[1] for row in arrivals.rows]
     arrivals.log(4, 9)
     raw = [r.getMessage() for r in caplog.records]
     assert all(len(message) <= ea.MAX_LINE for message in raw)
     lines = _messages(caplog, ea.PREFIX)
     assert [line["part"] for line in lines] == list(range(lines[0]["parts"])) and lines[0]["lost"] == 0
-    assert len(lines) == (1 if count < 2 else len(lines)) and (count < 2 or len(lines) > 3)
+    assert len(lines) == 1 if count < 2 else len(lines) > 3
     if count:
         rows = _rows(lines)
         assert len(rows) == count
         assert all(
-            abs(row[2] - rows[0][2] - (at - starts[0]) * 1e6) <= 1 for row, at in zip(rows, starts, strict=True)
+            abs(row[3] - rows[0][3] - (at - starts[0]) * 1e6) <= 1 for row, at in zip(rows, starts, strict=True)
         )
-        assert {row[3] for row in rows} == {123457} and {row[4] for row in rows} == {0}
+        assert {row[4] for row in rows} == {123457} and {row[5] for row in rows} == {0}
 
 
-def test_exchanges_over_the_limits_are_counted_as_lost(monkeypatch, caplog):
+def test_only_the_end_of_a_call_is_ever_lost(monkeypatch, caplog):
     monkeypatch.setattr(ea, "MAX_EVENTS", 2000)
     monkeypatch.setattr(ea, "MAX_PARTS", 2)
     arrivals = _recorded(2500)
-    arrivals.events[3][3] = None  # one that never ended
+    arrivals.rows[3][3] = None  # its exchange raised
+    kept = [f"op{index % 7}" for index in range(2500)]
     arrivals.log(0, 0)
     lines = _messages(caplog, ea.PREFIX)
-    assert len(lines) == 2 and len(_rows(lines)) + lines[0]["lost"] == 2500 and lines[0]["lost"] > 501
+    rows = _rows(lines)
+    assert len(lines) == 2 and len(rows) + lines[0]["lost"] == 2500 and lines[0]["lost"] > 501
+    assert [row[0] for row in rows] == kept[: len(rows)] and rows[3][4] == -1
 
 
 def test_the_modules_own_errors_end_the_record_and_not_the_call(monkeypatch, caplog, one_rank):
@@ -291,34 +318,14 @@ def test_the_modules_own_errors_end_the_record_and_not_the_call(monkeypatch, cap
     monkeypatch.setattr(ea.Arrivals, "_stamp", broken)
     phase_timer.begin_call()
     value = torch.ones(2)
-    dist.all_reduce(value)
+    with ea.at("one"):
+        dist.all_reduce(value)
     with pytest.raises(TypeError):  # the collective's own error still reaches its caller
-        dist.all_reduce(value, nonsense=1)
+        with ea.at("one"):
+            dist.all_reduce(value, nonsense=1)
     phase_timer.end_call()
     assert torch.equal(value, torch.ones(2)) and _messages(caplog, ea.PREFIX) == []
     assert f"{ea.PREFIX}dropped for call 0 after its own RuntimeError" in [r.getMessage() for r in caplog.records]
-
-
-def test_the_expert_exchange_keeps_the_dispatchs_group(monkeypatch, caplog, one_rank):
-    group = dist.new_group([0])
-
-    @phase_timer.timed("moe_dispatch", "dispatch_submit")
-    def submit(value, group):
-        return value
-
-    @phase_timer.timed("moe_combine", "combine_consume")
-    def consume():
-        pass
-
-    _plan(monkeypatch, "calls=0")
-    phase_timer.begin_call()
-    with phase_timer.phase("fwd"):
-        submit(1, group)
-        consume()
-        dist.barrier()
-    phase_timer.end_call()
-    (line,) = _messages(caplog, ea.PREFIX)
-    assert line["ops"] == [["dispatch_submit", 0], ["combine_consume", 0], ["fwd/barrier", 1]]
 
 
 def _event(name, start, end, stream=None, correlation=0, annotation=False):
@@ -390,7 +397,6 @@ def test_a_listed_rank_traces_the_listed_call(monkeypatch, caplog):
 
     monkeypatch.setattr(torch.profiler, "profile", Profile)
     for rank in (0, 3):
-        monkeypatch.setattr(phase_timer, "_rank", lambda rank=rank: rank)
         _plan(monkeypatch, "kernels=1 ranks=3", rank)
         for _ in range(3):
             phase_timer.begin_call()
@@ -457,7 +463,7 @@ def test_the_training_engine_reads_the_switch(monkeypatch, caplog, text):
     kwargs = dict(optimizer=None, ep_size=1, mpu=None, model_path="", rank=5)
     built = deepspeed_engine.initialize_training_engine(model, {}, **kwargs)
     assert built == (engine, None, None)
-    assert ea._PLAN == (None if text is None else ea.Plan(frozenset({2}), frozenset(), frozenset({0})))
+    assert ea._STATE.plan == (None if text is None else ea.Plan(frozenset({2}), frozenset(), frozenset({0})))
     assert [("rank=5" in r.getMessage()) for r in caplog.records if r.name == ea.__name__] == [True] * (
         text is not None
     )
