@@ -23,7 +23,6 @@ so a failure the masters can see raises on every rank instead of leaving some in
 
 from __future__ import annotations
 
-import os
 from collections import Counter
 from collections.abc import Callable
 from collections.abc import Iterator
@@ -32,7 +31,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .expert_placement import _SLOT_ATTR
 
 _PIECE_BYTES = 64 * 1024 * 1024
 _STAGES_MODULE = "arctic_platform.model.parallel.stages"
@@ -57,51 +55,27 @@ def export_master_rank() -> int:
     return 0 if layout is None else layout.stage * layout.sp_size
 
 
-def _tag_virtual_owner_order(by_layer: dict[int, Named]) -> None:
-    """Give expert tensors the slot order of the virtual owners: EP rank ``g`` of ``ep`` holds the experts of ranks
-    ``g, g + ep, ...`` of the larger expert group it stands for. A slot here is one such rank's block of rows."""
-    import deepspeed.utils.groups as ds_groups
-
-    owners = int(os.environ.get("ARCTIC_STAGE_VIRTUAL_OWNERS", "").strip() or 32)
-    for name, tensor in (item for tensors in by_layer.values() for item in tensors):
-        if getattr(tensor, "allreduce", True) is not False or ".experts." not in name or hasattr(tensor, _SLOT_ATTR):
-            continue
-        ep = dist.get_world_size(group=ds_groups._get_expert_parallel_group(tensor.group_name))
-        hosts = owners // ep
-        if owners % ep or tensor.shape[0] % hosts:
-            raise ValueError(f"{name}: {tensor.shape[0]} rows on each of {ep} ranks do not split over {owners} owners")
-        if hosts > 1:
-            setattr(tensor, _SLOT_ATTR, torch.tensor([o % ep * hosts + o // ep for o in range(owners)]))
-
-
 def _agree_on_units(model: nn.Module, layout, by_layer: dict[int, Named]) -> list[tuple[int, int]]:
     """``(layer index, stage)`` of every export unit in stream order (-1: a stage's tensors outside the layers).
     Raises on every rank when a layer or an end of the model is missing, or a name is held twice."""
     from arctic_platform.model.weight_export import CollectiveWeightExportError
 
-    problem = None
-    try:
-        _tag_virtual_owner_order(by_layer)
-    except ValueError as exc:
-        problem = str(exc)
     config = getattr(model, "config", None)
     num_layers = getattr(getattr(config, "text_config", config), "num_hidden_layers", 0)
     held = {index: [name for name, _ in tensors] for index, tensors in by_layer.items()}
     problems, stages = [], []
     for stage in range(layout.num_stages):
-        inventory = [(held, max(num_layers, layout.layers.stop), problem)]
+        inventory = [(held, max(num_layers, layout.layers.stop))]
         dist.broadcast_object_list(inventory, src=stage * layout.sp_size)
         stages.append(inventory[0])
-        if inventory[0][2]:
-            problems.append(inventory[0][2])
-    units = sorted((index, stage) for stage, (names, _, _) in enumerate(stages) for index in names)
-    missing = sorted(set(range(max(count for _, count, _ in stages))) - {index for index, _ in units})
+    units = sorted((index, stage) for stage, (names, _) in enumerate(stages) for index in names)
+    missing = sorted(set(range(max(count for _, count in stages))) - {index for index, _ in units})
     if missing:
         problems.append(f"no stage holds layers {missing}")
     for end, stage in (("first", 0), ("last", layout.num_stages - 1)):
         if (-1, stage) not in units:
             problems.append(f"the {end} stage holds no tensor outside the layers")
-    counts = Counter(name for names, _, _ in stages for tensors in names.values() for name in tensors)
+    counts = Counter(name for names, _ in stages for tensors in names.values() for name in tensors)
     repeated = sorted(name for name, count in counts.items() if count > 1)
     if repeated:
         problems.append(f"held by more than one stage: {repeated}")

@@ -89,6 +89,8 @@ def _shard_experts(model, ep_rank, experts_of_rank):
 
 def _stage_model(whole, layout, ep_rank, keep=None):
     """The layers of one stage under their global names; ``keep`` overrides which."""
+    from arctic_platform.model.implementations.moe import expert_placement
+
     model = copy.deepcopy(whole)
     text = model.model.language_model
     keep = layout.layers if keep is None else keep
@@ -102,7 +104,13 @@ def _stage_model(whole, layout, ep_rank, keep=None):
             tensor.data = tensor.data + 1
     owners = _EXPERTS // _OWNERS
     held = [e for owner in range(ep_rank, _OWNERS, _EP) for e in range(owner * owners, (owner + 1) * owners)]
-    return _shard_experts(model, ep_rank, held)
+    _shard_experts(model, ep_rank, held)
+    # The order apply_expert_placement records when it loads such a stage.
+    slots = expert_placement.inverse(torch.tensor(expert_placement.virtual_host_slots(_EXPERTS, _EP, _OWNERS // _EP)))
+    for name, tensor in model.named_parameters():
+        if ".experts." in name:
+            setattr(tensor, expert_placement._SLOT_ATTR, slots)
+    return model
 
 
 def _layout(rank, cuts, sp):
@@ -158,7 +166,7 @@ def _entry(rank, world, worker, args, tmp, results):
     import deepspeed.utils.groups as ds_groups
 
     torch.set_num_threads(1)
-    os.environ.update(GLOO_SOCKET_IFNAME="lo", ARCTIC_STAGE_VIRTUAL_OWNERS=str(_OWNERS))
+    os.environ.update(GLOO_SOCKET_IFNAME="lo")
     dist.init_process_group(
         "gloo", store=dist.FileStore(f"{tmp}/store", world), rank=rank, world_size=world, timeout=timedelta(seconds=60)
     )
