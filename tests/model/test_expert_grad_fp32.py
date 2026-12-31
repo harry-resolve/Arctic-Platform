@@ -229,7 +229,8 @@ def test_calls_on_expert_slices_equal_one_full_call(switch):
     outputs = []
     for first in range(0, 8, 2):
         span = slice(rows[first], rows[first + 2])
-        outputs.append(_call_slice(experts, (first, first + 2), x[span], count_tensor[first : first + 2], scores[span]))
+        args = x[span], count_tensor[first : first + 2], scores[span]
+        outputs.append(_call_slice(experts, (first, first + 2), *args))
     torch.cat(outputs).backward(grad)
     sliced = _take(experts)
     for name in NAMES:
@@ -571,7 +572,8 @@ def _virtual_host_worker(rank, chunk_size, fold, checkpoint_chunks):
 
     _, owner, _, owner_scale = run(dist.group.WORLD, 1, True)
     results, copies, copies_bf16, copies_scale = run(pairs[rank // virtual.GPUS], virtual.HOSTS, True)
-    unchanged = all(virtual._same(a, b) for a, b in zip(results, run(pairs[rank // virtual.GPUS], virtual.HOSTS, False)))
+    off = run(pairs[rank // virtual.GPUS], virtual.HOSTS, False)
+    unchanged = all(virtual._same(a, b) for a, b in zip(results, off, strict=True))
     # An expert has at most one row per token. Both sides sum the same products, each in FP32 with one addition per
     # row and at most one more per chunk; the sum over the copies here is in FP64.
     rows = sum(20 + 3 * r for r in range(virtual.WORLD))
@@ -588,7 +590,8 @@ def _virtual_host_worker(rank, chunk_size, fold, checkpoint_chunks):
 
 
 @pytest.mark.parametrize(
-    "chunk_size,fold,checkpoint_chunks", [(None, False, False), (None, True, False), (16, True, False), (16, True, True)]
+    "chunk_size,fold,checkpoint_chunks",
+    [(None, False, False), (None, True, False), (16, True, False), (16, True, True)],
 )
 def test_four_exchanges_on_virtual_hosts_give_the_spanning_groups_gradient(
     tmp_path, chunk_size, fold, checkpoint_chunks
