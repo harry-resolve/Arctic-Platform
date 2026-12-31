@@ -24,23 +24,31 @@ same token, that token's residual rounds to zero. Then either
 - a rare token holds the only residual left and is drawn far more often than ``p`` says,
   while the reported log-prob stays the target's.
 
-Two upstream changes are applied to vLLM's own source:
+Three upstream changes are applied to a copy of vLLM's kernels:
 
 - vllm-project/vllm#65176 (open): each logsumexp stays split into (max, correction), and the
-  residual uses ``expm1``, so a residual of any size survives.
+  residual uses ``expm1``, so a small gap between ``p`` and ``q`` is not rounded to zero.
 - vllm-project/vllm#74688 (merged 2026-12-28, not in 0.35.0): if the residual is still empty
   over the whole vocabulary, the token is drawn from ``p``.
+- vllm-project/vllm#66048 (merged 2026-11-06): the kernel that inserts the token runs in one warp.
+  With more, a warp can read the count after another has incremented it and index past the request.
 
 Enable with ``--additional-config '{"arctic_exact_spec_residual": true}'``. Without the key
-nothing in vLLM is replaced. Remove once the pinned vLLM has both changes.
+every engine keeps vLLM's own kernels. The fix covers ``rejection_sample_method = "standard"``; block
+verification's acceptance thresholds have their own FP32 cancellation, which stays. Remove once the pinned
+vLLM has all three changes.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
+import linecache
+import sys
 import types
 from typing import Any
+from typing import Callable
 
 EXACT_SPEC_RESIDUAL_KEY = "arctic_exact_spec_residual"
 # rejection_sampler_utils.py as shipped in vLLM 0.33.0; the edits below were checked against this text only.
@@ -70,48 +78,55 @@ def patched_source(source: str) -> str:
     return source
 
 
-def install_exact_spec_residual() -> None:
-    """Point vLLM's rejection sampler at a copy of its kernels with the edits applied."""
-    from vllm.logger import init_logger
-    from vllm.v1.worker.gpu.spec_decode import rejection_sampler
+@functools.cache
+def exact_rejection_sample() -> Callable[..., Any]:
+    """vLLM's ``rejection_sample`` from a copy of its module with the edits applied."""
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils
 
-    if getattr(rejection_sampler.rejection_sample, "_arctic_exact_spec_residual", False):
-        return
-    # Triton reads a kernel's source and globals from its module, so the copy needs a real file name and namespace.
+    source = patched_source(inspect.getsource(rejection_sampler_utils))
     module = types.ModuleType(rejection_sampler_utils.__name__ + "_arctic")
     module.__file__ = f"<{module.__name__}>"
-    source = patched_source(inspect.getsource(rejection_sampler_utils))
-    _register_source(module, source)
-    # dont_inherit: this file's postponed annotations would turn Triton's tl.constexpr markers into strings.
-    exec(compile(source, module.__file__, "exec", dont_inherit=True), module.__dict__)
-    module.rejection_sample._arctic_exact_spec_residual = True
-    rejection_sampler.rejection_sample = module.rejection_sample
-    init_logger(__name__).info("%s: installed", EXACT_SPEC_RESIDUAL_KEY)
-
-
-def _register_source(module: types.ModuleType, source: str) -> None:
-    import linecache
-    import sys
-
+    # Triton takes a kernel's text from ``inspect``, which needs the module and its source lines registered.
     sys.modules[module.__name__] = module
     linecache.cache[module.__file__] = (len(source), None, source.splitlines(True), module.__file__)
+    # dont_inherit: this file's postponed annotations would turn Triton's tl.constexpr markers into strings.
+    exec(compile(source, module.__file__, "exec", dont_inherit=True), module.__dict__)
+    return module.rejection_sample
+
+
+def use_exact_residual(sampler: Any) -> None:
+    """Make this one ``RejectionSampler`` verify with the edited kernels."""
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler
+
+    if type(sampler) is not rejection_sampler.RejectionSampler:
+        raise ValueError(f"{EXACT_SPEC_RESIDUAL_KEY} needs vLLM's own RejectionSampler, got {type(sampler).__name__}")
+    stock = rejection_sampler.RejectionSampler._verify
+    # ``_verify`` finds rejection_sample in its module's globals, which every engine in the process shares.
+    scope = {**vars(rejection_sampler), "rejection_sample": exact_rejection_sample()}
+    verify = types.FunctionType(stock.__code__, scope, stock.__name__, stock.__defaults__, stock.__closure__)
+    verify.__kwdefaults__ = stock.__kwdefaults__
+    sampler._verify = types.MethodType(verify, sampler)
 
 
 def ensure_exact_spec_residual_patch() -> None:
+    from vllm.logger import init_logger
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    original_init = GPUModelRunner.__init__
-    if getattr(original_init, "_arctic_exact_spec_residual", False):
+    original_load = GPUModelRunner.load_model
+    if getattr(original_load, "_arctic_exact_spec_residual", False):
         return
 
-    def __init__(self, vllm_config, *args, **kwargs):
-        if exact_spec_residual_enabled(vllm_config):
-            install_exact_spec_residual()
-        original_init(self, vllm_config, *args, **kwargs)
+    @functools.wraps(original_load)
+    def load_model(self, *args, **kwargs):
+        enabled = exact_spec_residual_enabled(self.vllm_config)
+        result = original_load(self, *args, **kwargs)
+        if enabled and self.rejection_sampler is not None:
+            use_exact_residual(self.rejection_sampler)
+            init_logger(__name__).info("%s: on for this engine's rejection sampler", EXACT_SPEC_RESIDUAL_KEY)
+        return result
 
-    __init__._arctic_exact_spec_residual = True
-    GPUModelRunner.__init__ = __init__
+    load_model._arctic_exact_spec_residual = True
+    GPUModelRunner.load_model = load_model
 
 
 # (text in vLLM 0.33.0, replacement)
@@ -469,6 +484,16 @@ def _log_softmax(logits, global_max, correction):
         """        num_reqs,
         2 * resample_num_blocks,
         dtype=torch.float64 if use_fp64 else torch.float32,
+""",
+    ),
+    (
+        """        PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+    )
+""",
+        """        PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        # The kernel reads num_sampled and then increments it in place: a second warp can read the new value.
+        num_warps=1,
+    )
 """,
     ),
 )

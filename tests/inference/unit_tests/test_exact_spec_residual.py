@@ -33,10 +33,8 @@ N = 20_000
 
 
 @pytest.fixture
-def exact(monkeypatch):
-    monkeypatch.setattr(rejection_sampler, "rejection_sample", stock.rejection_sample)
-    patch.install_exact_spec_residual()
-    return rejection_sampler.rejection_sample
+def exact():
+    return patch.exact_rejection_sample()
 
 
 def config(**additional_config):
@@ -51,25 +49,32 @@ def test_switch():
         patch.exact_spec_residual_enabled(config(arctic_exact_spec_residual="1"))
 
 
-def test_runner_replaces_the_sampler_only_with_the_key(monkeypatch):
+def test_each_engine_keeps_its_own_setting(monkeypatch):
+    """Engines built off, on, off in one process: only the second verifies with the edited kernels."""
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    built = []
-    monkeypatch.setattr(GPUModelRunner, "__init__", lambda self, vllm_config, device: built.append(device))
-    monkeypatch.setattr(rejection_sampler, "rejection_sample", stock.rejection_sample)
-    patch.ensure_exact_spec_residual_patch()
-    init = GPUModelRunner.__init__
-    patch.ensure_exact_spec_residual_patch()
-    assert GPUModelRunner.__init__ is init
+    def load_model(self):
+        self.rejection_sampler = object.__new__(rejection_sampler.RejectionSampler) if self.speculates else None
+        return "loaded"
 
-    GPUModelRunner(config(), "off")
-    assert rejection_sampler.rejection_sample is stock.rejection_sample
-    GPUModelRunner(config(arctic_exact_spec_residual=True), "on")
-    installed = rejection_sampler.rejection_sample
-    assert installed is not stock.rejection_sample
-    GPUModelRunner(config(arctic_exact_spec_residual=True), "again")
-    assert rejection_sampler.rejection_sample is installed
-    assert built == ["off", "on", "again"]
+    monkeypatch.setattr(GPUModelRunner, "load_model", load_model)
+    patch.ensure_exact_spec_residual_patch()
+    installed = GPUModelRunner.load_model
+    patch.ensure_exact_spec_residual_patch()
+    assert GPUModelRunner.load_model is installed
+
+    def engine(speculates=True, **additional_config):
+        runner = object.__new__(GPUModelRunner)
+        runner.vllm_config, runner.speculates = config(**additional_config), speculates
+        assert runner.load_model() == "loaded"
+        return runner.rejection_sampler
+
+    engines = [engine(), engine(arctic_exact_spec_residual=True), engine(arctic_exact_spec_residual=False)]
+    used = [sampler._verify.__func__.__globals__["rejection_sample"] for sampler in engines]
+    assert used == [stock.rejection_sample, patch.exact_rejection_sample(), stock.rejection_sample]
+    assert used[0] is not used[1]
+    assert engines[1]._verify.__self__ is engines[1]
+    assert engine(speculates=False, arctic_exact_spec_residual=True) is None
 
 
 def test_other_vllm_source_is_refused():
@@ -87,8 +92,8 @@ def test_triton_reads_the_edited_kernels(exact):
         assert inspect.getsource(edited) != inspect.getsource(original)
 
 
-def draw(rejection_sample, target, draft, n=N, vocab=64):
-    """Verify one refused draft for ``n`` requests; return the tokens drawn in its place."""
+def draw(rejection_sample, target, draft, n=N, vocab=64, accepted=False):
+    """Verify one draft of REFUSED for ``n`` requests; return the tokens drawn in its place, or both if accepted."""
     device = torch.device("cuda")
 
     def row(logits):
@@ -113,13 +118,14 @@ def draw(rejection_sample, target, draft, n=N, vocab=64):
         seed=torch.arange(n, dtype=torch.int64, device=device),
         num_speculative_steps=1,
     )
-    assert num_sampled.unique().tolist() == [1]
-    return sampled[:, 0]
+    assert num_sampled.unique().tolist() == [2 if accepted else 1]
+    return sampled[:, :2] if accepted else sampled[:, 0]
 
 
 # (target logits, draft logits, share of KEEP in max(p - q, 0)); the target forbids REFUSED.
 FORCED = ({KEEP: 0.0}, {KEEP: 0.0, REFUSED: math.log(3e-8)}, 1.0)
 EMPTY = ({KEEP: 0.0}, {KEEP: 0.0}, 1.0)
+FAR = 1031  # in the second 1,024-token block
 SHARED = ({KEEP: 0.0, RARE: math.log(1e-7)}, {KEEP: 0.0, REFUSED: math.log(2e-7)}, 0.5)
 
 
@@ -145,8 +151,29 @@ def test_a_rare_token_keeps_its_share(exact):
 
 
 @require_torch_gpu
-def test_an_ordinary_residual_is_unchanged(exact):
-    """Same seeds, far from rounding: the same tokens as stock vLLM."""
+def test_a_block_with_residual_beats_one_that_fell_back_to_the_target(exact):
+    target, draft = {KEEP: 0.0, FAR: 0.0}, {KEEP: 0.0, REFUSED: 0.0}
+    assert draw(exact, target, draft, vocab=2048).unique().tolist() == [FAR]
+    assert draw(exact, {FAR: 0.0}, {FAR: 0.0}, vocab=2048).unique().tolist() == [FAR]
+
+
+@require_torch_gpu
+def test_the_token_after_an_accepted_draft_uses_its_own_request(exact):
+    """Every draft accepted: the insert reads the count, then increments it in place (vllm#66048)."""
+    n = 4096
+    drawn = draw(exact, {REFUSED: 0.0}, {REFUSED: 0.0}, n, accepted=True)
+    assert drawn.tolist() == [[REFUSED, REFUSED]] * n
+
+
+@require_torch_gpu
+def test_an_ordinary_residual_keeps_its_shares(exact):
+    """Far from rounding: stock and edited kernels both follow max(p - q, 0)."""
     target = {KEEP: 1.0, RARE: 0.0, 9: -1.0}
     draft = {KEEP: 0.0, RARE: 0.5, REFUSED: 1.0}
-    assert torch.equal(draw(exact, target, draft), draw(stock.rejection_sample, target, draft))
+    share = 0.84175952
+    for sample in (exact, stock.rejection_sample):
+        drawn = draw(sample, target, draft)
+        assert set(drawn.unique().tolist()) == {KEEP, 9}
+        assert (drawn == KEEP).float().mean().item() == pytest.approx(
+            share, abs=5 * math.sqrt(share * (1 - share) / N)
+        )
