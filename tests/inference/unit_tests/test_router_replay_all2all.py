@@ -582,7 +582,7 @@ def test_receiver_staging_keeps_each_rank_within_budget_per_round_and_holds_one_
     monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, "1" if stagger else "0")
     monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 1 << 30)
     # These senders send in place and report nothing free; the memory rule has its own tests.
-    monkeypatch.setattr(all2all, "_needs_more_memory", lambda *a: False, raising=False)
+    monkeypatch.setattr(all2all, "_fits_free_memory", lambda *a: True)
     ex = _many_to_many("cuda:0", budget)
     rounds = _plan_rounds(ex.manifests, ex.plan)
     assert (rounds == all2all._fill_rounds(ex.plan, budget, receivers=True)) is not stagger
@@ -1026,6 +1026,25 @@ def test_a_receiver_that_keeps_its_captures_on_the_device_does_not_block_stagger
     plan, _ = _compute_plan(manifests)
 
     assert _plan_rounds(manifests, plan) == all2all._fill_rounds(all2all._stagger(manifests, plan), 40, receivers=False)
+
+
+@pytest.mark.parametrize(
+    ("needs", "sizes", "budget", "free_bytes"),
+    [
+        # Free memory below twice the budget: by the plan 68 bytes are held at once, and the staggered order does hold them.
+        ([["rr1:a", "rr1:b"], ["rr1:c", "rr1:d"]], {"rr1:a": 6, "rr1:b": 6, "rr1:c": 11, "rr1:d": 10}, 40, 56),
+        # The plan order's first round is refused before any transfer; no staggered round alone would be.
+        ([["rr1:a", "rr1:b"], ["rr1:c"]], {"rr1:a": 1, "rr1:b": 3, "rr1:c": 2}, 16, 12),
+    ],
+)
+def test_staggering_stays_off_when_its_rounds_do_not_fit_the_free_memory(needs, sizes, budget, free_bytes):
+    manifests = _exchange(needs, {2: sizes}, budget, {0: 1 << 30, 1: 1 << 30, 2: free_bytes})
+    plan, _ = _compute_plan(manifests)
+    in_plan_order = all2all._fill_rounds(plan, budget, receivers=True)
+
+    assert _plan_rounds(manifests, plan) == in_plan_order
+    manifests[-1].free_bytes = 1 << 30
+    assert _plan_rounds(manifests, plan) != in_plan_order
 
 
 def test_a_sender_that_keeps_its_captures_on_the_device_keeps_the_plan_order(caplog):

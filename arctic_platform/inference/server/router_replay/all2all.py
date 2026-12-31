@@ -291,7 +291,7 @@ def _plan_rounds(
 
     When every rank advertised ``stagger_rounds``, the ops fill the rounds by
     the same rule in ``_stagger``'s order, unless that takes more rounds or
-    device memory a rank is not known to have (``_needs_more_memory``).
+    device memory than a rank reported free (``_fits_free_memory``).
     """
     budgets = [m.staging_bytes for m in manifests if m.staging_bytes]
     if not plan or not budgets or not all(m.supports_staged_rounds for m in manifests):
@@ -303,41 +303,34 @@ def _plan_rounds(
     rounds = _fill_rounds(plan, budget, receivers)
     if all(m.stagger_rounds for m in manifests):
         staggered = _fill_rounds(_stagger(manifests, plan), budget, receivers)
-        if len(staggered) <= len(rounds) and not _needs_more_memory(manifests, rounds, staggered):
+        if len(staggered) <= len(rounds) and _fits_free_memory(manifests, staggered):
             return staggered
-        logger.info("router-replay: plan order kept; staggered rounds need more rounds or device memory")
+        logger.info("router-replay: plan order kept; staggered rounds need more rounds or more device memory than is free")
     return rounds
 
 
-def _needs_more_memory(
-    manifests: Sequence[_PerRankManifest],
-    rounds: list[list[_TransferOp]],
-    staggered: list[list[_TransferOp]],
-) -> bool:
-    """True iff ``staggered`` needs more staging memory than ``rounds`` on a rank not known to have it.
+def _fits_free_memory(manifests: Sequence[_PerRankManifest], rounds: list[list[_TransferOp]]) -> bool:
+    """True iff every rank that stages ``rounds`` advertised enough ``free_bytes`` for them.
 
-    Compares each rank's largest round, its largest two adjacent rounds, and
-    for a staging sender the most its two reused buffers hold. A larger value
-    is accepted only within the ``free_bytes`` the rank advertised; a rank that
-    advertised none must not need more. A receiver without ``staging_bytes``
-    keeps every capture on its device, so the order does not change its need.
-    A sender without it joins a chunked capture on its device before sending,
-    which no byte count here shows, so it may always need more.
+    A rank needs its largest two adjacent rounds, and a staging sender the most
+    its two reused buffers hold. A receiver without ``staging_bytes`` keeps
+    every capture on its device, so the order does not change its need. A sender
+    without it joins a chunked capture on its device before sending, which no
+    byte count here shows, so ``rounds`` may not fit.
     """
-    before, after = _bytes_per_round(rounds), _bytes_per_round(staggered)
+    loads = _bytes_per_round(rounds)
     for m in manifests:
         if not m.staging_bytes:
             if m.role == "sender":
-                return True
+                return False
             continue
-        needs = []
-        for loads in (before, after):
-            sizes = loads.get(m.rank, [0])
-            held = _pipeline_peak(sizes, m.staging_bytes) if m.role == "sender" else 0
-            needs.append((max(sizes), max(map(sum, zip(sizes, [*sizes[1:], 0]))), held))
-        if any(new > old and (m.free_bytes is None or new > m.free_bytes) for old, new in zip(*needs)):
-            return True
-    return False
+        sizes = loads.get(m.rank, [0])
+        need = max(map(sum, zip(sizes, [*sizes[1:], 0])))
+        if m.role == "sender":
+            need = max(need, _pipeline_peak(sizes, m.staging_bytes))
+        if m.free_bytes is None or need > m.free_bytes:
+            return False
+    return True
 
 
 def _bytes_per_round(rounds: list[list[_TransferOp]]) -> dict[int, list[int]]:
