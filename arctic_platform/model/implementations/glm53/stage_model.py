@@ -78,6 +78,12 @@ def keep_stage(model: nn.Module, layout: StageLayout) -> None:
 
     # Every rank checks the placement of every layer (apply_expert_placement).
     model._whole_model_moe_layers = {number: block.experts.num_experts for number, block in _moe_layers(model)}
+    first_stage = ("model.language_model.embed_tokens.", "model.visual.")
+    model._stage_of_end_tensor = {  # for the weight export: every parameter outside the layers
+        name: 0 if name.startswith(first_stage) else layout.num_stages - 1
+        for name, _ in model.named_parameters()
+        if not name.startswith("model.language_model.layers.")
+    }
     for number in range(len(text.layers)):
         if number not in layout.layers:
             del text.layers._modules[str(number)]  # ModuleList's own del would renumber the layers after it

@@ -666,8 +666,8 @@ def _run(path: str, world: int, num_stages: int, rank: int, groups, whole_pipeli
     calls = [
         StageCall(
             index=index,
-            key=index,
-            tokens=case.sp * _TOKENS,
+            key=(pipeline, index),
+            tokens=kwargs["input_ids"].shape[1] * layout.sp_size,
             boundary=index + 1 in ends,
             padding=False,
             forward_kwargs=lambda kwargs=kwargs: dict(kwargs),

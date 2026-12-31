@@ -28,12 +28,17 @@ neighbours match one to one, so no send has to be buffered and one 2-rank group 
 Before the first transfer all ranks of all pipelines compare what they are about to run, once per request. A rank that
 cannot run, or that has other calls than the rest, makes every rank raise the same :class:`StageAgreementError`.
 
-Limit: a failure after that point reaches only ranks that wait for a neighbour stage. It does not reach a rank that
-sits in a collective (of its sequence, expert or data-parallel group, or of the world), it does not cancel a transfer
-that is already posted, and a rank whose last transfer is done no longer looks for it. Such ranks wait until the
-timeout of the process group they wait in: the one given when the group was created, else PyTorch's default for the
-backend (10 minutes for NCCL, 30 for gloo). With NCCL's error handling on, that timeout ends the process. The caller
-must treat the engine as failed on every rank after any error raised here other than the agreement's.
+After its last call a rank waits until every rank has completed its own, so a caller may enter a collective over the
+request, such as the exchange of accumulated gradients, when the schedule returns. A failure on any rank before that
+makes every rank raise :class:`StageRequestError`: the failing one at once, the others when they next look for it, in
+an exchange with a neighbour stage or in that last wait. Both use the store, not a collective.
+
+Limit: a failure does not reach a rank that sits in a collective (of its sequence, expert or data-parallel group, or
+of the world), and it does not cancel a transfer that is already posted. Such ranks wait until the timeout of the
+process group they wait in: the one given when the group was created, else PyTorch's default for the backend (10
+minutes for NCCL, 30 for gloo). With NCCL's error handling on, that timeout ends the process. The last wait gives up
+after the store's timeout, which is the one given to ``init_process_group``. The caller must treat the engine as
+failed on every rank after a :class:`StageRequestError`.
 """
 
 from __future__ import annotations
@@ -60,6 +65,8 @@ _DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
 _HEADER_SIZE = 8
 _POLL_SECONDS = 0.0005
 _FAILURE_CHECK_SECONDS = 1.0
+_END_CHECK_SECONDS = 0.05  # every rank asks the one store server this often in its last wait
+_COMPLETED = b"completed"  # the outcome of a request without a failure
 
 _groups: dict[tuple[int, int], Any] = {}  # (lower rank, higher rank) -> 2-rank group
 _runs = 0
@@ -69,6 +76,10 @@ _failure: str | None = None
 class StageAgreementError(RuntimeError):
     """The ranks do not agree to run this request. Raised on every rank, before any transfer: the engine is unchanged
     and a later schedule may run."""
+
+
+class StageRequestError(RuntimeError):
+    """The request failed on some rank after it had started. Raised on every rank that the failure reaches."""
 
 
 @dataclass
@@ -276,7 +287,7 @@ class _Runner:
         self.groups = _pair_groups(layout) if layout.num_stages > 1 else {}
         self.store = dist.distributed_c10d._get_default_store() if self.groups else None
         self.run_number = run
-        self.failure_key = f"stage_schedule/{run}/failure"
+        self.outcome_key = f"stage_schedule/{run}/outcome"  # a failure's message, or _COMPLETED
         self.packs: dict[int, _Pack] = {}
         self.input_spec: tuple[torch.dtype, list[int]] | None = None
         self.output_spec: tuple[torch.dtype, list[int]] | None = None
@@ -296,10 +307,31 @@ class _Runner:
         next_check = time.monotonic() + _FAILURE_CHECK_SECONDS
         while not works.done():
             if time.monotonic() >= next_check:
-                if self.store.check([self.failure_key]):
-                    raise _PeerFailed(self.store.get(self.failure_key).decode())
+                self._raise_if_failed()
                 next_check = time.monotonic() + _FAILURE_CHECK_SECONDS
             time.sleep(_POLL_SECONDS)
+
+    def _raise_if_failed(self) -> bool:
+        """Raise when a rank has reported a failure; return whether all ranks have completed the request."""
+        if not self.store.check([self.outcome_key]):
+            return False
+        outcome = self.store.get(self.outcome_key)
+        if outcome != _COMPLETED:
+            raise _PeerFailed(outcome.decode())
+        return True
+
+    def _wait_for_all(self) -> None:
+        """Return when every rank has completed its calls. The first outcome written stays, so all ranks see one."""
+        world = dist.get_world_size()
+        count = self.store.add(f"{self.outcome_key}/ranks", 1)
+        if count == world:
+            self.store.compare_set(self.outcome_key, "", _COMPLETED.decode())
+        deadline = time.monotonic() + self.store.timeout.total_seconds()
+        while not self._raise_if_failed():
+            if time.monotonic() > deadline:
+                count = self.store.add(f"{self.outcome_key}/ranks", 0)
+                raise TimeoutError(f"{world - count} of {world} ranks have neither completed their calls nor failed")
+            time.sleep(_END_CHECK_SECONDS)
 
     def _empty(self, shape, dtype: torch.dtype) -> torch.Tensor:
         return torch.empty(tuple(shape), dtype=dtype, device=self.engine.device)
@@ -433,20 +465,28 @@ class _Runner:
                 with self._phase(kind, arguments[0]):
                     getattr(self, kind)(*arguments)
             phase_timer.end_call()
+            if self.store is not None:
+                step = ("end",)
+                self._wait_for_all()
         except Exception as error:
-            raise RuntimeError(self._report(step, error)) from error
+            raise StageRequestError(self._report(step, error)) from error
 
     def _report(self, step: tuple, error: Exception) -> str:
         """Describe the failure, and publish it unless it came from another rank."""
         kind, *positions = step
         names = " and ".join(str(self.calls[position].index) for position in positions if position is not None)
-        what = kind if kind in ("forward", "backward", "start") else f"exchange with the {kind} stage"
-        where = f"{what} of call {names}, stage {self.layout.stage}, rank {self.rank}"
+        if not positions:
+            what = f"the {kind} of the request"
+        elif kind in ("forward", "backward"):
+            what = f"{kind} of call {names}"
+        else:
+            what = f"exchange with the {kind} stage of call {names}"
+        where = f"{what}, stage {self.layout.stage}, rank {self.rank}"
         if isinstance(error, _PeerFailed):
             return f"stage schedule stopped in {where}, because another rank failed: {error}"
         message = f"stage schedule failed in {where}: {type(error).__name__}: {error}"
-        if self.store is not None and not self.store.check([self.failure_key]):
-            self.store.set(self.failure_key, message)
+        if self.store is not None:
+            self.store.compare_set(self.outcome_key, "", message)
         return message
 
 
@@ -455,12 +495,12 @@ def run_stage_schedule(engine, calls: list[StageCall], layout: StageLayout) -> N
 
     Raises :class:`StageAgreementError` on every rank, with nothing run, unless all ranks can run and their
     calls match.
-    Returns after this rank's last backward and the send of its gradient, without another collective: a caller that
-    accumulates gradients over the request drains them next.
+    Returns when every rank has completed its last backward, that call's ``completed`` and the send of its gradient: a
+    caller that accumulates gradients over the request drains them next.
 
-    A later error is raised here, so a caller cleans up around this call. It is also published, and ranks waiting for
-    a neighbour stage raise it too; the module's docstring says which ranks it does not reach. It may leave transfers
-    half done, so later schedules are refused.
+    A later error on any rank raises :class:`StageRequestError` here on every rank it reaches (the module's docstring
+    says which it does not), so a caller cleans up around this call. It may leave transfers half done, so later
+    schedules are refused.
     """
     global _runs, _failure
     if layout.num_stages == 1:
