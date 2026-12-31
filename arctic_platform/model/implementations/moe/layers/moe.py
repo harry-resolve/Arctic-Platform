@@ -18,16 +18,16 @@ from torch.utils.checkpoint import checkpoint
 
 from arctic_platform.debug import phase_timer
 
-from ..config import DISPATCH_EP_BACKENDS
-from ..config import EPCommBackend
-from ..distributed.combine_replay import CombineReplay
-from ..distributed.ep_backend import get_ep_comm_module
-from ..distributed.ep_backend import uses_dispatch_ep
 from ...gpu.router_replay_recompute import _checkpoint_contexts
 from ...gpu.router_replay_recompute import _in_recompute as in_recompute
 from ...gpu.router_replay_recompute import _install_recompute_detector as install_recompute_detector
 from ...kernels.sonic_experts import sonic_routed_experts
 from ...kernels.sonic_experts import sonic_routed_experts_applicable
+from ..config import DISPATCH_EP_BACKENDS
+from ..config import EPCommBackend
+from ..distributed.combine_replay import CombineReplay
+from ..distributed.ep_backend import get_ep_comm_module
+from ..distributed.ep_backend import uses_dispatch_ep
 from ..routing_weights import apply_routing_weights
 from ..routing_weights import weighted_down_projection
 from ..ultraep_replicas import frozen_quantized
@@ -558,7 +558,9 @@ class GroupedExperts(nn.Module):
             self.register_parameter(
                 name, nn.Parameter(torch.empty(num_experts, rows, cols // 2, dtype=torch.int8), requires_grad=False)
             )
-            scale = nn.Parameter(torch.empty(num_experts, rows, cols // group, dtype=torch.float32), requires_grad=False)
+            scale = nn.Parameter(
+                torch.empty(num_experts, rows, cols // group, dtype=torch.float32), requires_grad=False
+            )
             self.register_parameter(f"{name}_scale_inv", mark_keep_fp32(scale))
 
     def _packed4_scale(self, name: str):
@@ -604,7 +606,9 @@ class GroupedExperts(nn.Module):
             return p4.dequantize_mxfp4_reference(weight, scale).bfloat16()
 
         w1, w2, w3 = decode("w1"), decode("w2"), decode("w3")
-        out = _run_experts_for_loop_impl(w1, w2, w3, x.bfloat16(), num_tokens_per_expert, self.swiglu_limit).to(x.dtype)
+        out = _run_experts_for_loop_impl(w1, w2, w3, x.bfloat16(), num_tokens_per_expert, self.swiglu_limit).to(
+            x.dtype
+        )
         return out if scores is None else apply_routing_weights(out, scores)
 
     @staticmethod
@@ -622,7 +626,9 @@ class GroupedExperts(nn.Module):
         from arctic_platform.model.implementations.fp8 import grouped_expert_lora
 
         if not ab or not x.is_cuda or any(d is not None for d in deltas):
-            return lambda inputs, name, delta: _packed_expert_linear(inputs, delta, num_tokens_per_expert, ab.get(name))
+            return lambda inputs, name, delta: _packed_expert_linear(
+                inputs, delta, num_tokens_per_expert, ab.get(name)
+            )
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         _offsets_must_cover_no_more_than_the_rows("fp8 lora", x, num_tokens_per_expert, offsets)
         rows = int(offsets[-1])
@@ -747,7 +753,9 @@ class GroupedExperts(nn.Module):
             for name in ("w1", "w2", "w3"):
                 parametrizations = getattr(self, "parametrizations", None)
                 if parametrizations is not None and name in parametrizations:
-                    raise NotImplementedError(f"{self.packed4} experts take unfused expert LoRA, not a fused {name} delta")
+                    raise NotImplementedError(
+                        f"{self.packed4} experts take unfused expert LoRA, not a fused {name} delta"
+                    )
             weights = tuple(_maybe_to_local(getattr(self, name)) for name in ("w1", "w2", "w3"))
             ab = getattr(self, "_ap_lora_ab", getattr(self, "_dss_lora_ab", {}))
             scales = tuple(self._packed4_scale(name) for name in ("w1", "w2", "w3"))
@@ -1169,6 +1177,8 @@ class MoE(nn.Module):
         self.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.experts.fp32_routed_weighting = moe_args.fp32_routed_weighting
         self.deepep_token_chunk_size: int | None = None
+        # Hosts whose expert ranks each rank of a one-host expert group stands for (ucclep.dispatch_tokens_async).
+        self.virtual_hosts = 1
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
         # NOTE: tokens_per_expert is accumulated in the model forward pass.
@@ -1200,6 +1210,24 @@ class MoE(nn.Module):
 
     def set_use_sonicmoe(self, enabled: bool) -> None:
         self.use_sonicmoe = enabled
+
+    def set_virtual_hosts(self, virtual_hosts: int) -> None:
+        """Set with the matching slot order: ``expert_placement.configure_virtual_hosts`` does both."""
+        self.virtual_hosts = virtual_hosts
+        self._check_virtual_hosts()
+
+    def _check_virtual_hosts(self) -> None:
+        from ..expert_replicas import replica_spares
+        from ..ultraep_replicas import ultraep_spares
+
+        if self.virtual_hosts == 1:
+            return
+        if self.ep_comm_backend != "uccl":
+            raise NotImplementedError(f"virtual hosts need the uccl expert backend, got {self.ep_comm_backend!r}")
+        if self.use_sonicmoe:
+            raise NotImplementedError("virtual hosts do not run SonicMoE: it sums a rank's experts into one row")
+        if replica_spares() or ultraep_spares():
+            raise NotImplementedError("virtual hosts fix each expert's owner: no expert_replicas or ultraep_spares")
 
     def _run_local_routed_experts(
         self,
@@ -1289,6 +1317,10 @@ class MoE(nn.Module):
             and sonic_routed_experts_applicable(experts)
         )
         combine_kwargs = {}
+        dispatch_kwargs = {}
+        if self.virtual_hosts != 1:
+            self._check_virtual_hosts()
+            dispatch_kwargs["virtual_hosts"] = self.virtual_hosts
         checkpoint_chunks = (
             self.checkpoint_dispatch_chunks
             and self.deepep_token_chunk_size is not None
@@ -1312,6 +1344,7 @@ class MoE(nn.Module):
                 num_experts=num_experts,
                 group=group,
                 score_before_experts=self.score_before_experts,
+                **dispatch_kwargs,
             )
 
         def run_pending_chunk(pending_state):
@@ -1363,6 +1396,7 @@ class MoE(nn.Module):
                     num_experts=num_experts,
                     group=group,
                     score_before_experts=self.score_before_experts,
+                    **dispatch_kwargs,
                 )
                 output = run_pending_chunk(pending)
                 sync_combine()
@@ -1715,9 +1749,9 @@ class NemotronHRouter(nn.Module):
         # Counted with integers: CUDA has no deterministic histc for floating-point input, so a float histc stopped
         # every Nemotron-H step under torch.use_deterministic_algorithms. bincount over the expert ids gives the same
         # counts on CPU and CUDA, kept in float32 like histc's.
-        num_tokens_per_expert = torch.bincount(
-            selected_experts_indices.reshape(-1), minlength=self.num_experts
-        ).to(torch.float32)
+        num_tokens_per_expert = torch.bincount(selected_experts_indices.reshape(-1), minlength=self.num_experts).to(
+            torch.float32
+        )
 
         return top_scores, selected_experts_indices, num_tokens_per_expert
 

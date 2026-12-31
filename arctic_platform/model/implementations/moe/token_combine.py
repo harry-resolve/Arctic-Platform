@@ -107,3 +107,34 @@ def gather_token_rows(hidden_states: torch.Tensor, token_indices: torch.Tensor) 
     if triton is None or not hidden_states.is_cuda or hidden_states.ndim != 2:
         return hidden_states.index_select(0, token_indices)
     return _GatherTokenRows.apply(hidden_states, token_indices)
+
+
+class _GatherVirtualRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden_states: torch.Tensor, partial_indices: torch.Tensor) -> torch.Tensor:
+        ctx.partials_shape = hidden_states.shape
+        ctx.save_for_backward(partial_indices)
+        return hidden_states[:, 0].index_select(0, partial_indices // hidden_states.shape[1])
+
+    @staticmethod
+    def backward(ctx, grad_rows: torch.Tensor):
+        (partial_indices,) = ctx.saved_tensors
+        tokens, hosts, _ = ctx.partials_shape
+        fold = _gather_sum_rows_by_token if triton is not None and grad_rows.is_cuda else sum_rows_by_token
+        return fold(grad_rows, partial_indices, tokens * hosts).view(ctx.partials_shape), None
+
+
+def gather_virtual_rows(hidden_states: torch.Tensor, partial_indices: torch.Tensor) -> torch.Tensor:
+    """``gather_token_rows`` for ``[tokens, virtual hosts, hidden]`` states that hold each token's row once per
+    virtual host (an ``expand``). ``partial_indices[i]`` is ``token * hosts + host``. The gradient keeps one partial
+    sum per (token, host), each in row order from zero, accumulated in FP32 and rounded once."""
+    return _GatherVirtualRows.apply(hidden_states, partial_indices)
+
+
+def fold_virtual_hosts(partials: torch.Tensor) -> torch.Tensor:
+    """``[tokens, virtual hosts, hidden]`` partial sums onto ``[tokens, hidden]``: from zero, in host order, in FP32,
+    rounded once to the input dtype, as the internode combine folds the hosts. ``sum(dim=1)`` fixes no order."""
+    total = torch.zeros(partials.shape[0], partials.shape[2], dtype=torch.float32, device=partials.device)
+    for host in range(partials.shape[1]):
+        total.add_(partials[:, host])
+    return total.to(partials.dtype)
