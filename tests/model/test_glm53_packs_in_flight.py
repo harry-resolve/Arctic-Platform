@@ -155,14 +155,12 @@ def _pack(name: str, index: int, replica: int, sp_rank: int) -> dict:
     if replay is not None:
         routes = torch.rand(total, LAYERS, EXPERTS, generator=generator).argsort(-1)[..., :TOP_K]
     if replay == "pools":
-        token = torch.arange(total)
-        first = (token - positions + KPOOL - 1) // KPOOL  # the row's first whole pool
-        count = ((token + 1) // KPOOL - first).clamp(min=0)
+        count = (positions + 1) // KPOOL * mask  # the whole pools a token sees, numbered from its row's start
         codes = torch.zeros(total, LAYERS // 2, POOLS, dtype=torch.long)
         for t in torch.nonzero(count).flatten().tolist():
             for layer in range(LAYERS // 2):
                 pools = torch.randperm(int(count[t]), generator=generator)[:POOLS].sort().values
-                codes[t, layer, : len(pools)] = first[t] + pools + 1
+                codes[t, layer, : len(pools)] = pools + 1
         routes = torch.cat([routes, codes.reshape(total, -1, TOP_K)], 1)
     part = slice(sp_rank * length, (sp_rank + 1) * length)
     kwargs = dict(
@@ -184,7 +182,8 @@ def _rows_on_the_module(attention, args, kwargs):
 
 
 def _run(model, packs: list, order: list[str], callback, poison: bool = True) -> dict:
-    """Runs ``order``; per pack the output, the input's gradient and every parameter's gradient."""
+    """Runs ``order``; per pack the output, the input's gradient and every parameter's gradient. A caller's own row
+    boundaries (``cu_seq_lens_q``) are overwritten after the forward, as by a caller that reuses its buffer."""
     from arctic_platform.model.implementations.glm53 import context_parallel as cp
 
     backbone, live, results = model.model.language_model, {}, {}
@@ -197,6 +196,8 @@ def _run(model, packs: list, order: list[str], callback, poison: bool = True) ->
             leaf = kwargs["inputs_embeds"].clone().requires_grad_()
             output = backbone(**{**kwargs, "inputs_embeds": leaf}).last_hidden_state
             live[index] = leaf, output
+            if "cu_seq_lens_q" in kwargs:
+                kwargs["cu_seq_lens_q"][1] -= 10
             continue
         for layer in (
             backbone.layers if poison else ()
@@ -214,7 +215,7 @@ def _run(model, packs: list, order: list[str], callback, poison: bool = True) ->
     return results
 
 
-def _case(rank: int, chained: bool, groups) -> dict:
+def _case(rank: int, chained: bool, groups, combined: list) -> dict:
     from arctic_platform.model.implementations.glm53 import kda_state_chain as chain
     from arctic_platform.model.implementations.moe.distributed import combine_replay
     from arctic_platform.model.implementations.moe.expert_bias import RATE_KEY
@@ -232,7 +233,9 @@ def _case(rank: int, chained: bool, groups) -> dict:
         for name, order in (("alone", alone_order), ("together", ORDER)):
             callback.pre_fwd_bwd(None)
             before = calls.call_count
+            combines = len(combined)
             out[name] = _run(model, packs, order, callback)
+            out[name, "combines"] = len(combined) - combines
             out[name, "counts"] = [counts.clone() for _, counts in callback._layers]
             out[name, "chained"] = calls.call_count - before
         # One pack at a time, with the rows on the attention modules instead of in the layer's arguments.
@@ -243,6 +246,24 @@ def _case(rank: int, chained: bool, groups) -> dict:
         out["attributes"] = _run(model, packs, alone_order, callback, poison=False)
         for hook in hooks:
             hook.remove()
+        index = list(PACKS).index("edge row, routes")  # no padding, so the caller's tensor needs no change
+        rows = torch.tensor([0, LENGTH, 2 * LENGTH], dtype=torch.int32)
+        reused = {index: (dict(packs[index][0], cu_seq_lens_q=rows), packs[index][1])}
+        out["reused"] = _run(model, reused, [f"F{index}", f"B{index}"], callback)
+        out["reused rows"] = rows.tolist()
+        # Without its replayed selections, then also without its routes, a pack gives other values.
+        backbone = model.model.language_model
+        with torch.no_grad():
+            for index, (kwargs, _) in enumerate(packs):
+                routes = kwargs["routed_experts"]
+                length = kwargs["inputs_embeds"].shape[1]
+                variants = [] if routes is None else [None]
+                if routes is not None and routes.shape[2] > LAYERS:
+                    variants.append(routes[:, :, :LAYERS])
+                assert length == PACKS[list(PACKS)[index]][0]
+                out["without", index] = [
+                    backbone(**{**kwargs, "routed_experts": variant}).last_hidden_state for variant in variants
+                ]
     out["frame lookup failed"] = combine_replay._frame_lookup_failed
     out["outside a frame"] = any(moe.combine_replay._outside is not None for moe in moes)
     out["left"] = sum(len(queue) for moe in moes for queue in moe.combine_replay._by_forward.values())
@@ -262,11 +283,15 @@ def _worker(rank, store, results):
         for output, value in zip(outputs, received):
             output.copy_(value)
 
+    combined: list = []  # one entry per combine that ran, replayed ones excluded
+
     def combine_tokens(out, state, replay=None, **_):
         if replay is None:
+            combined.append(1)
             return placement._fake_combine(out, state)
 
         def combine():  # like the real one, it saves nothing in the checkpoint: a replayed combine would not match
+            combined.append(1)
             with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, lambda tensor: tensor):
                 return placement._fake_combine(out, state)
 
@@ -288,7 +313,9 @@ def _worker(rank, store, results):
         mock.patch.object(chain, "_kernels", lambda: kernels._Stages),
         _integer_histc_on_cpu(),
     ):
-        torch.save({chained: _case(rank, chained, groups) for chained in (False, True)}, f"{results}/{rank}.pt")
+        torch.save(
+            {chained: _case(rank, chained, groups, combined) for chained in (False, True)}, f"{results}/{rank}.pt"
+        )
     dist.destroy_process_group()
 
 
@@ -325,6 +352,27 @@ def test_one_pack_at_a_time_equals_rows_read_from_the_modules(ranks, pack, chain
             assert torch.equal(argument["gradients"][name], gradient), name
 
 
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_caller_may_reuse_its_row_boundaries(ranks, chained):
+    index = list(PACKS).index("edge row, routes")
+    for result in ranks:
+        assert result[chained]["reused rows"] == [0, LENGTH - 10, 2 * LENGTH]
+        reused, alone = result[chained]["reused"][index], result[chained]["alone"][index]
+        assert torch.equal(reused["output"], alone["output"]) and torch.equal(reused["leaf"], alone["leaf"])
+        for name, gradient in alone["gradients"].items():
+            assert torch.equal(reused["gradients"][name], gradient), name
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_replayed_routes_and_selections_are_used(ranks, chained):
+    for index, (_, _, replay) in enumerate(PACKS.values()):
+        for result in ranks:
+            others = result[chained]["without", index]
+            assert len(others) == {None: 0, "routes": 1, "pools": 2}[replay]
+            for other in others:
+                assert not torch.equal(other, result[chained]["alone"][index]["output"])
+
+
 def test_the_packs_use_and_skip_the_chain(ranks):
     linear = LAYERS // 2
     for result in ranks:
@@ -337,6 +385,9 @@ def test_the_packs_use_and_skip_the_chain(ranks):
 @pytest.mark.parametrize("chained", [False, True])
 def test_combine_replay_finds_every_frame_and_ends_empty(ranks, chained):
     for result in ranks:
+        # Only the forwards combined: as many for packs in flight as for packs alone.
+        assert result[chained]["together", "combines"] == result[chained]["alone", "combines"] > 0
+        assert result[chained]["alone", "combines"] % (len(PACKS) * (LAYERS - 1)) == 0
         assert not result[chained]["frame lookup failed"]
         assert not result[chained]["outside a frame"]
         assert result[chained]["left"] == 0

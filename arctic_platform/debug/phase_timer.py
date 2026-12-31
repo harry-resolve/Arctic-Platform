@@ -102,7 +102,17 @@ _DETAIL: CallDetail | None = None
 # The open call: its index, the names of its open phases (outermost first), the host times it began and the previous
 # one ended, the forwards merged into it, their (tokens, row boundaries), and the optimizer whose reduce it times.
 _CALL: dict = dict(
-    index=-1, open=[], sync=False, start=0.0, end=None, idle=None, calls=0, merge=False, shapes=[], reduce=None
+    index=-1,
+    open=[],
+    sync=False,
+    start=0.0,
+    end=None,
+    idle=None,
+    calls=0,
+    merge=False,
+    shapes=[],
+    labels={},
+    reduce=None,
 )
 
 
@@ -145,7 +155,7 @@ def begin_call(engine=None) -> None:
     now = time.perf_counter()
     idle = None if _CALL["end"] is None else now - _CALL["end"]
     sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
-    _CALL.update(index=_CALL["index"] + 1, sync=sync, start=now, idle=idle, calls=1, shapes=[])
+    _CALL.update(index=_CALL["index"] + 1, sync=sync, start=now, idle=idle, calls=1, shapes=[], labels={})
     # DeepSpeed ZeRO reduces gradients inside engine.backward, bucket by bucket; _close puts its method back.
     optimizer = getattr(engine, "optimizer", None)
     if optimizer is not None and hasattr(optimizer, "reduce_ipg_grads"):
@@ -197,6 +207,12 @@ def describe_call(tokens: int, cu_seqlens: torch.Tensor) -> None:
     """The open call's packed tokens over its sequence-parallel group and its rows' boundaries."""
     if _ON:
         _CALL["shapes"].append((tokens, cu_seqlens))  # read in end_call, after its device synchronization
+
+
+def label_call(**labels) -> None:
+    """Adds ``labels`` to the open call's line as they are."""
+    if _ON:
+        _CALL["labels"].update(labels)
 
 
 def phase(name: str):
@@ -298,7 +314,7 @@ def _log_call(detail: CallDetail | None) -> None:
     _CALL["end"] = time.perf_counter()
     # Detached here: a collection while the line is built counts towards the next call and cannot resize these.
     _GC_IN_CALL[0], collected, _GC = False, _GC, {}
-    line = dict(call=_CALL["index"], rank=_rank(), sync=int(_CALL["sync"]), calls=_CALL["calls"])
+    line = dict(call=_CALL["index"], rank=_rank(), sync=int(_CALL["sync"]), calls=_CALL["calls"], **_CALL["labels"])
     if len(_CALL["shapes"]) > 0:
         rows = torch.cat([cu_seqlens.diff() for _, cu_seqlens in _CALL["shapes"]])
         line.update(tokens=sum(tokens for tokens, _ in _CALL["shapes"]), rows=rows.numel(), max_row=int(rows.max()))
