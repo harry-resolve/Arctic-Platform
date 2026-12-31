@@ -925,6 +925,20 @@ def test_every_rank_advertises_the_stagger_switch(monkeypatch, value, expected):
     assert _group("receiver", 0, [])._build_recv_manifest([]).stagger_rounds is expected
 
 
+@pytest.mark.parametrize("generating", [False, True])
+def test_a_sender_that_keeps_generating_does_not_advertise_the_stagger_switch(monkeypatch, generating):
+    # New captures can then evict what a retry needs, and the order decides how long a failed exchange holds a retry up.
+    monkeypatch.setenv(all2all.STAGGER_ROUNDS_ENV, "1")
+    tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20, send_while_generating=generating)
+    group = _group("sender", 1, [])
+    group.pg = _RecordingPG()
+
+    with pytest.raises(Exception):  # the exchange stops once the manifest is published
+        group.send(tx)
+
+    assert group.pg.manifest.stagger_rounds is not generating
+
+
 def test_a_staged_send_puts_the_same_bytes_on_the_wire_to_each_receiver_when_staggered(monkeypatch, host_staging):
     captures = {f"rr1:{i}": (torch.arange(16) + 16 * i).to(torch.uint8).reshape(4, 2, 2) for i in range(12)}
     needed = {rank: sorted(captures)[rank::4] for rank in range(4)}

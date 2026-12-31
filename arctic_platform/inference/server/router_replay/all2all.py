@@ -618,6 +618,9 @@ class RouterReplayGroup:
             raise RuntimeError(f"send() called on role={self.role!r}")
         snapshot = cache_tx.snapshot()
         manifest = self._build_send_manifest(snapshot, cache_device=cache_tx.device)
+        if cache_tx.send_while_generating:
+            # New captures can evict what a retry needs, and the order changes how long a failed exchange holds it up.
+            manifest.stagger_rounds = False
         plan, _, rounds, abort_key = self._exchange_manifest(manifest)  # raises on untolerated missing
         n_sent = self._bounded(
             abort_key, plan, lambda: self._run_data_exchange_send(rounds, snapshot, budget=manifest.staging_bytes)
