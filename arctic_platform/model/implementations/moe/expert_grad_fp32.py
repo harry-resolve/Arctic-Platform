@@ -147,7 +147,8 @@ class Fp32GradSink:
         if saved_counts.tolist() != list(self.counts):
             raise RuntimeError(
                 f"{ENV}=1: a recompute gave the experts {saved_counts.tolist()} rows, the forward "
-                f"{list(self.counts)}: its rows belong to other experts than the gradients do (the recompute must replay the routing)"
+                f"{list(self.counts)}: its rows belong to other experts than the gradients do (the recompute must "
+                "replay the routing)"
             )
         total = self._total(grad_out.device)
         start = 0
