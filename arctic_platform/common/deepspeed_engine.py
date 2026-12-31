@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 
+from arctic_platform.common import gc_policy
 from arctic_platform.common.optimizer import OptimizerSettings
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
@@ -308,6 +309,8 @@ def initialize_training_engine(
         if ds_config.get("optimizer") is not None:
             init_kwargs["model_parameters"] = model.parameters()
         engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
+    if built is not None:  # an engine without an optimizer has no step to collect after
+        gc_policy.install(engine)
     return engine, built, choice
 
 
