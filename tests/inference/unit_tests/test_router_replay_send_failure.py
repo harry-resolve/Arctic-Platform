@@ -373,6 +373,32 @@ def test_the_content_check_fails_the_exchange_when_the_right_length_arrives_with
     assert len(txs[2]) == len(txs[3]) == 2
 
 
+def test_a_retry_after_a_failed_content_check_does_not_read_the_failed_exchanges_digests(monkeypatch, rebuilt):
+    groups, txs, rxs, calls = _four_ranks(rebuilt.net, store_timeout_s=30, comms={0: _CorruptingComm(rebuilt.net, 0)})
+    keys, check_sent = [], RouterReplayGroup._check_sent
+
+    def recorded(group, key, plan, snapshot):
+        keys.extend(f"{key}/{group.rank}/{receiver}" for receiver in (0, 1))
+        check_sent(group, key, plan, snapshot)
+
+    monkeypatch.setattr(RouterReplayGroup, "_check_sent", recorded)
+    for group in groups:
+        group.check_content = True
+    outcomes, _ = _run_all(calls, timeout_s=10)
+    assert "arrived with other content" in str(outcomes[0][1])
+    failed, keys[:] = list(keys), []
+    assert all(groups[0].pg.store.check([key]) for key in failed)  # left behind: deleting could block a late reader
+    for sid, value in dict(a=5, b=6, c=7, d=8).items():  # the same ids with other content
+        txs[2 if sid in "ab" else 3].put(f"rr1:{sid}", torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+    assert torch.equal(rxs[0].pop("rr1:a"), torch.full(CAPTURE_SHAPE, 5, dtype=torch.uint8))
+    assert len(keys) == len(failed) == 4 and not set(keys) & set(failed)
+    assert not any(groups[0].pg.store.check([key]) for key in keys)
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_the_content_check_waits_for_the_copies_into_a_host_cache(monkeypatch, corrupt):
     """Before the stream is synchronized the cache still shows other bytes than it will hold."""

@@ -1202,6 +1202,8 @@ class RouterReplayGroup:
 
         Every sender waits for every receiver of the exchange, so none discards while another's captures can still
         turn out wrong. A receiver that finds a difference fails the exchange, and this rank raises.
+        A failed exchange leaves its keys: deleting one could block a receiver between its check and its get, and no
+        later exchange reads them, as ``key`` holds rank 0's random ``exchange_token``.
         """
         start = time.perf_counter()
         digests: dict[int, dict[str, str]] = {}
