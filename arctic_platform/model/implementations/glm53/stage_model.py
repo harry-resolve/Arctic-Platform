@@ -33,6 +33,7 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.glm5_next import modeling_glm5_next as hf
 
 from arctic_platform.model.implementations.moe.expert_placement import _moe_layers
+from arctic_platform.model.parallel.stages import LAYERS_ENV
 from arctic_platform.model.parallel.stages import StageLayout
 from arctic_platform.model.parallel.stages import requested_layers_per_stage
 from arctic_platform.model.parallel.stages import split_layers
@@ -44,6 +45,11 @@ def _check_cuts(config, layout: StageLayout) -> None:
     text = config.text_config
     if config.tie_word_embeddings or text.tie_word_embeddings:
         raise ValueError("stages need separate embedding and LM head weights; this model ties them")
+    if layout.num_layers != text.num_hidden_layers:  # the same answer on every rank
+        raise ValueError(
+            f"the stages were laid out with {layout.num_layers} layers, but the model has {text.num_hidden_layers}; "
+            f"set {LAYERS_ENV} for a truncated model"
+        )
     ranges = split_layers(text.num_hidden_layers, layout.num_stages, requested_layers_per_stage())
     if ranges[layout.stage] != layout.layers:
         raise ValueError(
@@ -70,7 +76,8 @@ def keep_stage(model: nn.Module, layout: StageLayout) -> None:
     if text._stage_dtype != torch.bfloat16:
         raise NotImplementedError(f"stages support a BF16 model only; got {text._stage_dtype}")
 
-    model._whole_model_moe_layers = {number for number, _ in _moe_layers(model)}  # for apply_expert_placement
+    # Every rank checks the placement of every layer (apply_expert_placement).
+    model._whole_model_moe_layers = {number: block.experts.num_experts for number, block in _moe_layers(model)}
     for number in range(len(text.layers)):
         if number not in layout.layers:
             del text.layers._modules[str(number)]  # ModuleList's own del would renumber the layers after it

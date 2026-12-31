@@ -54,6 +54,7 @@ class StageLayout:
     prev_rank: int | None  # global rank with the same sp_rank in the neighbour stage of this pipeline
     next_rank: int | None
     stage_ranks: list[int]  # every rank of this stage over all pipelines: the dense group
+    num_layers: int  # of all stages
 
     @property
     def is_first(self) -> bool:
@@ -151,6 +152,7 @@ def rank_layout(
         prev_rank=rank - sp if stage > 0 else None,
         next_rank=rank + sp if stage < num_stages - 1 else None,
         stage_ranks=stage_ranks(stage, world, sp, num_stages),
+        num_layers=num_layers,
     )
 
 

@@ -260,11 +260,11 @@ def split_expert_param_groups(param_groups: list) -> list:
     return dense + sorted(moe, key=lambda group: group["name"])
 
 
-@maybe_cleanup_router_replay_on_failure(runtime=True)
 def _refuse_stage_checkpoint(*_args, **_kwargs):
     raise NotImplementedError(f"{stages.STAGES_ENV} does not support resumable checkpoints")
 
 
+@maybe_cleanup_router_replay_on_failure(runtime=True)
 def initialize_training_engine(
     model,
     ds_config: dict[str, Any],
@@ -288,6 +288,13 @@ def initialize_training_engine(
         raise ValueError(f"{stages.STAGES_ENV} needs the mpu that setup_parallel_groups returned")
     if layout is not None and any("lora_" in name.lower() for name, _ in model.named_parameters()):
         raise NotImplementedError(f"{stages.STAGES_ENV} does not support LoRA")
+    if layout is not None:
+        # DeepSpeed matches such a list to the parameter groups by position, and the stages have different groups.
+        params = (ds_config.get("scheduler") or {}).get("params") or {}
+        if lists := sorted(name for name, value in params.items() if isinstance(value, (list, tuple))):
+            raise ValueError(
+                f"{stages.STAGES_ENV} takes one value for all parameter groups in scheduler.params{lists}"
+            )
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None
@@ -317,7 +324,6 @@ def initialize_training_engine(
     from arctic_platform.common import expert_reduce_to_owner
     from arctic_platform.common import fp32_gradient_average
     from arctic_platform.common import request_gradient_accumulator
-    from arctic_platform.model.parallel.stages import current_layout
 
     fp32_average = fp32_gradient_average.enabled_from_env()
     accumulate = request_gradient_accumulator.enabled_from_env()
@@ -343,8 +349,9 @@ def initialize_training_engine(
     accumulator = None
     if accumulate:
         # A stage's caller drains right after its last backward of a request, through this attribute.
-        staged = current_layout() is not None
-        accumulator = request_gradient_accumulator.install(engine.optimizer, auto_drain=not staged)
+        if layout is not None:
+            stage_optimizer.refuse_shared_hosts(layout, request_gradient_accumulator._host_name())
+        accumulator = request_gradient_accumulator.install(engine.optimizer, auto_drain=layout is None)
         engine.optimizer.request_gradient_accumulator = accumulator
     request_gradient_accumulator.log_arrival(accumulator)
     if accumulator is None and request_gradient_accumulator.expert_grad_fp32_from_env():
