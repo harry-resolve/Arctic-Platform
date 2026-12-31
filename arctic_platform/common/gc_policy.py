@@ -66,7 +66,7 @@ def after_request() -> None:
 
 
 def install(engine) -> None:
-    """Applies the policy to a new training engine; when it is on, each ``engine.step()`` ends with a full collection."""
+    """Applies the policy to a new training engine; when it is on, each optimizer step ends with a full collection."""
     after_startup()
     if not _ON:
         return
@@ -74,9 +74,12 @@ def install(engine) -> None:
 
     @functools.wraps(step)
     def step_then_collect(*args, **kwargs):
+        # step() is also called after each earlier micro-batch, inside a request. Read first: step() advances the count.
+        last = engine.is_gradient_accumulation_boundary()
         try:
             return step(*args, **kwargs)
         finally:  # a caller may survive a failed step; its garbage must not wait for the next one
-            after_request()
+            if last:
+                after_request()
 
     engine.step = step_then_collect

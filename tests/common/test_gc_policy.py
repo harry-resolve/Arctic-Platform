@@ -222,10 +222,14 @@ def test_without_the_switch_the_line_has_no_collector_counts(monkeypatch, caplog
 class _Engine:
     """Stands in for the DeepSpeed engine that a server gets from initialize_training_engine and steps itself."""
 
-    def __init__(self, fail=False):
-        self.steps, self.fail = [], fail
+    def __init__(self, fail=False, micro_batches=1):
+        self.steps, self.fail, self.micro_batches, self.micro_steps = [], fail, micro_batches, 0
+
+    def is_gradient_accumulation_boundary(self):
+        return (self.micro_steps + 1) % self.micro_batches == 0
 
     def step(self, *args, **kwargs):
+        self.micro_steps += 1
         if self.fail:
             raise RuntimeError("step")
         self.steps.append((args, kwargs))
@@ -233,7 +237,8 @@ class _Engine:
 
 
 def _initialize(monkeypatch, engine, optimizer=True):
-    monkeypatch.setattr("deepspeed.initialize", lambda *, optimizer=None, **kwargs: (engine, optimizer, None, None))
+    # DeepSpeed returns an optimizer object for a job without one too
+    monkeypatch.setattr("deepspeed.initialize", lambda *, optimizer="dummy", **kwargs: (engine, optimizer, None, None))
     return initialize_training_engine(
         torch.nn.Linear(1, 1),
         {"train_micro_batch_size_per_gpu": 1},
@@ -286,3 +291,9 @@ def test_a_failed_step_raises_its_own_error_and_still_collects(monkeypatch):
             engine.step()
 
     assert _full_collections(step) == 1
+
+
+def test_only_the_step_that_ends_the_accumulation_collects(monkeypatch):
+    monkeypatch.setenv(gc_policy.ENV, "1")
+    engine = _initialize(monkeypatch, _Engine(micro_batches=3))
+    assert [_full_collections(engine.step) for _ in range(6)] == [0, 0, 1, 0, 0, 1]

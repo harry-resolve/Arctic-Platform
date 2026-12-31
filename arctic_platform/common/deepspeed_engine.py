@@ -309,7 +309,8 @@ def initialize_training_engine(
         if ds_config.get("optimizer") is not None:
             init_kwargs["model_parameters"] = model.parameters()
         engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
-    if built is not None:  # an engine without an optimizer has no step to collect after
+    # Not `built`: DeepSpeed also returns a placeholder optimizer for a job without one, which is never stepped.
+    if optimizer is not None or ds_config.get("optimizer") is not None:
         gc_policy.install(engine)
     return engine, built, choice
 
