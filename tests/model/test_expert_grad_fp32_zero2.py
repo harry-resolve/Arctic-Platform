@@ -35,6 +35,7 @@ from arctic_platform.common import request_gradient_accumulator as accumulation
 from arctic_platform.model.implementations.moe import expert_grad_fp32
 
 from . import test_expert_placement as exchange
+from .test_expert_grad_fp32 import _watch
 
 pytest.importorskip("deepspeed")
 
@@ -160,6 +161,8 @@ def _injection(rank):
 
 
 def _engine(scenario, rank):
+    from deepspeed.utils import groups
+
     from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
     from arctic_platform.common.deepspeed_engine import build_deepspeed_config
     from arctic_platform.common.deepspeed_engine import initialize_training_engine
@@ -167,7 +170,6 @@ def _engine(scenario, rank):
     from arctic_platform.model.implementations.moe.deepspeed_integration import patch_deepspeed_moe_detection
     from arctic_platform.model.implementations.moe.layers.moe import MoE
     from arctic_platform.model.implementations.moe.layers.moe import MoEArgs
-    from deepspeed.utils import groups
 
     ep = SPLIT_EP if scenario["split"] else WORLD
     name = f"ep_size_{ep}"
@@ -215,7 +217,7 @@ def _run(scenario, rank):
     env = {accumulation.ENV: "host", expert_grad_fp32.ENV: str(int(scenario["fp32"]))}
     host = mock.patch.object(accumulation, "_host_name", lambda: f"host{rank // SPLIT_EP}")
     scales, pack_scales, rows, now = {}, {}, {}, {}
-    near_autograd, staged = [], {}
+    near_autograd, staged, nodes = [], {}, []  # nodes: only kept alive
     add = expert_grad_fp32.Fp32GradSink.add
 
     def spy(sink, grad_out, inputs, saved_counts):
@@ -258,7 +260,7 @@ def _run(scenario, rank):
         if scenario["fp32"]:
             for name, param in params.items():
                 if ".experts." in name:
-                    param.register_hook(lambda grad, param=param: compare(grad, param))
+                    nodes.append(_watch(param, lambda grad, param=param: compare(grad, param)))
         initial = {name: safe_get_full_fp32_param(param).clone() for name, param in params.items()}
         losses, calls = {}, []
         for request in ("F0 B0",) if scenario["inject"] else scenario["requests"]:
@@ -295,10 +297,11 @@ def _run(scenario, rank):
 
 
 def _worker(rank, root):
-    import arctic_platform.model.implementations.moe.layers.moe as moe_layers
     import deepspeed
-    from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
     from deepspeed.utils import groups
+
+    import arctic_platform.model.implementations.moe.layers.moe as moe_layers
+    from arctic_platform.model.implementations.deepseek_v41.moe import _integer_histc_on_cpu
 
     torch.set_num_threads(1)
     _row_neutral_cpu_matmul()
