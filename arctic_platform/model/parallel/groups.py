@@ -171,11 +171,11 @@ def setup_stage_groups(
         raise ValueError("a stage pipeline requires gpus_per_node")
     if world_size is None:
         world_size = dist.get_world_size()
+    if num_layers is None:  # such a caller would run each stage as a whole model, and the ranks would wait forever
+        raise ValueError(f"{stages.STAGES_ENV} needs a caller that runs the stage schedule: it passes num_layers")
     layers_per_stage = stages.requested_layers_per_stage()
     if layers_per_stage is not None:
         num_layers = sum(layers_per_stage)
-    elif num_layers is None:
-        raise ValueError(f"a stage pipeline requires num_layers or {stages.LAYERS_ENV}")
     rank, gpus_per_node = dist.get_rank(), int(gpus_per_node)
     layout = stages.rank_layout(rank, world_size, sp_size, ep_size, gpus_per_node, num_layers)
     stages.virtual_hosts(ep_size)  # refuse a bad setting before the model loads

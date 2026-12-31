@@ -128,7 +128,7 @@ def test_registered_groups(world, sp, ep, node, num_stages, copies, ep_group_lay
         simulated = StageWorld(world, rank, {peer: peer % ep for peer in range(world)})
         with monkeypatch.context() as patched:
             simulated.install(patched)
-            result = setup_parallel_groups(sp, ep, world, node, ep_group_layout)
+            result = setup_parallel_groups(sp, ep, world, node, ep_group_layout, num_layers=45)
         want, registered = expected[rank], simulated.ds_groups
         assert result.sp_group.ranks == want["sp"]
         assert (result.sp_world_size, result.sp_rank) == (sp, want["sp"].index(rank))
@@ -151,7 +151,7 @@ def test_the_data_parallel_size_follows_a_later_mesh_without_stages(monkeypatch)
     world = StageWorld(32, 0, {peer: peer % 8 for peer in range(32)})
     with monkeypatch.context() as patched:
         world.install(patched)
-        setup_parallel_groups(8, 8, 32, 8)
+        setup_parallel_groups(8, 8, 32, 8, num_layers=45)
         patched.setattr(parallel_groups.dist, "get_world_size", lambda group: len(group.ranks))
         assert world.sp_mpu.get_data_parallel_world_size() == 2
         world.sp_mpu._SEQUENCE_DATA_PARALLEL_GROUP = SimpleNamespace(ranks=list(range(32)))
@@ -163,7 +163,7 @@ def test_the_replica_check_refuses_copies_from_other_stages(monkeypatch):
     world = StageWorld(64, 0, {peer: peer % 8 for peer in range(64)})
     with monkeypatch.context() as patched:
         world.install(patched)
-        setup_parallel_groups(16, 8, 64, 8)
+        setup_parallel_groups(16, 8, 64, 8, num_layers=45)
         world.ds_groups._EXPERT_DATA_PARALLEL_GROUP_RANKS[ep_group_name(8)] = list(range(0, 64, 8))
         with pytest.raises(RuntimeError, match="is not the set of ranks"):
             parallel_groups.assert_expert_data_parallel_group_holds_every_replica(ep_group_name(8))
@@ -225,7 +225,7 @@ def test_refusals(sp, ep, world, node, ep_group_layout, message, monkeypatch):
     simulated = StageWorld(world, 0, {})
     simulated.install(monkeypatch)
     with pytest.raises(ValueError, match=message):
-        setup_parallel_groups(sp, ep, world, node, ep_group_layout)
+        setup_parallel_groups(sp, ep, world, node, ep_group_layout, num_layers=45)
     assert simulated.new_group_calls == []
     assert stages._LAYOUT is None
 
@@ -238,9 +238,14 @@ def test_incomplete_requests_raise(monkeypatch):
     monkeypatch.setenv(stages.STAGES_ENV, "4")
     with pytest.raises(RuntimeError, match="has not built"):
         stages.current_layout()
-    StageWorld(64, 0, {}).install(monkeypatch)
-    with pytest.raises(ValueError, match="requires num_layers"):
-        setup_parallel_groups(16, 8, 64, 8)
+    world = StageWorld(64, 0, {})
+    world.install(monkeypatch)
+    for cut in (None, "11,12,12,10"):  # a caller that knows nothing of stages passes no num_layers, whatever the cut
+        if cut is not None:
+            monkeypatch.setenv(stages.LAYERS_ENV, cut)
+        with pytest.raises(ValueError, match="needs a caller that runs the stage schedule"):
+            setup_parallel_groups(16, 8, 64, 8)
+    assert world.new_group_calls == [] and stages._LAYOUT is None
 
 
 def test_activation_offload_is_refused(monkeypatch):
