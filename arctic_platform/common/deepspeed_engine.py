@@ -328,7 +328,7 @@ def initialize_training_engine(
         staged = current_layout() is not None
         accumulator = request_gradient_accumulator.install(engine.optimizer, auto_drain=not staged)
         engine.optimizer.request_gradient_accumulator = accumulator
-    request_gradient_accumulator.log_arrival(engine.optimizer, accumulator)
+    request_gradient_accumulator.log_arrival(accumulator)
     if accumulator is None and request_gradient_accumulator.expert_grad_fp32_from_env():
         raise ValueError(
             f"{request_gradient_accumulator.FP32_GRAD_ENV}=1 needs {request_gradient_accumulator.ENV}=host: only the "
