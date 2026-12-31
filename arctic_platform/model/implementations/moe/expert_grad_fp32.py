@@ -23,26 +23,31 @@ expert with FP32 output and adds it to ``param._arctic_fp32_grad`` (the paramete
 - Every contribution is added in a node that the backward runs before the weight's gradient node, so the tensor is
   complete when the parameter's hooks and its ``AccumulateGrad`` run. The forward stores nothing on the parameter, so
   a checkpoint's recompute adds nothing.
-- The consumer deletes the attribute. One left by an earlier backward raises at the next contribution. A backward that
+- The consumer deletes the attribute. One left by an earlier backward raises at the next contribution to that weight.
+  With reentrant checkpointing every checkpoint is a backward of its own, so experts used in two can raise. A backward that
   fails can leave some: whoever catches the error and goes on with the same parameters calls ``discard`` on them
   first. That is not enough to retry with the same ZeRO optimizer: a bucket that the failed
   backward queued stays queued. Build a new engine.
 - The consumer takes the tensor in place of the whole gradient, so a tensor hook (``register_hook``) on the parameter
   or on the view that the experts compute with, which could change that gradient, raises. One post-accumulate hook may
-  be there, ZeRO's; a second one raises.
-- A recompute that gives the experts other row counts than the forward did raises before anything is stored. Equal
-  counts of other rows are not detected: the routing must be replayed.
-- A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises.
+  be there, ZeRO's; a second one raises. Both are looked up as each product is added: a later hook is not seen.
+- A recompute that gives the experts other row counts than the forward did raises before its product is added. Equal
+  counts of other rows are not detected, nor any difference with reentrant checkpointing: the routing must be replayed.
+- A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises, and
+  so does one that names another view. That the view holds consecutive experts is not checked.
+- The switch is read at each forward and when the accumulator is installed. It must not change in between: products of
+  a forward without it would be missing from the FP32 tensor, and nothing detects that.
 
-Limits. Only the accumulation of the products is FP32: their operands are the BF16 rows autograd uses, among them the
-down projection's output gradient times the routing weight, rounded to BF16. A backward for inputs alone
-(``torch.autograd.grad`` of ``x``) runs these nodes without the parameters' hooks, so it leaves the attribute behind
-and the next backward raises. Only the experts' products are recorded: a loss term that uses an expert weight in
+Limits. Only the accumulation of the products is FP32: their operands hold the BF16 values autograd uses, among them the
+down projection's output gradient times the routing weight, rounded to BF16. The experts' input must not be changed in
+place before the backward. A backward for inputs alone
+(``torch.autograd.grad`` of ``x``) runs these nodes without the parameters' hooks, so it leaves the attribute behind:
+call ``discard`` after it. Only the experts' products are recorded: a loss term that uses an expert weight in
 another way (a penalty on the weight) reaches ``param.grad`` but not the FP32 tensor, and nothing detects it. The same
-holds for a gradient changed on the way from the experts to the weight: by a hook on the weight's gradient node, or by
-a tensor hook on a view between the parameter and the view that the experts compute with.
+holds for a gradient changed by a hook on an autograd node of the experts or of the weight, or by a tensor hook on a view
+between the parameter and the view that the experts compute with.
 
-Memory. A tensor lives from its weight's first contribution until its consumer deletes it. ZeRO's consumer does so when
+Memory, if a forward uses each expert layer once. A tensor lives from its weight's first contribution until its consumer deletes it. ZeRO's consumer does so when
 the weight's bucket is reduced, so at most these exist at once: the weights that wait in the bucket and the three of the
 expert layer in backward, four bytes per element. That is four weights if a bucket has room for one of them but not for
 two. The FP32 totals of a call with several dispatch chunks come on top.
@@ -85,6 +90,8 @@ def _source(weight: torch.Tensor) -> tuple[nn.Parameter, int]:
             f"{ENV}=1: a {tuple(weight.shape)} expert weight is neither an expert parameter nor a view that names one "
             f"in {EXPERT_SLICE_ATTR}, so its FP32 gradient has no parameter to go to"
         )
+    if not isinstance(param, nn.Parameter):  # its products would go to the view, where no consumer looks
+        raise RuntimeError(f"{ENV}=1: {EXPERT_SLICE_ATTR} names a view of an expert weight, not the parameter")
     if first < 0 or first + weight.shape[0] > param.shape[0] or weight.shape[1:] != param.shape[1:]:
         raise ValueError(
             f"{EXPERT_SLICE_ATTR} puts a {tuple(weight.shape)} expert weight at expert {first} of a "
