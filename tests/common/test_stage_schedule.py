@@ -535,6 +535,7 @@ def _refused(match, module=None):
 def test_unsupported_features_are_refused(monkeypatch):
     from arctic_platform.debug import training
     from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
+    from arctic_platform.model.implementations.moe.distributed import combine_replay
 
     run_stage_schedule(_Engine(_Model()), [], _layout(0, 1, 1))
     with torch.no_grad():
@@ -543,6 +544,12 @@ def test_unsupported_features_are_refused(monkeypatch):
     offloaded = _Model()
     install_activation_offload(offloaded)
     _refused("activation offload", offloaded)
+    replaying = _Model()
+    replaying.combine_replay = combine_replay.CombineReplay()
+    run_stage_schedule(_Engine(replaying), [], _layout(0, 1, 1))
+    with mock.patch.object(combine_replay, "_checkpoint_frame", lambda: None):
+        with pytest.raises(RuntimeError, match="does not expose checkpoint frames"):
+            run_stage_schedule(_Engine(replaying), [], _layout(0, 1, 1))
     with mock.patch.object(training, "_active", object()):
         _refused("router-replay trace")
     monkeypatch.setenv("ARCTIC_PHASE_PROFILE", "1")

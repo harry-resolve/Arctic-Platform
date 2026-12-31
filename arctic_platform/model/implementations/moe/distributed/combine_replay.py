@@ -208,5 +208,8 @@ class CombineReplay:
             queue = self._queue(reading=False)
             if queue is None:
                 raise RuntimeError("combine replay: run() before start() on a graph-building forward")
-            queue.append((combined, combined._version))
+            # Detached: with its graph, the kept output would keep its own frame alive when no recompute takes it.
+            # ``detach`` shares the version counter, so an in-place write is still found.
+            kept = combined.detach()
+            queue.append((kept, kept._version))
         return combined
