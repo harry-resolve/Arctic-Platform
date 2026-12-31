@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import time
 import weakref
-from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ from torch.utils.checkpoint import checkpoint
 from arctic_platform.common import stage_schedule
 from arctic_platform.common.stage_schedule import StageCall
 from arctic_platform.common.stage_schedule import run_stage_schedule
-from arctic_platform.common.stage_schedule import stage_operations
+from arctic_platform.common.stage_schedule import stage_steps
 from arctic_platform.testing_utils import get_unique_port_number
 from arctic_platform.testing_utils import is_deepspeed_available
 from arctic_platform.testing_utils import reserve_free_port
@@ -73,65 +74,87 @@ def _layout(rank: int, num_stages: int, sp_size: int) -> _Layout:
     )
 
 
-# --- the order of operations ---
+# --- the order of steps ---
 
 
-def _finishes(sequences, blocking_sends=False) -> bool:
-    """Run every stage's operations. False when no stage can move.
+def _messages(stage: int, step: tuple) -> tuple[list, list]:
+    """The ``(source stage, target stage, pack)`` messages a step sends and receives. Steps that compute have none."""
+    if step[0] not in ("previous", "next"):
+        return [], []
+    side, send, receive = step
+    other = stage + (1 if side == "next" else -1)
+    sends = [] if send is None else [(stage, other, send)]
+    receives = [] if receive is None else [(other, stage, receive)]
+    return sends, receives
 
-    A send leaves a message and returns, except the first one between two stages in one direction: it waits for the
-    receiver, because NCCL creates a group's communicator on both sides at its first use. ``blocking_sends`` makes
-    every send wait.
+
+def _finishes(sequences) -> bool:
+    """Run every stage's steps with rendezvous transfers. False when no stage can move.
+
+    A stage posts all transfers of its current step and stays there until each has met its other half: nothing is
+    buffered. A send meets the receive that the other stage has posted at the same time, and both must name the same
+    pack.
     """
-    queues: dict[tuple[int, int], deque] = {}
-    progress = [0]
-
-    def run(stage):
-        for kind, index in sequences[stage]:
-            source, target = (stage - 1, stage + 1) if kind == "forward" else (stage + 1, stage - 1)
-            if 0 <= source < len(sequences):
-                while not queues.get((source, stage)):
-                    yield
-                assert queues[source, stage].popleft() == index, "a stage received another pack than it expects"
-                progress[0] += 1
-            if 0 <= target < len(sequences):
-                waits = blocking_sends or (stage, target) not in queues
-                queue = queues.setdefault((stage, target), deque())
-                queue.append(index)
-                progress[0] += 1
-                while waits and index in queue:
-                    yield
-
-    running = [run(stage) for stage in range(len(sequences))]
-    while running:
-        before = progress[0], len(running)
-        running = [stage for stage in running if next(stage, "done") != "done"]
-        if (progress[0], len(running)) == before:
+    position = [0] * len(sequences)
+    posted: dict[int, tuple[list, list]] = {}
+    while any(position[stage] < len(steps) for stage, steps in enumerate(sequences)):
+        moved = False
+        for stage, steps in enumerate(sequences):
+            if stage not in posted and position[stage] < len(steps):
+                sends, receives = _messages(stage, steps[position[stage]])
+                posted[stage] = list(sends), list(receives)
+                moved = True
+        for stage, (sends, _) in posted.items():
+            for source, target, pack in list(sends):
+                for message in list(posted.get(target, ([], []))[1]):
+                    if message[0] == source:
+                        assert message[2] == pack, "a stage receives another pack than it expects"
+                        sends.remove(message)
+                        posted[target][1].remove(message)
+                        moved = True
+        for stage in [stage for stage, halves in posted.items() if halves == ([], [])]:
+            del posted[stage]
+            position[stage] += 1
+        if not moved:
             return False
     return True
 
 
 @pytest.mark.parametrize("num_stages", range(1, 5))
 @pytest.mark.parametrize("num_calls", range(0, 13))
-def test_order_finishes_within_the_limit(num_stages, num_calls):
-    sequences = [stage_operations(num_stages, stage, num_calls) for stage in range(num_stages)]
+def test_steps_finish_within_the_limit(num_stages, num_calls):
+    sequences = [stage_steps(num_stages, stage, num_calls) for stage in range(num_stages)]
     assert _finishes(sequences)
-    for stage, operations in enumerate(sequences):
+    for stage, steps in enumerate(sequences):
         for kind in ("forward", "backward"):
-            assert [i for k, i in operations if k == kind] == list(range(num_calls))
+            assert [step[1] for step in steps if step[0] == kind] == list(range(num_calls))
         in_flight = most = 0
-        for kind, _ in operations:
-            in_flight += 1 if kind == "forward" else -1
+        for step in steps:
+            in_flight += {"forward": 1, "backward": -1}.get(step[0], 0)
             assert in_flight >= 0
             most = max(most, in_flight)
         assert most == min(num_stages - stage, num_calls)
 
 
+@pytest.mark.parametrize("num_stages", range(2, 5))
+@pytest.mark.parametrize("num_calls", range(0, 13))
+def test_neighbours_run_the_same_exchanges(num_stages, num_calls):
+    """One group carries both directions of a pair, so both ranks must issue the same exchanges in the same order."""
+    for stage in range(num_stages - 1):
+        upper = [step[1:] for step in stage_steps(num_stages, stage, num_calls) if step[0] == "next"]
+        lower = [step[1:] for step in stage_steps(num_stages, stage + 1, num_calls) if step[0] == "previous"]
+        assert upper == [(receive, send) for send, receive in lower]
+
+
 def test_simulator_finds_deadlocks():
-    # A stage that waits for a second pack before the stage below it may start one.
-    assert not _finishes([stage_operations(1, 0, 5), stage_operations(2, 0, 5)])
-    # The schedule relies on sends that do not wait for the receiver.
-    assert not _finishes([stage_operations(3, stage, 5) for stage in range(3)], blocking_sends=True)
+    # The same order with the two halves of every exchange one after the other, sends first.
+    def halves(step):
+        if step[0] in ("previous", "next") and None not in step:
+            return [(step[0], step[1], None), (step[0], None, step[2])]
+        return [step]
+
+    sequences = [[half for step in stage_steps(4, stage, 5) for half in halves(step)] for stage in range(4)]
+    assert not _finishes(sequences)
 
 
 def test_return_gradient_ignores_the_scale_and_frees_the_output():
@@ -197,14 +220,17 @@ class _Engine:
     """What the schedule uses of a DeepSpeed engine, with a loss scale as an fp16 engine applies it."""
 
     device = torch.device("cpu")
+    optimizer = None
 
     def __init__(self, model):
         self.module = model
         self.boundary = None
         self.boundaries = []
         self.in_flight = self.most_in_flight = 0
+        self.events = []
 
     def __call__(self, **kwargs):
+        self.events.append(("forward", kwargs["input_ids"].shape[1]))
         self.in_flight += 1
         self.most_in_flight = max(self.most_in_flight, self.in_flight)
         return self.module(**kwargs)
@@ -214,6 +240,7 @@ class _Engine:
 
     def backward(self, loss, scale_wrt_gas=True):
         assert scale_wrt_gas is False
+        self.events.append(("backward",))
         (loss * _LOSS_SCALE).backward()
         self.boundaries.append(self.boundary)
         self.in_flight -= 1
@@ -254,6 +281,15 @@ def _stage_layers(layout) -> range:
     return range(layout.stage * size, (layout.stage + 1) * size)
 
 
+def _recorded(engine, forward_kwargs):
+    def recorded():
+        kwargs = forward_kwargs()
+        engine.events.append(("kwargs", kwargs["input_ids"].shape[1]))
+        return kwargs
+
+    return recorded
+
+
 def _gradients(model) -> dict:
     return {name: parameter.grad.clone() for name, parameter in model.named_parameters()}
 
@@ -269,8 +305,12 @@ def _plain_case(rank, num_stages, sp_size) -> dict:
         if name == "whole":
             _without_stages(engine, calls)
         else:
+            for call in calls:
+                call.forward_kwargs = _recorded(engine, call.forward_kwargs)
+                call.completed = lambda engine=engine, index=call.index: engine.events.append(("completed", index))
             run_stage_schedule(engine, calls, layout)
         result[name] = dict(
+            events=engine.events,
             outputs=outputs,
             gradients=_gradients(engine.module),
             boundaries=engine.boundaries,
@@ -312,6 +352,13 @@ def _deepspeed_case(rank) -> dict:
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
         engine, *_ = deepspeed.initialize(model=model, optimizer=optimizer, config=config, mpu=mpu)
         calls = _calls(layout.pipeline, outputs)
+        seen, native = [], engine.backward
+
+        def backward(loss, engine=engine, seen=seen, native=native, **kwargs):
+            seen.append(engine.optimizer._backward_seen_this_step)
+            native(loss, **kwargs)
+
+        engine.backward = backward
         if name == "whole":
             _without_stages(engine, calls)
         else:
@@ -319,8 +366,24 @@ def _deepspeed_case(rank) -> dict:
         gradients = {n: safe_get_full_grad(p).clone() for n, p in engine.module.named_parameters()}
         engine.step()
         weights = {n: p.detach().clone() for n, p in engine.module.named_parameters()}
-        result[name] = dict(outputs=outputs, gradients=gradients, weights=weights)
+        result[name] = dict(outputs=outputs, gradients=gradients, weights=weights, seen=seen)
     return result
+
+
+def _phase_case(rank) -> list[dict]:
+    layout, lines = _layout(rank, 4, 1), []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(json.loads(record.args[0]))
+
+    logger, handler = logging.getLogger("arctic_platform.debug.phase_timer"), Lines()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    with mock.patch.dict(os.environ, ARCTIC_PHASE_PROFILE="1"):
+        run_stage_schedule(_Engine(_Model(_stage_layers(layout))), _calls(0, []), layout)
+    logger.removeHandler(handler)
+    return lines
 
 
 def _refusal(engine, calls, layout) -> tuple[str, float]:
@@ -372,6 +435,8 @@ def _rank_main(rank, port, root):
     if is_deepspeed_available():
         results["deepspeed"] = _deepspeed_case(rank)
         _reset()
+    results["phases"] = _phase_case(rank)
+    _reset()
     results["mismatch"] = _mismatch_case(rank)
     _reset()
     results["failure"] = _failure_case(rank)
@@ -432,6 +497,57 @@ def test_boundary_flag_and_packs_in_flight(ranks, case):
 def test_stages_give_the_same_bits_under_zero2(ranks):
     for result in ranks:
         _assert_same_bits(result["deepspeed"])
+        # DeepSpeed sees every backward as the first after a forward, as it does without stages.
+        for name in ("whole", "staged"):
+            assert result["deepspeed"][name]["seen"] == [False] * len(_LENGTHS)
+
+
+@pytest.mark.parametrize("case", _CASES)
+def test_a_forward_follows_its_own_kwargs(ranks, case):
+    for result in ranks:
+        events = result[case]["staged"]["events"]
+        assert [event[1] for event in events if event[0] == "kwargs"] == list(_LENGTHS)
+        for event, after in zip(events, events[1:]):
+            if event[0] == "kwargs":
+                assert after == ("forward", event[1])
+        assert [event[1] for event in events if event[0] == "completed"] == list(range(len(_LENGTHS)))
+        assert all((event[0] == "backward") == (after[0] == "completed") for event, after in zip(events, events[1:]))
+
+
+def test_phase_lines(ranks):
+    """Rank 0 logs a line per forward with the backward after it, then a line per backward that is left."""
+    layout = ranks[0]["4 stages"]["layout"]
+    lines = ranks[0]["phases"]
+    assert layout.stage == 0 and len(lines) == len(_LENGTHS) + 3
+    for number, line in enumerate(lines):
+        assert ("fwd_s" in line) == (number < len(_LENGTHS))
+        assert ("bwd_s" in line) == (number >= 3)
+        assert ("transfer_s" in line) == (number < len(lines) - 1)  # stage 0 sends no gradient on
+
+
+def _refused(match, module=None):
+    layout = _layout(0, 1, 1)
+    model = _Model() if module is None else module
+    with pytest.raises(NotImplementedError, match=match):
+        run_stage_schedule(_Engine(model), [], layout)
+
+
+def test_unsupported_features_are_refused(monkeypatch):
+    from arctic_platform.debug import training
+    from arctic_platform.model.implementations.gpu.activation_offload import install_activation_offload
+
+    run_stage_schedule(_Engine(_Model()), [], _layout(0, 1, 1))
+    with torch.no_grad():
+        _refused("forward-only")
+    _refused("forward-only", _Model().eval())
+    offloaded = _Model()
+    install_activation_offload(offloaded)
+    _refused("activation offload", offloaded)
+    with mock.patch.object(training, "_active", object()):
+        _refused("router-replay trace")
+    monkeypatch.setenv("ARCTIC_PHASE_PROFILE", "1")
+    monkeypatch.setenv("ARCTIC_PHASE_PROFILE_DETAIL", "1")
+    _refused("ARCTIC_PHASE_PROFILE_DETAIL")
 
 
 def test_a_failure_reaches_every_rank(ranks):
