@@ -555,8 +555,8 @@ def test_the_loaders_stages_export_the_loaded_whole_model(monkeypatch, tmp_path)
     (tmp_path / "checkpoint").mkdir()
     loaded._write_checkpoint(tmp_path / "checkpoint", case.checkpoint_layers)
     monkeypatch.setattr(loaded, "_rank_main", _loaded_rank_main)
-    whole = loaded._spawn(tmp_path, "whole", loaded._SP, 1, case)
-    staged = loaded._spawn(tmp_path, "staged", 2 * loaded._SP, 2, case)
+    whole = loaded._spawn(tmp_path, "whole", case.sp, 1, case)
+    staged = loaded._spawn(tmp_path, "staged", 2 * case.sp, 2, case)
     for weight_format, expected in whole[0].items():
         assert len(expected) > case.layers
         _assert_same(staged[0][weight_format], expected)

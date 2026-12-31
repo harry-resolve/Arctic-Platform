@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""ZeRO-2 on the groups of a stage pipeline, on 8 gloo ranks: 2 pipelines of 2 stages (2 copies of every expert) and
-1 pipeline of 4 stages (1 copy).
+"""ZeRO-2 on the groups of a stage pipeline, on gloo ranks: 2 and 3 pipelines of 2 stages (as many copies of every
+expert) and 1 pipeline of 4 stages (1 copy). A mean over 3 is not exact in binary.
 
 Every stage has the same layer count and shapes, so a gradient or a broadcast that crossed stages would raise nothing;
 each rank therefore starts from, and feeds, values that name the global layer they belong to. The results are compared
@@ -41,7 +41,7 @@ from arctic_platform.testing_utils import torch_assert_equal
 pytestmark = pytest.mark.skipif(not is_deepspeed_available(), reason="test requires deepspeed")
 
 _LAYERS, _SP, _EP, _NODE, _DIM = 4, 2, 2, 2, 8
-_SHAPES = {"2x2": (2, 2), "1x4": (1, 4)}  # pipelines, stages
+_SHAPES = {"2x2": (2, 2), "1x4": (1, 4), "3x2": (3, 2)}  # pipelines, stages
 _REQUESTS = (2, 1)  # model calls in each request of a step
 _CLIP = 1.0
 # The gradient of an FP32 parameter carries a term that BF16 cannot hold, so a change of rounding shows.
@@ -139,7 +139,13 @@ def _build(num_stages: int, world: int, rank: int):
             sequence_parallel=_SP,
             fp32_masters=True,
             gradient_clipping=_CLIP,
-            ds_overrides={"zero_optimization": zero},
+            ds_overrides={
+                "zero_optimization": zero,
+                "scheduler": {
+                    "type": "WarmupLR",
+                    "params": {"warmup_min_lr": 0.05, "warmup_max_lr": 0.1, "warmup_num_steps": 4},
+                },
+            },
         )
     )
     from deepspeed.runtime.config import DeepSpeedConfig
@@ -151,7 +157,7 @@ def _build(num_stages: int, world: int, rank: int):
         model,
         ds_config,
         # A large eps makes Adam's step depend on the gradient's scale, and so on the clip.
-        optimizer=OptimizerSettings(name="torch_adamw", lr=0.1, eps=1.0, weight_decay=0.0),
+        optimizer=OptimizerSettings(name="torch_adamw", lr=0.1, eps=1.0, weight_decay=0.01),
         ep_size=_EP,
         mpu=ds_groups.mpu,
         model_path="",
@@ -164,6 +170,7 @@ def _build(num_stages: int, world: int, rank: int):
 def _run(num_stages: int, world: int, rank: int, fault: float | None) -> dict:
     from deepspeed.utils import safe_get_full_fp32_param
     from deepspeed.utils import safe_get_full_grad
+    from deepspeed.utils import safe_get_full_optimizer_state
 
     engine, shard, copy, replica, sizes = _build(num_stages, world, rank)
     params = dict(engine.module.named_parameters())
@@ -195,11 +202,23 @@ def _run(num_stages: int, world: int, rank: int, fault: float | None) -> dict:
                 call += 1
         grads = {name: safe_get_full_grad(param).clone() for name, param in params.items()}
         engine.step()
+        if engine.skipped_steps <= step:  # DeepSpeed links the state after the first group's step, without the others
+            engine.optimizer._relink_hp_params_optimizer_state()
         result["steps"].append(
             dict(
                 grads=grads,
                 norm=float(engine.get_global_grad_norm()),
                 skipped=engine.skipped_steps,
+                moments=(
+                    {
+                        (name, key): safe_get_full_optimizer_state(param, key).clone()
+                        for name, param in params.items()
+                        for key in ("exp_avg", "exp_avg_sq")
+                    }
+                    if engine.skipped_steps <= step
+                    else {}
+                ),
+                schedule=(engine.lr_scheduler.state_dict(), engine.get_lr()[0]),
                 after={name: safe_get_full_fp32_param(param).clone() for name, param in params.items()},
             )
         )
@@ -272,7 +291,9 @@ def test_gradients_are_the_layers_own_and_divided_once_by_the_pipelines(runs):
                     for call in calls
                 )
                 assert grad.dtype == torch.float32
-                torch_assert_equal(grad, expected / pipelines)
+                # ZeRO-2 divides each call's gradient in BF16: exact, unless the divisor is 3.
+                size = float(expected.abs().max()) + sum(_REQUESTS) * pipelines * _SP
+                torch_assert_close(grad, expected / pipelines, rtol=0, atol=size * 2**-8 if pipelines == 3 else 0)
 
 
 def test_config_counts_one_copy_of_the_model_per_pipeline(runs):
@@ -295,7 +316,10 @@ def test_fp32_parameters_get_the_unstaged_gradients(runs):
         for name in scales:
             for step, expected in zip(run["steps"], reference["steps"], strict=True):
                 assert step["grads"][name].dtype == torch.float32
-                torch_assert_equal(step["grads"][name], expected["grads"][name])
+                if len(whole) == 3 * _SP:  # rounded terms, which gloo adds in another order
+                    torch_assert_close(step["grads"][name], expected["grads"][name], rtol=2**-20, atol=2**-20)
+                else:
+                    torch_assert_equal(step["grads"][name], expected["grads"][name])
 
 
 def test_an_engine_without_the_stage_groups_or_with_lora_is_refused(monkeypatch):
@@ -313,6 +337,79 @@ def test_an_engine_without_the_stage_groups_or_with_lora_is_refused(monkeypatch)
         initialize_training_engine(model, {}, mpu=object(), **given)
 
 
+@pytest.mark.parametrize(
+    "attribute, value, setting",
+    [
+        ("cpu_offload", True, "zero_optimization.offload_optimizer"),
+        ("ignore_unused_parameters", False, "zero_optimization.ignore_unused_parameters"),
+        ("check_grad_overflow", False, "bf16.check_grad_overflow"),
+        ("gradient_average", False, "gradient_allreduce_op"),
+    ],
+)
+def test_optimizer_settings_that_stages_cannot_take_are_refused(attribute, value, setting):
+    from arctic_platform.common import stage_optimizer
+    from arctic_platform.model.parallel.stages import rank_layout
+
+    settings = dict(
+        partition_gradients=True,
+        model_parallel_group=None,
+        cpu_offload=False,
+        ignore_unused_parameters=True,
+        check_grad_overflow=True,
+        gradient_average=True,
+    )
+    with pytest.raises(ValueError, match=setting):
+        stage_optimizer.install(
+            SimpleNamespace(**settings | {attribute: value}), rank_layout(0, 2, 1, 1, 1, 2, num_stages=2)
+        )
+
+
+def test_a_learning_rate_per_parameter_group_is_refused(monkeypatch):
+    from arctic_platform.common.deepspeed_engine import initialize_training_engine
+    from arctic_platform.model.parallel import stages
+
+    monkeypatch.setenv(stages.STAGES_ENV, "2")
+    monkeypatch.setattr(stages, "_LAYOUT", stages.rank_layout(0, 2, 1, 1, 1, 2, num_stages=2))
+    config = {"scheduler": {"type": "WarmupLR", "params": {"warmup_max_lr": [1e-6, 2e-6], "warmup_num_steps": 2}}}
+    with pytest.raises(ValueError, match=r"scheduler.params\['warmup_max_lr'\]"):
+        initialize_training_engine(
+            torch.nn.Linear(2, 2), config, optimizer=None, ep_size=1, mpu=object(), model_path="", rank=0
+        )
+
+
+def test_two_stages_under_one_host_name_are_refused(monkeypatch):
+    from arctic_platform.common import stage_optimizer
+    from arctic_platform.model.parallel.stages import rank_layout
+
+    others = [("a", 1)]
+    world = SimpleNamespace(
+        get_world_size=lambda: 1 + len(others),
+        all_gather_object=lambda output, mine: output.__setitem__(slice(None), [mine, *others]),
+    )
+    monkeypatch.setattr(stage_optimizer, "dist", world)
+    layout = rank_layout(0, 2, 1, 1, 1, 2, num_stages=2)
+    with pytest.raises(ValueError, match=r"DSS_RANK_HOST.*'a': \[0, 1\]"):
+        stage_optimizer.refuse_shared_hosts(layout, "a")
+    others[:] = [("b", 1), ("a", 0)]  # the same stage of two pipelines may share one
+    stage_optimizer.refuse_shared_hosts(layout, "a")
+
+
+def test_a_failed_start_without_stages_can_be_tried_again(monkeypatch):
+    """It must release the router-replay trace that it opened: a second one is refused while the first is active."""
+    from arctic_platform.common.deepspeed_engine import initialize_training_engine
+    from arctic_platform.debug import training
+
+    monkeypatch.setattr(training, "RouterReplayTrace", lambda model: mock.MagicMock())
+    monkeypatch.setenv("ARCTIC_FP32_GRADIENT_AVERAGE", "bad")
+    config = {training.TRAINING_OPTION: {"request_id": "r", "output_dir": "/data-fast/unused"}}
+    for _ in range(2):
+        with pytest.raises(ValueError, match="ARCTIC_FP32_GRADIENT_AVERAGE"):
+            initialize_training_engine(
+                torch.nn.Linear(2, 2), config, optimizer=None, ep_size=1, mpu=None, model_path="", rank=0
+            )
+        assert training.active() is None
+
+
 @pytest.mark.parametrize("norm", [-1.0, float("inf"), float("nan")])
 def test_an_invalid_norm_of_one_stage_never_reaches_the_sum(monkeypatch, norm):
     """-1 is DeepSpeed's mark for an invalid norm in some releases; squared, it would pass for a norm of 1."""
@@ -321,7 +418,8 @@ def test_an_invalid_norm_of_one_stage_never_reaches_the_sum(monkeypatch, norm):
 
     class Optimizer:
         partition_gradients, model_parallel_group, dp_process_group = True, None, None
-        dtype = check_grad_overflow = compute_grad_norm = clip_grad = loss_scale = None
+        cpu_offload, ignore_unused_parameters, check_grad_overflow, gradient_average = False, True, True, True
+        dtype = compute_grad_norm = clip_grad = loss_scale = None
 
         def scaled_global_norm(self, norm_type=2):
             return torch.tensor(norm)
@@ -350,13 +448,15 @@ def test_an_invalid_norm_of_one_stage_never_reaches_the_sum(monkeypatch, norm):
 
 @pytest.mark.parametrize("fault", list(_FAULTS))
 def test_norm_clip_and_skip_equal_the_unstaged_engine(runs, fault):
-    """Every rank of every stage takes the same decision, and the step after a skipped one is clean."""
+    """Every rank of every stage takes the same decision, and the step after a skipped one is clean. The optimizer's
+    moments and the learning-rate schedule are the unstaged engine's too."""
     *_, whole, staged = runs
     skips = [0, 0] if fault == "clean" else [1, 1]
     references = {}
     for rank in whole:
         for number, step in enumerate(rank[fault]["steps"]):
-            references.update({(number, rank[fault]["shard"], name): value for name, value in step["after"].items()})
+            values = step["after"] | step["moments"]
+            references.update({(number, rank[fault]["shard"], name): value for name, value in values.items()})
     for number in range(2):
         norms = {rank[fault]["steps"][number]["norm"] for rank in staged}
         assert len(norms) == 1  # the same bits everywhere
@@ -366,7 +466,12 @@ def test_norm_clip_and_skip_equal_the_unstaged_engine(runs, fault):
         assert expected > _CLIP
         for rank in whole + staged:
             assert rank[fault]["steps"][number]["skipped"] == skips[number]
+            assert rank[fault]["steps"][number]["schedule"] == whole[0][fault]["steps"][number]["schedule"]
         for rank in staged:
+            assert bool(rank[fault]["steps"][number]["moments"]) == (number >= skips[number])
+            for name, value in rank[fault]["steps"][number]["moments"].items():
+                reference = references[number, rank[fault]["shard"], name]
+                torch_assert_close(value, reference, rtol=0, atol=float(reference.abs().max()) * 1e-5)
             for name, value in rank[fault]["steps"][number]["after"].items():
                 reference = references[number, rank[fault]["shard"], name]
                 # The clip factor carries the norm's rounding into a step of at most 0.1.

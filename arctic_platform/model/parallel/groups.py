@@ -149,6 +149,12 @@ def setup_parallel_groups(
     return sp_result(sp_mpu)
 
 
+def _data_parallel_world_size() -> int:
+    """The copies of the model, from the groups that exist now: it stays right for a later mesh without stages."""
+    dense, sequence = sp_mpu.get_sequence_data_parallel_group(), sp_mpu.get_sequence_parallel_group()
+    return dist.get_world_size(group=dense) // dist.get_world_size(group=sequence)
+
+
 def setup_stage_groups(
     sp_size: int, ep_size: int, world_size, gpus_per_node, ep_group_layout: str = "auto", num_layers=None
 ) -> SPGroups:
@@ -157,8 +163,8 @@ def setup_stage_groups(
     The sequence-data-parallel group, over which ZeRO reduces and partitions dense gradients, is this stage's
     ranks over all pipelines instead of the world: other stages hold other layers. ``ARCTIC_STAGE_LAYERS``
     decides the cut when it is set, whatever ``num_layers`` says: a caller may only know the layer count of a
-    checkpoint that a debug option truncates later, and the model checks the cut against the layers it has. ``dist.new_group`` is collective, so every rank creates the groups of
-    all stages in the same order.
+    checkpoint that a debug option truncates later, and the model checks the cut against the layers it has.
+    ``dist.new_group`` is collective, so every rank creates the groups of all stages in the same order.
     """
     stages.refuse_unsupported_groups(ep_size, topology.normalize_ep_group_layout(ep_group_layout))
     if not gpus_per_node:
@@ -186,7 +192,7 @@ def setup_stage_groups(
         if rank in ranks:
             sp_mpu._SEQUENCE_DATA_PARALLEL_GROUP = group
     # DeepSpeedConfig otherwise counts world / sp copies of the model, one per stage of every pipeline.
-    sp_mpu.get_data_parallel_world_size = lambda: layout.num_pipelines
+    sp_mpu.get_data_parallel_world_size = _data_parallel_world_size
     _register_independent_expert_groups(ep_size, world_size, topology.ep_groups(world_size, ep_size, gpus_per_node))
     ds_groups.mpu = sp_mpu
     return sp_result(sp_mpu)

@@ -57,7 +57,8 @@ SCENARIOS = dict(
     unsplit=_scenario(split=False),
     oversized=_scenario(),
     bucketed=_scenario(bucket=LARGE),
-    one_chunk=_scenario(chunk=None),
+    unchunked=_scenario(chunk=None),
+    small_chunks=_scenario(chunk=8),
     outstanding=_scenario(requests=OUTSTANDING),
     bf16=_scenario(fp32=False),
     bf16_bucketed=_scenario(fp32=False, bucket=LARGE),
@@ -66,7 +67,7 @@ SCENARIOS = dict(
     inject_bf16=_scenario(inject=True, fp32=False),
     inject_bf16_bucketed=_scenario(inject=True, fp32=False, bucket=LARGE),
 )
-SPLIT_FP32 = ["oversized", "bucketed", "one_chunk", "outstanding"]
+SPLIT_FP32 = ["oversized", "bucketed", "unchunked", "small_chunks", "outstanding"]
 
 
 class _Net(nn.Module):
@@ -98,9 +99,14 @@ def _routes(pack, rank, tokens, generator):
     return torch.stack([ids[torch.randperm(len(ids), generator=generator)[:TOPK]] for _ in range(tokens)])[None]
 
 
+def _tokens(pack, rank):
+    """Around one chunk of 16, so that chunk counts differ between copies in one call and between calls of one copy."""
+    return 12 + 3 * ((rank + pack) % 5)
+
+
 def _inputs(pack, rank):
     generator = torch.Generator().manual_seed(100 * pack + rank)
-    tokens = 12 + 3 * ((rank + pack) % 5)
+    tokens = _tokens(pack, rank)
     x, cotangent = (virtual._wide((1, tokens, DIM), generator) for _ in range(2))
     return x, [_routes(pack, rank, tokens, generator) for _ in range(LAYERS)], cotangent
 
@@ -298,8 +304,8 @@ def _bounds(unsplit):
     An expert has at most one term per token; joining expert calls, copies and packs adds zeros and partial sums, one
     per chunk, virtual host, copy and pack at most. ZeRO divides every term by the eight data-parallel ranks, exactly.
     """
-    tokens = sum(12 + 3 * ((rank + pack) % 5) for rank in range(WORLD) for pack in range(PACKS))
-    terms = tokens + PACKS * WORLD * (2 + 1 + 1)
+    tokens = sum(_tokens(pack, rank) for rank in range(WORLD) for pack in range(PACKS))
+    terms = tokens + PACKS * WORLD * (3 + 1 + 1)
     return {
         name: 2 * terms * 2.0**-24 * scale / WORLD for name, scale in _by_expert(unsplit, "scales", add=True).items()
     }
@@ -324,6 +330,18 @@ def test_outputs_and_dense_gradients_are_the_unsplit_runs(runs, name):
         for param, grad in reference["grads"].items():
             if ".experts." not in param and SCENARIOS[name]["bucket"] == SCENARIOS["unsplit"]["bucket"]:
                 assert grad.dtype == torch.float32 and torch.equal(ours["grads"][param], grad), param
+
+
+@pytest.mark.parametrize("chunk, counts", [(16, {1, 2}), (8, {2, 3})])
+def test_the_runs_mix_chunk_counts(chunk, counts):
+    """The count is agreed within an expert group. Both differences below occur in the chunked split runs."""
+    ep = virtual.GPUS
+    agreed = [
+        [max(-(-_tokens(pack, rank) // chunk) for rank in range(first, first + ep)) for first in range(0, WORLD, ep)]
+        for pack in range(PACKS)
+    ]
+    assert any(set(copies) == counts for copies in agreed)  # in one call
+    assert all(set(calls) == counts for calls in zip(*agreed))  # of one copy over the calls
 
 
 @pytest.mark.parametrize("name", SPLIT_FP32)

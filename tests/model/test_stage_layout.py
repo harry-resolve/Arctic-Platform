@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -106,6 +107,7 @@ class StageWorld(SubstituteCollectives):
         super().install(monkeypatch)
         self.sp_mpu = type("Mpu", (), {})()
         self.sp_mpu.get_sequence_parallel_group = lambda: self.sp_mpu._SEQUENCE_PARALLEL_GROUP
+        self.sp_mpu.get_sequence_data_parallel_group = lambda: self.sp_mpu._SEQUENCE_DATA_PARALLEL_GROUP
         self.sp_mpu.get_sequence_parallel_world_size = lambda: len(self.sp_mpu._SEQUENCE_PARALLEL_GROUP.ranks)
         self.sp_mpu.get_sequence_parallel_rank = lambda: self.sp_mpu._SEQUENCE_PARALLEL_GROUP.ranks.index(self.rank)
         monkeypatch.setattr(parallel_groups, "sp_mpu", self.sp_mpu)
@@ -142,6 +144,18 @@ def test_registered_groups(world, sp, ep, node, num_stages, copies, ep_group_lay
     assert calls.count(calls[0]) == world
     # Four families of groups, each covering every rank exactly once.
     assert sorted(rank for ranks in calls[0] for rank in ranks) == sorted(list(range(world)) * 4)
+
+
+def test_the_data_parallel_size_follows_a_later_mesh_without_stages(monkeypatch):
+    _switch_on(monkeypatch, 2)
+    world = StageWorld(32, 0, {peer: peer % 8 for peer in range(32)})
+    with monkeypatch.context() as patched:
+        world.install(patched)
+        setup_parallel_groups(8, 8, 32, 8)
+        patched.setattr(parallel_groups.dist, "get_world_size", lambda group: len(group.ranks))
+        assert world.sp_mpu.get_data_parallel_world_size() == 2
+        world.sp_mpu._SEQUENCE_DATA_PARALLEL_GROUP = SimpleNamespace(ranks=list(range(32)))
+        assert world.sp_mpu.get_data_parallel_world_size() == 4
 
 
 def test_the_replica_check_refuses_copies_from_other_stages(monkeypatch):
