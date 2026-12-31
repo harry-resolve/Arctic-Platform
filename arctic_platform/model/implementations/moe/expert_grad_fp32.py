@@ -24,10 +24,11 @@ expert with FP32 output and adds it to ``param._arctic_fp32_grad`` (the paramete
   complete when the parameter's hooks and its ``AccumulateGrad`` run. The forward stores nothing on the parameter, so
   a checkpoint's recompute adds nothing.
 - The consumer deletes the attribute. One left by an earlier backward raises at the next contribution. A backward that
-  fails can leave some: whoever catches the error and goes on with the same parameters, as a restore in place does,
-  calls ``discard`` on them first.
-- The consumer takes the tensor in place of the whole gradient, so a tensor hook on the weight (``register_hook``),
-  which could change that gradient, raises. Post-accumulate hooks may be there: ZeRO's are.
+  fails can leave some: whoever catches the error and goes on with the same parameters calls ``discard`` on them
+  first. That is not enough to retry with the same ZeRO optimizer: a bucket that the failed
+  backward queued stays queued. Build a new engine.
+- The consumer takes the tensor in place of the whole gradient, so a tensor hook on the weight or on a view of it
+  (``register_hook``), which could change that gradient, raises. Post-accumulate hooks may be there: ZeRO's are.
 - A recompute that gives the experts other row counts than the forward did raises before anything is stored.
 - A weight that is a view of the parameter names it in the attribute ``EXPERT_SLICE_ATTR``. An unnamed one raises.
 
@@ -91,6 +92,8 @@ def _source(weight: torch.Tensor) -> tuple[nn.Parameter, int]:
 
 def discard(params: Iterable[nn.Parameter]) -> None:
     """Drop the FP32 gradients that a failed backward left on ``params``, so that the next backward can run."""
+    if torch._C._current_graph_task_id() != -1:  # a contribution of the outer backward could be among them
+        raise RuntimeError("discard only after the outermost backward has ended")
     for param in params:
         if hasattr(param, GRAD_ATTR):
             delattr(param, GRAD_ATTR)
@@ -136,6 +139,7 @@ class Fp32GradSink:
 
     def __init__(self, weight: torch.Tensor, counts: Sequence[int]):
         self.param, self.first_expert = _source(weight)
+        self.weight = weight  # the parameter, or a view of it with hooks of its own
         self.counts = counts
         # On the host, for the backward node to save: a checkpoint gives the node its recompute's counts instead.
         self.saved_counts = torch.tensor(counts, dtype=torch.int64, device="cpu")
@@ -169,10 +173,13 @@ class Fp32GradSink:
                 f"{list(self.counts)}: its rows belong to other experts than the gradients do (the recompute must "
                 "replay the routing)"
             )
-        if self.param._backward_hooks:  # looked up here: a hook may be registered after the forward
+        if (
+            self.param._backward_hooks or self.weight._backward_hooks
+        ):  # looked up here: a hook may be registered after the forward
             raise RuntimeError(
-                f"{ENV}=1: a {tuple(self.param.shape)} expert parameter has a tensor hook, which can change its "
-                f"gradient, but {GRAD_ATTR} is used in place of that gradient: remove the hook or unset the switch"
+                f"{ENV}=1: a {tuple(self.param.shape)} expert parameter, or a view of it, has a tensor hook, which can"
+                f" change its gradient, but {GRAD_ATTR} is used in place of that gradient: remove the hook or unset"
+                " the switch"
             )
         total = self._total(grad_out.device)
         start = 0
