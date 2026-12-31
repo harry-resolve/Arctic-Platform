@@ -174,7 +174,16 @@ def _pack(name: str, index: int, replica: int, sp_rank: int) -> dict:
     return kwargs, torch.randn(1, total, HIDDEN, generator=generator)[:, part]
 
 
-def _run(model, packs: list, order: list[str], callback) -> dict:
+def _rows_on_the_module(attention, args, kwargs):
+    from arctic_platform.model.implementations.glm53 import context_parallel as cp
+
+    rows = kwargs.pop("packed_rows")
+    setattr(attention, cp._GLOBAL_CU_SEQLENS, rows.cu_seqlens)
+    setattr(attention, cp._KDA_CHAIN_SLICE, rows.chain_slice)
+    return args, kwargs
+
+
+def _run(model, packs: list, order: list[str], callback, poison: bool = True) -> dict:
     """Runs ``order``; per pack the output, the input's gradient and every parameter's gradient."""
     from arctic_platform.model.implementations.glm53 import context_parallel as cp
 
@@ -189,7 +198,9 @@ def _run(model, packs: list, order: list[str], callback) -> dict:
             output = backbone(**{**kwargs, "inputs_embeds": leaf}).last_hidden_state
             live[index] = leaf, output
             continue
-        for layer in backbone.layers:  # nothing may read what a caller or another pack left on the modules
+        for layer in (
+            backbone.layers if poison else ()
+        ):  # nothing may read what a caller or another pack left on the modules
             setattr(layer.self_attn, cp._GLOBAL_CU_SEQLENS, torch.tensor([0, 3, 4, 2 * LENGTH], dtype=torch.int32))
             setattr(layer.self_attn, cp._KDA_CHAIN_SLICE, "stale")
         model.zero_grad(set_to_none=True)
@@ -197,7 +208,7 @@ def _run(model, packs: list, order: list[str], callback) -> dict:
         output.backward(cotangent)
         gradients = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
         results[index] = dict(output=output.detach().clone(), leaf=leaf.grad.clone(), gradients=gradients)
-        for layer in backbone.layers:
+        for layer in backbone.layers if poison else ():
             delattr(layer.self_attn, cp._GLOBAL_CU_SEQLENS)
             delattr(layer.self_attn, cp._KDA_CHAIN_SLICE)
     return results
@@ -224,6 +235,14 @@ def _case(rank: int, chained: bool, groups) -> dict:
             out[name] = _run(model, packs, order, callback)
             out[name, "counts"] = [counts.clone() for _, counts in callback._layers]
             out[name, "chained"] = calls.call_count - before
+        # One pack at a time, with the rows on the attention modules instead of in the layer's arguments.
+        hooks = [
+            layer.self_attn.register_forward_pre_hook(_rows_on_the_module, with_kwargs=True)
+            for layer in model.model.language_model.layers
+        ]
+        out["attributes"] = _run(model, packs, alone_order, callback, poison=False)
+        for hook in hooks:
+            hook.remove()
     out["frame lookup failed"] = combine_replay._frame_lookup_failed
     out["outside a frame"] = any(moe.combine_replay._outside is not None for moe in moes)
     out["left"] = sum(len(queue) for moe in moes for queue in moe.combine_replay._by_forward.values())
@@ -291,6 +310,19 @@ def test_a_pack_gives_the_same_bits_among_others(ranks, pack, chained):
         assert alone["leaf"].any() and together["gradients"].keys() == alone["gradients"].keys()
         for name, gradient in alone["gradients"].items():
             assert torch.equal(together["gradients"][name], gradient), name
+
+
+@pytest.mark.parametrize("chained", [False, True])
+@pytest.mark.parametrize("pack", PACKS)
+def test_one_pack_at_a_time_equals_rows_read_from_the_modules(ranks, pack, chained):
+    index = list(PACKS).index(pack)
+    for result in ranks:
+        argument, attribute = result[chained]["alone"][index], result[chained]["attributes"][index]
+        assert torch.equal(argument["output"], attribute["output"])
+        assert torch.equal(argument["leaf"], attribute["leaf"])
+        assert argument["gradients"].keys() == attribute["gradients"].keys()
+        for name, gradient in attribute["gradients"].items():
+            assert torch.equal(argument["gradients"][name], gradient), name
 
 
 def test_the_packs_use_and_skip_the_chain(ranks):
