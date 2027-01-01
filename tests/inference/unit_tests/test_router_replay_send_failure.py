@@ -9,12 +9,15 @@ filled, in posted order, or until the communicator is aborted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import socket
 import threading
 import time
 from collections import defaultdict, deque
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from vllm.distributed.utils import StatelessProcessGroup
@@ -27,6 +30,7 @@ from arctic_platform.inference.server.router_replay import (
     RouterReplayGroup,
     all2all,
 )
+from arctic_platform.inference.server.router_replay.cache import ChunkedCapture
 from arctic_platform.inference.server.scheduler import Scheduler
 from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
@@ -58,7 +62,7 @@ class _Comm:
         self.trace.append(("group_start",))
         self._out, self._in = [], []
 
-    def send(self, tensor, dst):
+    def send(self, tensor, dst, stream=None):
         if not self.disabled:
             self.trace.append(("send", dst, tensor.numel()))
             self._out.append((dst, _Msg(tensor.clone())))
@@ -159,6 +163,12 @@ def _rx():
 
 
 @pytest.fixture(autouse=True)
+def _switch_off(monkeypatch):
+    monkeypatch.delenv(all2all.STAGGER_ROUNDS_ENV, raising=False)
+    monkeypatch.delenv(all2all.CHECK_CONTENT_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _cpu_stream(monkeypatch):
     # The receive path synchronizes the CUDA stream; the fake communicator blocks in group_end instead.
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: SimpleNamespace(synchronize=lambda: None))
@@ -213,6 +223,66 @@ def test_healthy_exchange_runs_the_same_nccl_calls_and_moves_the_same_bytes():
     assert len(txs[2]) == len(txs[3]) == 0  # consumed, as before
 
 
+@pytest.mark.parametrize("missing", [False, True], ids=["complete", "missing capture"])
+@pytest.mark.parametrize("discard", [False, True])
+@pytest.mark.parametrize("switched_on", [(), (0, 1, 2, 3), tuple(range(7))], ids=["off", "receivers only", "on"])
+@pytest.mark.parametrize("checked", [False, True], ids=["", "content checked"])
+def test_staged_exchange_lands_every_capture_whichever_ranks_stagger_their_rounds(
+    monkeypatch, caplog, checked, switched_on, discard, missing,
+):
+    """Ranks that derived different rounds would block each other here, as they would in NCCL."""
+    caplog.set_level("INFO")
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, device=None, **k: empty(*a, **k))  # the cuda buffers
+    done = SimpleNamespace(record=lambda *a: None, synchronize=lambda: None, wait_event=lambda event: None)
+    for name in ("Stream", "Event", "current_stream"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **k: done)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(all2all, "_pinned_host_buffer", lambda nbytes: torch.zeros(nbytes, dtype=torch.uint8))
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 1 << 30)
+    roles = ["receiver"] * 4 + ["sender"] * 3
+    groups = _groups(roles, _Net(), store_timeout_s=30)
+    captures = {f"{r}{s}{i}": 12 * r + 4 * s + i for r in range(4) for s in range(3) for i in range(4)}
+    txs = {4 + s: _tx(**{sid: value for sid, value in captures.items() if sid[1] == str(s)}) for s in range(3)}
+    rxs = {rank: _rx() for rank in range(4)}
+    needed = {rank: [f"rr1:{sid}" for sid in captures if sid[0] == str(rank)] for rank in range(4)}
+    if missing:
+        needed[2].insert(3, "rr1:gone")
+    for rank, group in enumerate(groups):
+        group.stagger_rounds = rank in switched_on
+        group.check_content = checked
+        # A host cache behind a CUDA communicator advertises its budget: two captures per round.
+        group.device, group.staging_bytes = torch.device("cuda:0"), 32
+
+    def calls(allow_missing):
+        return {
+            **{r: lambda r=r: groups[r].recv(
+                rxs[r], needed_sample_ids=needed[r], discard=discard, allow_missing=allow_missing) for r in range(4)},
+            **{r: lambda r=r: groups[r].send(txs[r]) for r in range(4, 7)},
+        }
+
+    if missing:
+        outcomes, _ = _run_all(calls(allow_missing=False), timeout_s=10)
+        assert {str(error) for _, error in outcomes.values()} == {
+            "router-replay missing for 1 sample_id(s): ['rr1:gone']"
+        }
+        assert all(group.nccl.trace == [] for group in groups)
+    outcomes, _ = _run_all(calls(allow_missing=missing), timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(7), "ok")
+    assert outcomes[2][1]["dropped_sample_ids"] == (["rr1:gone"] if missing else [])
+    assert caplog.text.count("content check passed for 16 op(s) to 4 receiver(s)") == (3 if checked else 0)
+    for sid, value in captures.items():
+        assert torch.equal(rxs[int(sid[0])].pop(f"rr1:{sid}"), torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
+    assert [len(tx) for tx in txs.values()] == ([0, 0, 0] if discard else [16, 16, 16])
+    assert len({group.stats()["n_rounds"] for group in groups}) == 1
+    first_round = groups[4].nccl.trace[1:groups[4].nccl.trace.index(("group_end",))]
+    # Two captures to receiver 0 in plan order; to two receivers when every rank staggers and none discards.
+    assert len({dst for _, dst, _ in first_round}) == (2 if len(switched_on) == 7 and not discard else 1)
+
+
 def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_next_one_rebuilds(rebuilt):
     net = _Net()
     groups, txs, _, calls = _four_ranks(net, store_timeout_s=30, comms={3: _Comm(net, 3, fail=NCCL_LAUNCH_OOM)})
@@ -244,6 +314,209 @@ def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_n
     assert all(group.nccl is rebuilt.built[rank] for rank, group in enumerate(groups))
     assert torch.equal(rxs[0].pop("rr1:c"), torch.full(CAPTURE_SHAPE, 3, dtype=torch.uint8))
     assert [group.stats()["n_comm_rebuilds"] for group in groups] == [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("sliced", [True, False], ids=["slice", "whole capture"])
+def test_a_capture_that_arrives_shorter_than_asked_fails_the_exchange(monkeypatch, sliced):
+    """Its missing positions would otherwise read as expert 0."""
+    compute = all2all._compute_plan
+
+    def one_position_short(manifests):
+        plan, missing = compute(manifests)
+        return [
+            dataclasses.replace(op, token_range=(0, op.transfer_shape[0] - 1)) if op.sample_id == "rr1:a" else op
+            for op in plan
+        ], missing
+
+    groups, txs, rxs, calls = _four_ranks(_Net(), store_timeout_s=30)
+    # A request past either end of the capture (position 4 is the row's last token, which has none) is not a short arrival.
+    ranges = {"rr1:c": tuple(np.array([5, 8], dtype=np.uint32)), "rr1:a": (-1, 3)} if sliced else None
+    calls[0] = lambda: groups[0].recv(rxs[0], needed_sample_ids=["rr1:c", "rr1:a"], token_ranges=ranges)
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+
+    for sid, value in dict(a=1, b=2, c=3, d=4).items():
+        txs[2 if sid in "ab" else 3].put(f"rr1:{sid}", torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
+    monkeypatch.setattr(all2all, "_compute_plan", one_position_short)
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    kind, error = outcomes[0]
+    assert kind == "error" and isinstance(error, RouterReplayExchangeError)
+    assert f"rr1:a holds {2 if sliced else 3} of {3 if sliced else 4} positions" in str(error)
+
+
+class _CorruptingComm(_Comm):
+    """The last message arrives with the right length and its first byte changed."""
+
+    def group_end(self):
+        super().group_end()
+        self._in[-1][1].view(-1)[0] += 1
+
+
+@pytest.mark.parametrize("checked", [True, False])
+def test_the_content_check_fails_the_exchange_when_the_right_length_arrives_with_other_bytes(checked):
+    net = _Net()
+    groups, txs, rxs, calls = _four_ranks(net, store_timeout_s=30, comms={0: _CorruptingComm(net, 0)})
+    for group in groups:
+        group.check_content = checked
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    if not checked:  # what the check is for: nothing else sees it
+        assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+        return
+    for rank in (0, 2, 3):  # receiver 1's captures were whole, so it may have returned already
+        kind, error = outcomes[rank]
+        assert kind == "error" and "1 capture(s) from rank 2 arrived with other content" in str(error)
+    # Nothing is discarded, though the receivers asked for it: not even by rank 3, whose captures all arrived whole.
+    assert len(txs[2]) == len(txs[3]) == 2
+
+
+def test_a_retry_after_a_failed_content_check_does_not_read_the_failed_exchanges_digests(monkeypatch, rebuilt):
+    groups, txs, rxs, calls = _four_ranks(rebuilt.net, store_timeout_s=30, comms={0: _CorruptingComm(rebuilt.net, 0)})
+    keys, check_sent = [], RouterReplayGroup._check_sent
+
+    def recorded(group, key, plan, snapshot):
+        keys.extend(f"{key}/{group.rank}/{receiver}" for receiver in (0, 1))
+        check_sent(group, key, plan, snapshot)
+
+    monkeypatch.setattr(RouterReplayGroup, "_check_sent", recorded)
+    for group in groups:
+        group.check_content = True
+    outcomes, _ = _run_all(calls, timeout_s=10)
+    assert "arrived with other content" in str(outcomes[0][1])
+    failed, keys[:] = list(keys), []
+    assert all(groups[0].pg.store.check([key]) for key in failed)  # left behind: deleting could block a late reader
+    for sid, value in dict(a=5, b=6, c=7, d=8).items():  # the same ids with other content
+        txs[2 if sid in "ab" else 3].put(f"rr1:{sid}", torch.full(CAPTURE_SHAPE, value, dtype=torch.uint8))
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+    assert torch.equal(rxs[0].pop("rr1:a"), torch.full(CAPTURE_SHAPE, 5, dtype=torch.uint8))
+    assert len(keys) == len(failed) == 4 and not set(keys) & set(failed)
+    assert not any(groups[0].pg.store.check([key]) for key in keys)
+
+
+def test_digest_keys_differ_when_only_rank_0s_manifest_is_left_from_an_earlier_exchange():
+    """As a rank sees it whose earlier gather timed out."""
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=30)
+    for group in groups:
+        group.check_content = True
+    old = groups[0]._build_recv_manifest(["rr1:a"])
+
+    def digest_key():
+        mine = groups[1]._build_send_manifest(_tx(a=1).snapshot())
+        groups[1].pg = SimpleNamespace(all_gather_obj=lambda obj: [old, obj], store=None)
+        return groups[1]._exchange_manifest(mine)[-1]
+
+    assert digest_key() != digest_key()
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_the_content_check_waits_for_the_copies_into_a_host_cache(monkeypatch, corrupt):
+    """Before the stream is synchronized the cache still shows other bytes than it will hold."""
+    pending = []
+
+    class LateCopies(RouterReplayCacheRX):
+        def put(self, sample_id, value):
+            landed = value.clone()
+            if corrupt:
+                landed.view(-1)[0] += 1
+            shown = value.clone() if corrupt else torch.zeros_like(value)
+            super().put(sample_id, shown)
+            pending.append((self.get(sample_id).chunks[0], landed))
+
+    def synchronize():
+        while pending:
+            held, landed = pending.pop()
+            held.copy_(landed)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: SimpleNamespace(synchronize=synchronize))
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=30)
+    for group in groups:
+        group.check_content = True
+    rx = LateCopies(device=torch.device("cpu"), max_bytes=1 << 20)
+
+    outcomes, _ = _run_all({
+        0: lambda: groups[0].recv(rx, needed_sample_ids=["rr1:a", "rr1:b"]),
+        1: lambda: groups[1].send(_tx(a=1, b=2)),
+    }, timeout_s=10)
+
+    assert [kind for kind, _ in outcomes.values()] == ["error" if corrupt else "ok"] * 2
+
+
+def test_the_content_check_stops_at_the_deadline(monkeypatch):
+    digest, hashed = all2all._digest, []
+
+    def slow(*args):
+        hashed.append(threading.current_thread())
+        time.sleep(0.5)
+        return digest(*args)
+
+    monkeypatch.setattr(all2all, "_digest", slow)
+    groups = _groups(["receiver", "sender"], _Net(), store_timeout_s=2)
+    for group in groups:
+        group.check_content = True
+    sids = [f"s{i}" for i in range(20)]  # 10 s of hashing against a 2 s deadline
+
+    outcomes, ended_at = _run_all({
+        0: lambda: groups[0].recv(_rx(), needed_sample_ids=[f"rr1:{sid}" for sid in sids]),
+        1: lambda: groups[1].send(_tx(**{sid: i for i, sid in enumerate(sids)})),
+    }, timeout_s=9)
+
+    assert all(isinstance(error, RouterReplayExchangeError) for _, error in outcomes.values())
+    assert max(ended_at.values()) < 6 and len(hashed) < 20
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.uint16])
+def test_the_content_check_passes_slices_of_chunked_captures(caplog, dtype):
+    groups = _groups(["receiver", "receiver", "sender"], _Net(), store_timeout_s=30)
+    tx, rxs = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20), {0: _rx(), 1: _rx()}
+    whole = torch.arange(24).to(dtype).reshape(6, 2, 2)
+    tx.put("rr1:turn1", whole[:2])
+    tx.put("rr1:a", whole[2:], prefix=tx.get("rr1:turn1"))
+    ranges = {0: (1, 5), 1: (6, 9)}  # across the chunks, and past the end: an empty slice
+    for group in groups:
+        group.check_content = True
+    caplog.set_level("INFO")
+
+    outcomes, _ = _run_all({
+        **{r: lambda r=r: groups[r].recv(
+            rxs[r], needed_sample_ids=["rr1:a"], discard=False, token_ranges={"rr1:a": ranges[r]}) for r in (0, 1)},
+        2: lambda: groups[2].send(tx),
+    }, timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(3), "ok")
+    assert torch.equal(rxs[0].pop("rr1:a"), whole[1:5]) and rxs[1].pop("rr1:a").shape[0] == 0
+    assert "content check passed for 2 op(s) to 2 receiver(s)" in caplog.text
+
+
+def test_a_digest_depends_on_the_bytes_and_not_on_chunks_or_strides():
+    whole = torch.arange(12).to(torch.uint16).reshape(6, 2, 1)
+    odd = whole.as_strided((6, 2, 1), (2, 1, 2))  # contiguous, though its last stride is not 1
+    single = torch.tensor([[[7]]], dtype=torch.uint16)
+    assert all2all._digest(ChunkedCapture((single,)), 0, 1) == all2all._digest(
+        ChunkedCapture((single.as_strided((1, 1, 1), (1, 4, 4)),)), 0, 1)
+
+    digests = {
+        all2all._digest(ChunkedCapture(chunks), 1, 5) for chunks in ((whole,), (odd,), (whole[:2], whole[2:]))
+    }
+
+    assert len(digests) == 1
+    assert all2all._digest(ChunkedCapture((whole,)), 0, 4) not in digests
+
+
+def test_the_content_check_needs_every_rank(caplog):
+    groups, _, _, calls = _four_ranks(_Net(), store_timeout_s=30)
+    for group in groups[:3]:
+        group.check_content = True
+
+    outcomes, _ = _run_all(calls, timeout_s=10)
+
+    assert {rank: kind for rank, (kind, _) in outcomes.items()} == dict.fromkeys(range(4), "ok")
+    assert "content NOT checked; ranks [3] run without the check" in caplog.text
 
 
 def test_a_rank_stuck_inside_group_end_cannot_hold_its_peers_past_the_deadline():
