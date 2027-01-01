@@ -87,6 +87,11 @@ class _Event:
         SIM.run_until(self.upto)
 
 
+@pytest.fixture(autouse=True)
+def _switch_off(monkeypatch):
+    monkeypatch.delenv(all2all.STAGGER_ROUNDS_ENV, raising=False)
+
+
 @pytest.fixture
 def sim(monkeypatch):
     global SIM
