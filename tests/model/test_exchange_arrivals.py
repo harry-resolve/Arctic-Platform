@@ -34,10 +34,16 @@ from tests.model.test_glm53_fp32_math import _import_ep_backend
 from tests.model.test_phase_timer import _call
 from tests.model.test_phase_timer import _cpu_kernels  # noqa: F401  autouse: CPU stand-ins, timers restarted
 from tests.model.test_phase_timer import _Engine
-from tests.model.test_phase_timer import fake_cuda
 
 WORLD = 4
 LATE = 2
+
+
+def fake_cuda(monkeypatch) -> None:
+    """The timers' stand-in with the calls that only this module makes."""
+    syncs = timers.fake_cuda(monkeypatch)
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", lambda self: syncs.append(1), raising=False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: types.SimpleNamespace(stream_id=7))
 
 
 @pytest.fixture(autouse=True)
@@ -96,10 +102,11 @@ def test_a_malformed_or_unbounded_switch_is_refused(monkeypatch, text):
 class _Reducer:
     """DeepSpeed's names on the way of a gradient reduce."""
 
-    dp_process_group = None
+    def __init__(self, group=None):
+        self.dp_process_group = group
 
     def allreduce_bucket(self, bucket, communication_data_type, rank=None, log=None, divide=True, process_group=None):
-        dist.all_reduce(bucket)
+        dist.all_reduce(bucket, group=self.dp_process_group)
         return bucket
 
 
@@ -114,13 +121,11 @@ def test_a_call_that_is_not_selected_is_left_alone(monkeypatch, caplog):
 
 
 @pytest.fixture
-def one_rank(tmp_path):
-    if dist.is_initialized():  # another test module's, of this one process
-        yield
-        return
-    dist.init_process_group("gloo", init_method=f"file://{tmp_path}/store", rank=0, world_size=1)
-    yield
-    dist.destroy_process_group()
+def one_rank(single_rank_group):
+    """A group of this process that takes CPU tensors: with a GPU, the default one is on NCCL and doesn't."""
+    group = dist.new_group([0], backend="gloo")
+    yield group
+    dist.destroy_process_group(group)
 
 
 @pytest.mark.parametrize("cuda", [False, True])
@@ -130,8 +135,8 @@ def test_a_selected_call_logs_its_exchanges_and_changes_no_value(monkeypatch, ca
 
     def reducing():
         engine = _Engine()
-        engine.optimizer.dp_process_group = None
-        engine.optimizer.allreduce_bucket = _Reducer().allreduce_bucket
+        engine.optimizer.dp_process_group = one_rank
+        engine.optimizer.allreduce_bucket = _Reducer(one_rank).allreduce_bucket
         engine.optimizer.reduce_ipg_grads = lambda: engine.optimizer.allreduce_bucket(torch.ones(3), torch.float32)
         return engine
 
@@ -141,9 +146,7 @@ def test_a_selected_call_logs_its_exchanges_and_changes_no_value(monkeypatch, ca
     engine = reducing()
     _record(monkeypatch, "1", optimizer=engine.optimizer)
     if cuda:
-        syncs = fake_cuda(monkeypatch)
-        monkeypatch.setattr(torch.cuda.Event, "synchronize", lambda self: syncs.append(1), raising=False)
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda: types.SimpleNamespace(stream_id=7))
+        fake_cuda(monkeypatch)
     results = [_call(engine) for _ in range(3)]
 
     for result in results:
@@ -243,7 +246,7 @@ def test_the_real_exchanges_are_marked_and_unchanged(monkeypatch, caplog):
     assert moe == [(name, [0, 2]) for name in (*names, "moe_grad_wait")]
 
 
-def test_a_reduce_passes_through_unchanged(monkeypatch, one_rank):
+def test_a_reduce_passes_through_unchanged(monkeypatch, single_rank_group):
     seen = []
 
     class Reducer(_Reducer):
@@ -366,12 +369,20 @@ def _recorded(count: int) -> ea.Arrivals:
     return arrivals
 
 
+@pytest.mark.parametrize("clock", ["host", "events"])
 @pytest.mark.parametrize("count", [0, 1, 3000])
-def test_long_calls_take_several_bounded_lines_that_add_up(monkeypatch, caplog, count):
+def test_long_calls_take_several_bounded_lines_that_add_up(monkeypatch, caplog, count, clock):
+    """Each reading of the clock is one tick after the last, and a fake event reads it one tick after its host stamp: an
+    exchange takes two ticks, and its lead is that tick and the one from the anchor's event to the host's ``now``."""
     ticks = iter(range(10**6))
     monkeypatch.setattr(time, "perf_counter", lambda: next(ticks) * 0.123456789)
+    if clock == "events":
+        fake_cuda(monkeypatch)
+    else:
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     arrivals = _recorded(count)
-    starts = [row[1] for row in arrivals.rows]
+    starts = [row[1] if clock == "host" else row[2].at for row in arrivals.rows]
+    held, lead = (123457, 0) if clock == "host" else (246914, 246914)
     arrivals.log(4, 9)
     raw = [r.getMessage() for r in caplog.records]
     assert all(len(message) <= ea.MAX_LINE for message in raw)
@@ -384,7 +395,33 @@ def test_long_calls_take_several_bounded_lines_that_add_up(monkeypatch, caplog, 
         assert all(
             abs(row[2] - rows[0][2] - (at - starts[0]) * 1e6) <= 1 for row, at in zip(rows, starts, strict=True)
         )
-        assert {row[3] for row in rows} == {123457} and {row[4] for row in rows} == {0}
+        assert {row[3] for row in rows} == {held} and {row[4] for row in rows} == {lead}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU: times a real stream with CUDA events")
+def test_on_a_gpu_the_events_time_the_stream_and_not_the_host(monkeypatch, caplog, one_rank):
+    """The line against the recorder's events, other events around the work, and the host's times, all of one call."""
+    matrix = torch.ones(4096, 4096, device="cuda")
+    first, last = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    _record(monkeypatch, "0")
+    phase_timer.begin_call()
+    with ea.at("busy", one_rank):
+        first.record()
+        torch.mm(matrix, matrix)
+        last.record()
+    with ea.at("next", one_rank):
+        pass
+    (_, issued, start, end, _), (_, next_issued, next_start, next_end, _) = ea._RECORDER.rows
+    phase_timer.end_call()
+    (line,) = _messages(caplog, ea.PREFIX)
+    busy, following = _rows([line])
+    assert (busy[0], following[0]) == ("busy", "next") and line["groups"] == [[0]] and line["lost"] == 0
+    gap = start.elapsed_time(next_start) * 1000
+    assert 10 < first.elapsed_time(last) * 1000 <= busy[3] + 10
+    assert abs(busy[3] - start.elapsed_time(end) * 1000) <= 1
+    assert abs(following[3] - next_start.elapsed_time(next_end) * 1000) <= 1
+    assert abs(following[2] - busy[2] - gap) <= 10
+    assert abs(following[4] - busy[4] - (gap - (next_issued - issued) * 1e6)) <= 10
 
 
 def test_only_the_end_of_a_call_is_ever_lost(monkeypatch, caplog):
@@ -409,7 +446,7 @@ def test_the_modules_own_errors_end_the_record_and_not_the_call(monkeypatch, cap
     phase_timer.begin_call()
     value = torch.ones(2)
     with ea.at("one"):
-        dist.all_reduce(value)
+        dist.all_reduce(value, group=one_rank)
     with pytest.raises(TypeError):  # the collective's own error still reaches its caller
         with ea.at("one"):
             dist.all_reduce(value, nonsense=1)
