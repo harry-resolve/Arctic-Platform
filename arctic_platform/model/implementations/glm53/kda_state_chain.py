@@ -40,6 +40,8 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
+from arctic_platform.debug import exchange_arrivals
+
 STATE_CHAIN_ENV = "ARCTIC_GLM53_KDA_STATE_CHAIN"
 CHUNK = 64
 _HALO = 3  # previous inputs one output of the width-4 convolution reads
@@ -220,12 +222,16 @@ class _Messages:
 
     def send(self, tensors: list[torch.Tensor], offset: int) -> None:
         packed = torch.cat([t.contiguous().flatten().view(torch.uint8) for t in tensors])
-        self.sends.append((dist.isend(packed, self.line.peer(offset), group=self.line.group), packed))
+        peer = self.line.peer(offset)
+        with exchange_arrivals.at("kda_state_send", to=peer):
+            self.sends.append((dist.isend(packed, peer, group=self.line.group), packed))
 
     def receive(self, like: list[tuple[torch.Size, torch.dtype]], offset: int, device) -> list[torch.Tensor]:
         sizes = [torch.Size(shape).numel() * dtype.itemsize for shape, dtype in like]
         packed = torch.empty(sum(sizes), dtype=torch.uint8, device=device)
-        dist.irecv(packed, self.line.peer(offset), group=self.line.group).wait()
+        peer = self.line.peer(offset)
+        with exchange_arrivals.at("kda_state_receive", source=peer):
+            dist.irecv(packed, peer, group=self.line.group).wait()
         # clone: a view as a wider dtype needs an aligned start
         return [
             piece.clone().view(dtype).view(shape)
@@ -426,7 +432,8 @@ class _SumOverSlices(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gradient):
         gradient = gradient.contiguous().clone()
-        dist.all_reduce(gradient, group=ctx.line.group)
+        with exchange_arrivals.at("kda_conv_grad", ctx.line.group):
+            dist.all_reduce(gradient, group=ctx.line.group)
         return (gradient if ctx.line.rank == 0 else torch.zeros_like(gradient)).to(ctx.dtype), None
 
 
@@ -443,8 +450,9 @@ def _swap_edges(line: Slice, x: torch.Tensor, *, forward: bool) -> tuple[torch.T
         if peer is not None and receives:
             operations.append(dist.P2POp(dist.irecv, buffer.view(torch.uint8), peer, group=line.group))
         received.append(buffer if peer is not None and receives else None)
-    for work in dist.batch_isend_irecv(operations):
-        work.wait()
+    with exchange_arrivals.at("kda_edges", line.group):  # with the neighbours only
+        for work in dist.batch_isend_irecv(operations):
+            work.wait()
     ahead, behind = received
     return behind, ahead
 

@@ -404,6 +404,7 @@ def test_profiled_expert_exchanges_return_the_same_values_and_gradients(monkeypa
     ep = _import_ep_backend(backend)
     event = types.SimpleNamespace(current_stream_wait=lambda: None)
     buffer = types.SimpleNamespace(
+        group="ep",
         combine=lambda x, handle, topk_weights=None, **_: (x * 2, topk_weights, event),
         dispatch=lambda x, handle, **_: (x * 3, None, None, None, None, event),
     )

@@ -28,6 +28,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.debug import exchange_arrivals
 from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.fp8 import compute_weight
 from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_attention import (
@@ -70,7 +71,10 @@ def _gather_sequence_no_grad(tensor: torch.Tensor, group) -> torch.Tensor:
     if group is None or dist.get_world_size(group) == 1:
         return tensor
     gathered = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
-    dist.all_gather(gathered, tensor.contiguous(), group=group)
+    sent = tensor.contiguous()
+    with exchange_arrivals.at("sp_gather_no_grad", group):
+        dist.all_gather(gathered, sent, group=group)
+    del sent
     return torch.cat(gathered, dim=1)
 
 

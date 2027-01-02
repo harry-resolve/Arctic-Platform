@@ -36,6 +36,7 @@ from typing import Any
 import torch
 
 from arctic_platform.common import fp32_gradient_average
+from arctic_platform.debug import exchange_arrivals
 
 # Unset, "" or "1": off, nothing is installed. "request": exchange at the last call of a request. An integer k >= 2:
 # exchange every k calls and at the last call of a request.
@@ -356,7 +357,8 @@ class DeferredExpertReduce:
         sizes = [sum(numel for numel, _ in chunk.layout) for chunk in self.chunks]
         mine = torch.tensor([len(sizes), self.calls, digest(self.params), digest(sizes)], device=self.optimizer.device)
         extremes = torch.cat([mine, -mine])
-        dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=self.group)
+        with exchange_arrivals.at("expert_check", self.group):
+            dist.all_reduce(extremes, op=dist.ReduceOp.MAX, group=self.group)
         differing = [
             f"{name} (this rank {int(own)}, the copies {int(low)} to {int(high)})"
             for name, own, low, high in zip(names, mine, -extremes[4:], extremes[:4], strict=True)
@@ -386,7 +388,8 @@ class DeferredExpertReduce:
                     total.record_stream(torch.cuda.current_stream())
         if release:
             chunk.sums = [None] * len(chunk.sums)
-        dist.all_reduce(exchanged, group=self.group)
+        with exchange_arrivals.at("expert_reduce", self.group):
+            dist.all_reduce(exchanged, group=self.group)
         for piece, output in zip(pieces, chunk.outputs, strict=True):
             if output is not None:
                 output.add_(piece)
@@ -405,7 +408,8 @@ class DeferredExpertReduce:
             if owner != me:
                 for piece, index in zip(pieces, picked, strict=True):
                     piece.copy_(chunk.sums[index])
-            dist.reduce(exchanged, dist.get_global_rank(self.group, owner), group=self.group)
+            with exchange_arrivals.at("expert_reduce_to_owner", self.group):
+                dist.reduce(exchanged, dist.get_global_rank(self.group, owner), group=self.group)
             if owner == me:
                 for piece, index in zip(pieces, picked, strict=True):
                     chunk.outputs[index].add_(piece)

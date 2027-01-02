@@ -304,7 +304,9 @@ def initialize_training_engine(
     from arctic_platform.common import deferred_expert_reduce
     from arctic_platform.common import expert_reduce_to_owner
     from arctic_platform.common import fp32_gradient_average
+    from arctic_platform.debug import exchange_arrivals
 
+    arrivals = exchange_arrivals.calls_from_env()
     fp32_average = fp32_gradient_average.enabled_from_env()
     expert_reduce_interval = deferred_expert_reduce.interval_from_env()
     expert_reduce_budget = deferred_expert_reduce.budget_from_env()
@@ -323,6 +325,8 @@ def initialize_training_engine(
     # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
     if reduce_to_owner:
         expert_reduce_to_owner.install(engine.optimizer)
+    if arrivals:
+        exchange_arrivals.install(arrivals, rank, engine.optimizer)
     return engine, built, choice
 
 
